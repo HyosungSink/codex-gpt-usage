@@ -448,6 +448,22 @@ class CodexUsageTests(unittest.TestCase):
         base_c = module.estimate_cost("gpt-5.4", 1_000_000, 0, 0, 1_000_000, service_tier="default")
         flex_c = module.estimate_cost("gpt-5.4", 1_000_000, 0, 0, 1_000_000, service_tier="flex")
         self.assertAlmostEqual(flex_c, base_c * 0.5, places=4)
+        # Personal subscription Fast/Ultrafast multipliers by model generation (v1.3.9)
+        for m2x in ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"):
+            b_m = module.estimate_cost(m2x, 1_000_000, 0, 0, 1_000_000, service_tier="default")
+            f_m = module.estimate_cost(m2x, 1_000_000, 0, 0, 1_000_000, service_tier="priority")
+            self.assertAlmostEqual(f_m, b_m * 2.0, places=4, msg=f"{m2x} Fast must be 2.0x")
+        for m25x in ("gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"):
+            b_m = module.estimate_cost(m25x, 1_000_000, 0, 0, 1_000_000, service_tier="default")
+            f_m = module.estimate_cost(m25x, 1_000_000, 0, 0, 1_000_000, service_tier="priority")
+            self.assertAlmostEqual(f_m, b_m * 2.5, places=4, msg=f"{m25x} Fast must be 2.5x")
+        for m8x in ("gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"):
+            b_m = module.estimate_cost(m8x, 1_000_000, 0, 0, 1_000_000, service_tier="default")
+            u_m = module.estimate_cost(m8x, 1_000_000, 0, 0, 1_000_000, service_tier="ultrafast")
+            self.assertAlmostEqual(u_m, b_m * 8.0, places=4, msg=f"{m8x} Ultrafast must be 8.0x")
+        b_62 = module.estimate_cost("gpt-6.2-sol", 1_000_000, 0, 0, 1_000_000, service_tier="default")
+        u_62 = module.estimate_cost("gpt-6.2-sol", 1_000_000, 0, 0, 1_000_000, service_tier="ultrafast")
+        self.assertAlmostEqual(u_62, b_62 * (3.0 if time.time() < module.ULTRAFAST_PROMO_END_TS else 6.0), places=4)
 
         # 2. _safe_float rejects bool (P3-B1)
         self.assertEqual(module._safe_float(True, -1.0), -1.0)

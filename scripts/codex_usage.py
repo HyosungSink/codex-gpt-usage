@@ -120,10 +120,29 @@ MODEL_PRICES: dict[str, tuple[float, float, float, float]] = {
     "gpt-4.1-nano": (0.10, 0.40, 0.025, 0.125),
 }
 
+# Personal subscription (Included Usage) Fast / Priority & Ultrafast multipliers by model:
+# - Fast: GPT-6.3 Astra / GPT-6.2 Astra / GPT-6.2 Sol -> 2.0x; GPT-6.1 / GPT-6 / GPT-5.6 series -> 2.5x
+# - Ultrafast: GPT-6.2 Astra / Sol -> 3.0x promo through 2027-02-28 (6.0x thereafter); GPT-6.1 / GPT-6 -> 8.0x
 PRIORITY_MULTIPLIER_BY_MODEL: dict[str, float] = {
+    "gpt-6.1-sol": 2.5,
+    "gpt-6.1-terra": 2.5,
     "gpt-6-astra": 2.5,
+    "gpt-6-sol": 2.5,
+    "gpt-6-luna": 2.5,
+    "gpt-5.6-sol": 2.5,
+    "gpt-5.6-terra": 2.5,
+    "gpt-5.6-luna": 2.5,
 }
 DEFAULT_PRIORITY_MULTIPLIER = 2.0
+ULTRAFAST_MULTIPLIER_BY_MODEL: dict[str, float] = {
+    "gpt-6.1-sol": 8.0,
+    "gpt-6.1-terra": 8.0,
+    "gpt-6-astra": 8.0,
+    "gpt-6-sol": 8.0,
+    "gpt-6-luna": 8.0,
+}
+ULTRAFAST_PROMO_MODELS: set[str] = {"gpt-6.2-astra", "gpt-6.2-sol"}
+ULTRAFAST_PROMO_END_TS = 1_803_859_200  # 2027-03-01T00:00:00Z (3.0x promo valid through 2027-02-28)
 ULTRAFAST_MULTIPLIER = 6.0
 FLEX_MULTIPLIER = 0.5
 
@@ -652,15 +671,19 @@ def _resolve_price_mult(model: str, service_tier: str) -> tuple[float, float, fl
         res = None
     else:
         tier = _sanitize_tier(service_tier)
+        mkey = matched_key or norm
         mult = 1.0
         if tier in ("priority", "fast"):
-            mult = PRIORITY_MULTIPLIER_BY_MODEL.get(matched_key or norm, DEFAULT_PRIORITY_MULTIPLIER)
+            mult = PRIORITY_MULTIPLIER_BY_MODEL.get(mkey, DEFAULT_PRIORITY_MULTIPLIER)
         elif tier == "ultrafast":
-            mult = ULTRAFAST_MULTIPLIER
+            if mkey in ULTRAFAST_PROMO_MODELS and time.time() < ULTRAFAST_PROMO_END_TS:
+                mult = 3.0
+            else:
+                mult = ULTRAFAST_MULTIPLIER_BY_MODEL.get(mkey, ULTRAFAST_MULTIPLIER)
         elif tier == "flex" or tier == "batch":
             mult = FLEX_MULTIPLIER
         res = (price[0], price[1], price[2], price[3], mult)
-    if len(_PRICE_MULT_CACHE) < 512:
+    if len(_PRICE_MULT_CACHE) < 512 and not (res is not None and _sanitize_tier(service_tier) == "ultrafast" and (matched_key or norm) in ULTRAFAST_PROMO_MODELS):
         _PRICE_MULT_CACHE[ck] = res
     return res
 

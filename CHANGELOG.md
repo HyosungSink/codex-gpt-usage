@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.9] - 2026-12-24
+
+### Fixed
+- **对齐个人订阅（Included Usage）Fast / Ultrafast 完整倍率表（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：
+  - `Fast`（`service_tier: "priority" / "fast"`）：`gpt-6.3-astra` / `gpt-6.2-astra` / `gpt-6.2-sol` 为 **`2.0×`**；补齐 `gpt-6.1-sol` / `gpt-6.1-terra` / `gpt-6-astra` / `gpt-6-sol` / `gpt-6-luna` / `gpt-5.6-sol` / `gpt-5.6-terra` / `gpt-5.6-luna` 为 **`2.5×`**；
+  - `Ultrafast`：补齐 `gpt-6.1` / `gpt-6` 全系列为 **`8.0×`**，`gpt-6.2-astra` / `gpt-6.2-sol` 在 2027-02-28 前按限时优惠 **`3.0×`**（之后自动恢复 `6.0×`）。
+
 ## [1.3.8] - 2026-12-24
 
 ### Changed
