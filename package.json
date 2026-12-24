@@ -1,0 +1,58 @@
+{
+  "name": "codex-gpt-usage",
+  "version": "1.0.0",
+  "description": "Read-only Magpie page plugin for local Codex GPT TTFT (time-to-first-token), thinking latency, true decode speed, cost estimates, and official quota telemetry without proxying traffic",
+  "type": "module",
+  "main": "./index.mjs",
+  "private": false,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HyosungSink/codex-gpt-usage.git"
+  },
+  "homepage": "https://github.com/HyosungSink/codex-gpt-usage#readme",
+  "bugs": {
+    "url": "https://github.com/HyosungSink/codex-gpt-usage/issues"
+  },
+  "files": [
+    "index.mjs",
+    "service.mjs",
+    "page",
+    "static",
+    "scripts/codex_usage.py",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build_ui.mjs",
+    "lint:syntax": "node --check index.mjs && node --check service.mjs && node --check page/boot.js && node --check scripts/build_ui.mjs && node --check ui/app.js",
+    "test": "python3 -m unittest discover -s tests -v",
+    "check": "npm run lint:syntax && npm run build && npm test",
+    "dev": "node -e 'import(\"./service.mjs\").then((m) => m.startServer({ port: Number(process.env.PORT || 3499) })).then((s) => console.log(\"Listening on\", s.url))'"
+  },
+  "magpie": {
+    "name": "Codex GPT 观测 / Usage",
+    "summary": {
+      "zh": "免网关代理、只读解析本机 Codex 会话与安全增量日志，精准监测 GPT 首字耗时（TTFT）、思考耗时、真实解码速度、费用估算与官方额度。",
+      "en": "Zero-proxy, read-only local Codex GPT telemetry for exact TTFT, thinking duration, true decode speed, cost estimates, and official quota."
+    },
+    "page": {
+      "title": "Codex GPT 观测",
+      "titles": {
+        "zh": "Codex GPT 观测",
+        "en": "Codex GPT Telemetry"
+      },
+      "file": "page/index.html",
+      "service": {
+        "port": 3499,
+        "option": "port"
+      },
+      "icon": "page/icon.svg"
+    },
+    "permissions": [],
+    "options": {
+      "port": 3499
+    }
+  }
+}
