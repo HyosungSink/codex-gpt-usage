@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.13] - 2026-12-24
+
+### Performance
+- **全链路二次深度性能优化（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：
+  - **冷启动与历史分片加速**：`_parse_shard_file()` 跨文件共享 `str_cache` 并内联 `_validate_packed_rows()` 字符串驻留路径（消除 ~192 万次嵌套函数调用与元组分配）；新增批量历史富化 `_enrich_packed_hist_rows()`，按文件提升价格/档位/15 分钟时区槽位本地缓存，与单条富化逐比特一致；
+  - **活跃轮次更新提速 4.5×–6×**：`SqliteTimingStore._save_cache()` 升级为 15 秒节流落盘（首次与停机 `stop()` 必落盘）+ `_atomic_write_json(pre_sanitized=True)` 单次 C 级 `json.dumps` 写盘；`lookup_with_id()` 为有序线程维护 `O(log K)` `bisect` 时间戳索引；缓存近 14 天 `.zst` 解包对象与已提交近期记录富化结果（持有强引用杜绝 `id()` 复用），活跃轮次增量更新不再重算 5,000+ 未变更记录；
+  - **明细筛选、搜索与自定义区间提速**：模型单选筛选直接复用 `models_out` 精确计数并在填满当前页后立即 `break`（`99ms → ~14ms`）；单词搜索改用零闭包低基数元信息 + `session_id` 缓存（消除 24 万次 f-string 分配）；大于 4,000 条的 `30d` / 自定义长区间改用单遍融合聚合分桶 `_aggregate_and_bucket_series()`；以 `os.scandir` 递归替换 `Path.rglob()` 降低每次轮询目录扫描开销。
+
 ## [1.3.12] - 2026-12-24
 
 ### Changed

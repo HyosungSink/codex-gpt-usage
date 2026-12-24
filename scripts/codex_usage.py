@@ -394,7 +394,7 @@ def _cleanup_stale_tmp_files(directory: Path, max_age_sec: float = 300.0) -> Non
         pass
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
+def _atomic_write_json(path: Path, data: Any, *, pre_sanitized: bool = False) -> None:
     existed_before = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
     if _should_chmod_private_dir(path.parent, created_new=not existed_before):
@@ -402,7 +402,13 @@ def _atomic_write_json(path: Path, data: Any) -> None:
             os.chmod(path.parent, 0o700)
         except OSError:
             pass
-    clean = _sanitize_json_obj(data)
+    if pre_sanitized:
+        try:
+            payload_str = json.dumps(data, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+        except ValueError:
+            payload_str = json.dumps(_sanitize_json_obj(data), ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    else:
+        payload_str = json.dumps(_sanitize_json_obj(data), ensure_ascii=True, separators=(",", ":"), allow_nan=False)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(path.parent))
     fh = None
     try:
@@ -412,7 +418,7 @@ def _atomic_write_json(path: Path, data: Any) -> None:
             os.fchmod(fh.fileno(), 0o600)
         except (OSError, AttributeError):
             pass
-        json.dump(clean, fh, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+        fh.write(payload_str)
         fh.flush()
         fh.close()
         fh = None
@@ -783,10 +789,14 @@ class SqliteTimingStore:
     def __init__(self) -> None:
         self._cache_path = _cache_dir() / f"sqlite-timing-cache-v{CACHE_VERSION}.json"
         self._loaded = False
+        self._cache_dirty = False
+        self._last_save_mono = 0.0
         self._state: dict[str, Any] = self._empty_state()
         self._item_index: dict[str, int] = {}
         self._resp_index: dict[str, int] = {}
         self._thread_index: dict[str, list[int]] = defaultdict(list)
+        self._thread_ref_ts: dict[str, list[int]] = defaultdict(list)
+        self._thread_sorted: dict[str, bool] = {}
 
     @staticmethod
     def _empty_state() -> dict[str, Any]:
@@ -808,6 +818,8 @@ class SqliteTimingStore:
         self._item_index.clear()
         self._resp_index.clear()
         self._thread_index.clear()
+        self._thread_ref_ts.clear()
+        self._thread_sorted.clear()
         clean_spans: list[dict[str, Any]] = []
         for sp in self._state.get("spans") or []:
             if not isinstance(sp, dict):
@@ -824,7 +836,15 @@ class SqliteTimingStore:
                 self._resp_index[rid] = idx
             tid = sp.get("thread_id")
             if isinstance(tid, str) and tid:
+                ref_v = sp.get("done_ms") or sp.get("last_item_done_ms") or sp.get("first_item_ms")
+                ref_i = _safe_int(ref_v, 0) if ref_v is not None else -1
+                ts_arr = self._thread_ref_ts[tid]
+                if ts_arr and ref_i < ts_arr[-1]:
+                    self._thread_sorted[tid] = False
+                elif tid not in self._thread_sorted:
+                    self._thread_sorted[tid] = True
                 self._thread_index[tid].append(idx)
+                ts_arr.append(ref_i)
         self._state["spans"] = clean_spans
 
     def _load_cache(self) -> None:
@@ -906,11 +926,21 @@ class SqliteTimingStore:
             "effort": _sanitize_effort(raw.get("effort", "")),
         }
 
-    def _save_cache(self) -> None:
+    def _save_cache(self, *, force: bool = False) -> None:
+        self._cache_dirty = True
+        now_m = time.monotonic()
+        if not force and self._last_save_mono > 0.0 and (now_m - self._last_save_mono) < 15.0 and self._cache_path.is_file():
+            return
         try:
-            _atomic_write_json(self._cache_path, self._state)
+            _atomic_write_json(self._cache_path, self._state, pre_sanitized=True)
+            self._cache_dirty = False
+            self._last_save_mono = now_m
         except (OSError, ValueError, TypeError):
             pass
+
+    def flush_cache(self) -> None:
+        if self._cache_dirty:
+            self._save_cache(force=True)
 
     def _prune_spans(self, now_ms: int) -> None:
         cutoff_ms = now_ms - SQLITE_SPAN_RETENTION_SEC * 1000
@@ -990,7 +1020,16 @@ class SqliteTimingStore:
         if rec["resp_id"]:
             self._resp_index[rec["resp_id"]] = idx
         if rec["thread_id"]:
-            self._thread_index[rec["thread_id"]].append(idx)
+            tid = rec["thread_id"]
+            ref_v = rec.get("done_ms") or rec.get("last_item_done_ms") or rec.get("first_item_ms")
+            ref_i = ref_v if type(ref_v) is int else (_safe_int(ref_v, 0) if ref_v is not None else -1)
+            ts_arr = self._thread_ref_ts[tid]
+            if ts_arr and ref_i < ts_arr[-1]:
+                self._thread_sorted[tid] = False
+            elif tid not in self._thread_sorted:
+                self._thread_sorted[tid] = True
+            self._thread_index[tid].append(idx)
+            ts_arr.append(ref_i)
 
     def _fetch_batch_once(
         self,
@@ -1438,30 +1477,42 @@ class SqliteTimingStore:
             if idx is not None and 0 <= idx < len(spans) and idx not in used:
                 return spans[idx], idx
 
-        # 4. Same thread_id + nearest valid end/done timestamp within ±3.5s
+        # 4. Same thread_id + nearest valid end/done timestamp within ±3.5s (O(log K) bisect when sorted)
         if allow_ts_fallback and thread_id and thread_id in self._thread_index:
+            t_idxs = self._thread_index[thread_id]
+            t_refs = self._thread_ref_ts[thread_id]
+            n_spans = len(spans)
             best = None
             best_idx = None
             best_diff = 3501
-            for idx in self._thread_index[thread_id]:
-                if idx in used or not (0 <= idx < len(spans)):
+            if self._thread_sorted.get(thread_id) and len(t_refs) == len(t_idxs):
+                lo_t = bisect.bisect_left(t_refs, end_ms - 3500)
+                hi_t = bisect.bisect_right(t_refs, end_ms + 3500)
+                cand_range = range(lo_t, hi_t)
+            else:
+                cand_range = range(len(t_idxs))
+            for pos in cand_range:
+                idx = t_idxs[pos]
+                if idx in used or not (0 <= idx < n_spans):
+                    continue
+                ref_i = t_refs[pos]
+                if ref_i < 0:
+                    continue
+                diff = abs(end_ms - ref_i)
+                if diff >= best_diff:
                     continue
                 sp = spans[idx]
-                sp_rid = str(sp.get("resp_id") or "")
+                sp_rid = sp.get("resp_id") or ""
                 # Never steal a span whose known response_id contradicts this record's response_id
                 if response_id and sp_rid and sp_rid != response_id:
                     continue
-                s_ms = _safe_finite_int(sp.get("send_ms"))
-                if s_ms is not None and s_ms > end_ms:
-                    continue
-                ref = sp.get("done_ms") or sp.get("last_item_done_ms") or sp.get("first_item_ms")
-                if ref is None:
-                    continue
-                diff = abs(end_ms - _safe_int(ref, 0))
-                if diff < best_diff:
-                    best_diff = diff
-                    best = sp
-                    best_idx = idx
+                s_ms = sp.get("send_ms")
+                if s_ms is not None and (type(s_ms) is int or isinstance(s_ms, (int, float))):
+                    if s_ms > end_ms:
+                        continue
+                best_diff = diff
+                best = sp
+                best_idx = idx
             if best is not None:
                 return best, best_idx
         return None, None
@@ -2940,43 +2991,80 @@ def _pack_raw_records(recs: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
     ]
 
 
-def _validate_packed_rows(rows: Any) -> list[tuple[Any, ...]] | None:
-    """Validate and intern compact packed rows directly into low-RAM tuples (fast ASCII + local memo)."""
+def _validate_packed_rows(
+    rows: Any,
+    str_cache: dict[str, str] | None = None,
+) -> list[tuple[Any, ...]] | None:
+    """Validate and intern compact packed rows directly into low-RAM tuples (inline fast ASCII + shared memo)."""
     if type(rows) is not list:
         return None
     out: list[tuple[Any, ...]] = []
+    out_append = out.append
     intern = sys.intern
     clean_s = _clean_str
     safe_i = _safe_int
     safe_fi = _safe_finite_int
-    str_cache: dict[tuple[str, int], str] = {}
+    sc = str_cache if str_cache is not None else {}
+    sc_get = sc.get
 
-    def _fast_intern(val: Any, max_len: int) -> str:
+    def _intern_slow(val: Any, max_len: int) -> str:
         if type(val) is str:
-            k = (val, max_len)
-            hit = str_cache.get(k)
-            if hit is not None:
-                return hit
             s = val if len(val) <= max_len else val[:max_len]
             if not s.isascii():
                 s = clean_s(s, max_len)
             s = intern(s)
-            if len(str_cache) < 2048:
-                str_cache[k] = s
+            if len(val) <= max_len and len(sc) < 8192:
+                sc[val] = s
             return s
         return intern(clean_s(val, max_len))
 
     for row in rows:
-        if (type(row) is not list and type(row) is not tuple) or len(row) != 23:
+        t_row = type(row)
+        if (t_row is not list and t_row is not tuple) or len(row) != 23:
             return None
-        ts_ms, model, inp, out_t = row[2], row[5], row[9], row[12]
+        ts_ms = row[2]
+        model = row[5]
+        inp = row[9]
+        out_t = row[12]
         if not (type(ts_ms) is int and type(model) is str and type(inp) is int and type(out_t) is int):
             return None
+        r0 = row[0]
+        s0 = sc_get(r0) if type(r0) is str else None
+        if s0 is None or len(s0) > 96:
+            s0 = _intern_slow(r0, 96)
         r3 = row[3]
         if type(r3) is str and len(r3) <= 96 and r3.isascii():
             resp_id = r3
         else:
             resp_id = clean_s(r3, 96)
+        r4 = row[4]
+        s4 = sc_get(r4) if type(r4) is str else None
+        if s4 is None or len(s4) > 128:
+            s4 = _intern_slow(r4, 128)
+        s5 = sc_get(model)
+        if s5 is None or len(s5) > 128:
+            s5 = _intern_slow(model, 128)
+        r6 = row[6]
+        s6 = sc_get(r6) if type(r6) is str else None
+        if s6 is None or len(s6) > 32:
+            s6 = _intern_slow(r6, 32)
+        r7 = row[7]
+        s7 = sc_get(r7) if type(r7) is str else None
+        if s7 is None or len(s7) > 32:
+            s7 = _intern_slow(r7, 32)
+        r8 = row[8]
+        s8 = sc_get(r8) if type(r8) is str else None
+        if s8 is None or len(s8) > 64:
+            s8 = _intern_slow(r8, 64)
+        r15 = row[15]
+        s15 = sc_get(r15) if type(r15) is str else None
+        if s15 is None or len(s15) > 48:
+            s15 = _intern_slow(r15, 48)
+        r17 = row[17]
+        s17 = sc_get(r17) if type(r17) is str else None
+        if s17 is None or len(s17) > 32:
+            s17 = _intern_slow(r17, 32)
+
         r1 = row[1]
         r10 = row[10]
         r11 = row[11]
@@ -2996,26 +3084,26 @@ def _validate_packed_rows(rows: Any) -> list[tuple[Any, ...]] | None:
                 iids = ()
         else:
             iids = ()
-        out.append(
+        out_append(
             (
-                _fast_intern(row[0], 96),
+                s0,
                 r1 if type(r1) is int else safe_i(r1, 0),
                 ts_ms,
                 resp_id,
-                _fast_intern(row[4], 128),
-                _fast_intern(model, 128),
-                _fast_intern(row[6], 32),
-                _fast_intern(row[7], 32),
-                _fast_intern(row[8], 64),
+                s4,
+                s5,
+                s6,
+                s7,
+                s8,
                 inp,
                 r10 if type(r10) is int else safe_i(r10, 0),
                 r11 if type(r11) is int else safe_i(r11, 0),
                 out_t,
                 r13 if type(r13) is int else safe_i(r13, 0),
                 r14 if (r14 is None or type(r14) is int) else safe_fi(r14),
-                _fast_intern(row[15], 48),
+                s15,
                 r16 if (r16 is None or type(r16) is int) else safe_fi(r16),
-                _fast_intern(row[17], 32),
+                s17,
                 r18 if (r18 is None or type(r18) is int) else safe_fi(r18),
                 r19 if type(r19) is int else safe_i(r19, 0),
                 r20 if (r20 is None or type(r20) is int) else safe_fi(r20),
@@ -3024,6 +3112,230 @@ def _validate_packed_rows(rows: Any) -> list[tuple[Any, ...]] | None:
             )
         )
     return out
+
+
+def _enrich_packed_hist_rows(
+    rows: list[tuple[Any, ...]] | tuple[tuple[Any, ...], ...],
+    tz_sig: tuple[Any, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Batch-enrich immutable historical 23-tuples with hoisted local pricing, tier, and 15m slot caches."""
+    if not rows:
+        return []
+    out_list: list[dict[str, Any]] = []
+    out_append = out_list.append
+    tz_key = tz_sig if tz_sig is not None else _current_tz_sig()
+    slot_cache = _TS_SLOT_CACHE
+    slot_get = slot_cache.get
+    tier_cache: dict[str, str] = {}
+    eff_cache: dict[str, str] = {}
+    price_cache: dict[tuple[str, str], tuple[float, float, float, float, float] | None] = {}
+    max_speed = MAX_DECODE_SPEED_TPS
+    san_tier = _sanitize_tier
+    san_eff = _sanitize_effort
+    res_pm = _resolve_price_mult
+    fmt_ts_day = _format_local_ts_day
+
+    last_slot = -1
+    last_base_sec = 0
+    last_day = ""
+    last_prefix = ""
+    last_tz_off = ""
+
+    for row in rows:
+        ts_ms: int = row[2]
+        sec = ts_ms // 1000
+        slot = sec // 900
+        if slot == last_slot:
+            rem = sec - last_base_sec
+            if 0 <= rem < 900:
+                mm, ss = divmod(rem, 60)
+                time_str = f"{last_prefix}{mm:02d}:{ss:02d}{last_tz_off}"
+                day_str = last_day
+            else:
+                time_str, day_str = fmt_ts_day(ts_ms, tz_key)
+        else:
+            ent = slot_get((tz_key, slot))
+            if ent is not None:
+                last_slot = slot
+                last_base_sec, last_day, last_prefix, last_tz_off = ent
+                rem = sec - last_base_sec
+                if 0 <= rem < 900:
+                    mm, ss = divmod(rem, 60)
+                    time_str = f"{last_prefix}{mm:02d}:{ss:02d}{last_tz_off}"
+                    day_str = last_day
+                else:
+                    time_str, day_str = fmt_ts_day(ts_ms, tz_key)
+            else:
+                time_str, day_str = fmt_ts_day(ts_ms, tz_key)
+                ent = slot_get((tz_key, slot))
+                if ent is not None:
+                    last_slot = slot
+                    last_base_sec, last_day, last_prefix, last_tz_off = ent
+
+        out_t = row[12]
+        if out_t < 0:
+            out_t = 0
+        reas_t = row[13]
+        if reas_t < 0:
+            reas_t = 0
+        elif reas_t > out_t:
+            reas_t = out_t
+        ans_t = out_t - reas_t
+        inp_total = row[9]
+        if inp_total < 0:
+            inp_total = 0
+        cr = row[10]
+        if cr < 0:
+            cr = 0
+        elif cr > inp_total:
+            cr = inp_total
+        cw = row[11]
+        if cw < 0:
+            cw = 0
+        uncached_in = inp_total - cr
+
+        raw_tier = row[7]
+        service_tier = tier_cache.get(raw_tier)
+        if service_tier is None:
+            service_tier = san_tier(raw_tier)
+            tier_cache[raw_tier] = service_tier
+        raw_eff = row[6]
+        effort = eff_cache.get(raw_eff)
+        if effort is None:
+            effort = san_eff(raw_eff)
+            eff_cache[raw_eff] = effort
+
+        send_ms: int | None = None
+        first_item_ms: int | None = None
+        first_item_type = ""
+        first_msg_ms: int | None = None
+        thinking_ms = 0
+        done_ms = ts_ms
+        timing_source = "none"
+
+        prev_b = row[14]
+        if prev_b is not None:
+            max_gap = 180_000 if row[15] == "prev_turn" else 600_000
+            gap = ts_ms - prev_b
+            if 0 < gap <= max_gap:
+                send_ms = prev_b
+                d_cand = row[20]
+                if d_cand is not None and prev_b <= d_cand <= ts_ms:
+                    done_ms = d_cand
+                rf_ms = row[16]
+                if rf_ms is not None and prev_b <= rf_ms <= ts_ms:
+                    first_item_ms = rf_ms
+                    first_item_type = row[17]
+                    timing_source = "rollout"
+                rm_ms = row[18]
+                if rm_ms is not None and prev_b <= rm_ms <= ts_ms:
+                    first_msg_ms = rm_ms
+                r_ms = row[19]
+                thinking_ms = r_ms if r_ms > 0 else 0
+                if timing_source == "none":
+                    timing_source = "rollout_dur_only"
+
+        ttft_ms = 0
+        tt_answer_ms = 0
+        duration_ms = 0
+        decode_ms = 0
+        speed = 0.0
+        speed_kind = "none"
+
+        if send_ms is not None and done_ms >= send_ms:
+            duration_ms = done_ms - send_ms
+            if duration_ms < 1:
+                duration_ms = 1
+            if first_item_ms is not None and first_item_ms >= send_ms:
+                ttft_ms = first_item_ms - send_ms
+                if ttft_ms > duration_ms:
+                    duration_ms = ttft_ms
+            if first_msg_ms is not None and first_msg_ms >= send_ms:
+                tt_answer_ms = first_msg_ms - send_ms
+                if ttft_ms > 0 and tt_answer_ms < ttft_ms:
+                    tt_answer_ms = ttft_ms
+                if tt_answer_ms > duration_ms:
+                    duration_ms = tt_answer_ms
+            if thinking_ms > duration_ms:
+                thinking_ms = duration_ms
+
+        if out_t > 0 and duration_ms > 0:
+            if ttft_ms > 0 and duration_ms > ttft_ms:
+                decode_ms = duration_ms - ttft_ms
+                if decode_ms >= 400 and out_t >= 12:
+                    cand_sp = round(out_t / (decode_ms / 1000.0), 1)
+                    if cand_sp <= max_speed:
+                        speed = cand_sp
+                        speed_kind = "decode"
+                    elif duration_ms >= 500:
+                        e2e_sp = round(out_t / (duration_ms / 1000.0), 1)
+                        if e2e_sp <= max_speed:
+                            speed = e2e_sp
+                            speed_kind = "e2e"
+                elif duration_ms >= 500:
+                    e2e_sp = round(out_t / (duration_ms / 1000.0), 1)
+                    if e2e_sp <= max_speed:
+                        speed = e2e_sp
+                        speed_kind = "e2e"
+            elif duration_ms >= 1000 and out_t >= 30:
+                lb_sp = round(out_t / (duration_ms / 1000.0), 1)
+                if lb_sp <= max_speed:
+                    speed = lb_sp
+                    speed_kind = "e2e_lower_bound"
+
+        flags: int = row[21]
+        has_tc = bool(flags & 1)
+        has_msg = bool(flags & 2)
+        call_kind = "tool" if (has_tc and not has_msg) else ("mixed" if has_tc else "message")
+        model_name = row[5] or "unknown"
+        raw_model = row[4] or model_name
+        pk = (model_name, service_tier)
+        if pk not in price_cache:
+            price_cache[pk] = res_pm(model_name, service_tier)
+        pc = price_cache[pk]
+        if pc is None:
+            cost = None
+        else:
+            p_in, p_out, p_cr, p_cw, mult = pc
+            cost = round((((uncached_in * p_in) + (cr * p_cr) + (cw * p_cw) + (out_t * p_out)) / 1_000_000.0) * mult, 6)
+        cache_hit = round(cr / inp_total, 4) if inp_total > 0 else 0.0
+        out_append(
+            {
+                "session_id": row[0],
+                "step": row[1],
+                "response_id": row[3],
+                "ts": round(ts_ms / 1000.0, 3),
+                "ts_ms": ts_ms,
+                "time": time_str,
+                "day": day_str,
+                "model": model_name,
+                "raw_model": raw_model,
+                "effort": effort,
+                "service_tier": service_tier,
+                "originator": row[8] or "Codex",
+                "input_total": inp_total,
+                "input_uncached": uncached_in,
+                "cache_read": cr,
+                "cache_write": cw,
+                "output": out_t,
+                "reasoning_tokens": reas_t,
+                "answer_tokens": ans_t,
+                "tokens": inp_total + cw + out_t,
+                "cache_hit": cache_hit,
+                "cost": cost,
+                "ttft_ms": ttft_ms,
+                "tt_answer_ms": tt_answer_ms,
+                "thinking_ms": thinking_ms,
+                "duration_ms": duration_ms,
+                "decode_ms": decode_ms,
+                "speed": speed,
+                "speed_kind": speed_kind,
+                "timing_source": timing_source,
+                "first_item_type": first_item_type,
+                "call_kind": call_kind,
+            }
+        )
+    return out_list
 
 
 def _enrich_packed_hist_row(row: tuple[Any, ...], tz_sig: tuple[Any, ...] | None = None) -> dict[str, Any]:
@@ -3317,6 +3629,7 @@ class ZstRolloutCache:
         raw_month = _clean_str(raw.get("month") or sp.name[:-8], 16)
         if not _RE_VALID_SHARD_MONTH.match(raw_month):
             raw_month = _zst_shard_month(sp.name)
+        shared_str_cache: dict[str, str] = {}
         for k, ent in raw["files"].items():
             if not isinstance(k, str) or not isinstance(ent, dict):
                 continue
@@ -3324,7 +3637,7 @@ class ZstRolloutCache:
             if not isinstance(sig, str):
                 continue
             if "r" in ent:
-                rows = _validate_packed_rows(ent.get("r"))
+                rows = _validate_packed_rows(ent.get("r"), str_cache=shared_str_cache)
                 if rows is None:
                     continue
             else:
@@ -3499,21 +3812,11 @@ class ZstRolloutCache:
         for root in ordered_roots:
             if not root.is_dir():
                 continue
-            bucket: list[Path] = []
-            try:
-                for p in root.rglob("*.jsonl.zst"):
-                    if p.is_file():
-                        bucket.append(p)
-            except OSError:
-                continue
+            bucket = _scan_files_by_suffix(root, ".jsonl.zst")
             # Newest-first by filename so recent months (Dec -> Nov -> Oct -> Sep) index first!
-            bucket.sort(key=lambda p: p.name, reverse=True)
-            for p in bucket:
-                try:
-                    st = p.stat()
-                    sig = f"{st.st_size}:{st.st_mtime_ns}"
-                except OSError:
-                    continue
+            bucket.sort(key=lambda pair: pair[0].name, reverse=True)
+            for p, st in bucket:
+                sig = f"{st.st_size}:{st.st_mtime_ns}"
                 discovered.append((_relative_cache_key(p, codex_home, codex_home_resolved=home_resolved), p, sig))
         with self._lock:
             if (not self._home_sig or self._home_sig == str(codex_home)) and now >= self._disc_ts:
@@ -3880,6 +4183,27 @@ def _no_rid_fp_raw(raw: dict[str, Any]) -> tuple[int, str, int, int, int, int]:
     return (_safe_int(raw.get("ts_ms"), 0), model, inp, cr, out_t, reas_t)
 
 
+def _scan_files_by_suffix(root: Path, suffix: str) -> list[tuple[Path, os.stat_result]]:
+    """Fast recursive os.scandir file walker (avoids pathlib.rglob Python generator overhead)."""
+    out: list[tuple[Path, os.stat_result]] = []
+    stack: list[str] = [str(root)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.name.endswith(suffix) and entry.is_file():
+                            out.append((Path(entry.path), entry.stat()))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return out
+
+
 class CodexUsageStore:
     """Incremental file-cached read-only store for Codex sessions (.jsonl + .jsonl.zst) + WAL-safe logs_<N>.sqlite."""
 
@@ -3903,6 +4227,8 @@ class CodexUsageStore:
         self._hist_series_cache: dict[int, dict[tuple[int, str], list[Any]]] = {}
         self._hist_file_cache: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._hist_file_tz: tuple[Any, ...] = ()
+        self._recent_zst_unpacked: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+        self._recent_enrich_cache: dict[tuple[int, int, tuple[Any, ...]], tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]] = {}
         self._enriched_key: tuple[Any, ...] | None = None
         self._enriched_cache: tuple[list[dict[str, Any]], list[int], dict[str, dict[str, Any]], dict[str, Any]] | None = None
         self._report_cache: dict[tuple[Any, ...], tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]] = {}
@@ -3921,6 +4247,7 @@ class CodexUsageStore:
         self._hist_by_day = None
         self._hist_series_cache.clear()
         self._hist_file_cache.clear()
+        self._recent_zst_unpacked.clear()
 
     def request_stop(self) -> None:
         self._zst_cache.request_stop()
@@ -3930,12 +4257,14 @@ class CodexUsageStore:
             self._save_disk_cache()
             self._plain_disk_dirty = False
             self._last_plain_disk_save = time.monotonic()
+        self._sqlite_store.flush_cache()
         self._zst_cache.stop()
 
     def set_zst_enabled(self, enabled: bool) -> None:
         self._zst_cache.set_enabled(enabled)
         if not enabled:
             self._clear_hist_state()
+            self._recent_enrich_cache.clear()
             self._enriched_key = None
             self._enriched_cache = None
             self._report_cache.clear()
@@ -3979,6 +4308,7 @@ class CodexUsageStore:
             _atomic_write_json(
                 self._file_cache_path,
                 {"version": CACHE_VERSION, "parser_rev": PARSER_REV, "files": self._file_entries},
+                pre_sanitized=True,
             )
         except (OSError, ValueError, TypeError):
             pass
@@ -3992,13 +4322,7 @@ class CodexUsageStore:
         for root in ordered_roots:
             if not root.is_dir():
                 continue
-            bucket: list[Path] = []
-            try:
-                for p in root.rglob("*.jsonl"):
-                    if p.is_file():
-                        bucket.append(p)
-            except OSError:
-                continue
+            bucket = [p for p, _st in _scan_files_by_suffix(root, ".jsonl")]
             bucket.sort(key=lambda p: str(p))
             found.extend(bucket)
         return found
@@ -4013,6 +4337,7 @@ class CodexUsageStore:
             self._last_plain_disk_save = 0.0
             self._loaded_disk = False
             self._clear_hist_state()
+            self._recent_enrich_cache.clear()
             self._enriched_key = None
             self._enriched_cache = None
             self._report_cache.clear()
@@ -4148,6 +4473,7 @@ class CodexUsageStore:
             self._hist_file_tz = tz_sig
         hist_key = (zst_gen, len(zst_entries), str(codex_home), include_zst, include_archived, sq_cutoff_ms, tz_sig)
         recent_zst_raws: list[dict[str, Any]] = []
+        live_recent_zks: set[str] = set()
         if self._hist_key != hist_key:
             live_hist_keys: set[str] = set()
             hist_rids: set[str] = set()
@@ -4155,14 +4481,14 @@ class CodexUsageStore:
             hist_list: list[dict[str, Any]] = []
             for zk, ent in zst_entries:
                 rows = ent.get("rows") or ()
+                zsig = str(ent.get("sig") or "")
                 if _safe_int(ent.get("max_ts"), 0) < sq_cutoff_ms:
                     live_hist_keys.add(zk)
-                    zsig = str(ent.get("sig") or "")
                     cached_hf = self._hist_file_cache.get(zk)
                     if cached_hf is not None and cached_hf[0] == zsig:
                         file_enriched = cached_hf[1]
                     else:
-                        file_enriched = [_enrich_packed_hist_row(row, tz_sig) for row in rows]
+                        file_enriched = _enrich_packed_hist_rows(rows, tz_sig)
                         self._hist_file_cache[zk] = (zsig, file_enriched)
                     for rec in file_enriched:
                         rid = rec["response_id"]
@@ -4177,7 +4503,14 @@ class CodexUsageStore:
                             hist_fps.add(fp)
                         hist_list.append(rec)
                 else:
-                    recent_zst_raws.extend(_unpack_raw_record_one(row) for row in rows)
+                    live_recent_zks.add(zk)
+                    cached_ru = self._recent_zst_unpacked.get(zk)
+                    if cached_ru is not None and cached_ru[0] == zsig:
+                        recent_zst_raws.extend(cached_ru[1])
+                    else:
+                        unpacked = [_unpack_raw_record_one(row) for row in rows]
+                        self._recent_zst_unpacked[zk] = (zsig, unpacked)
+                        recent_zst_raws.extend(unpacked)
             # Prune deleted/evicted historical files from _hist_file_cache
             for dead_zk in list(self._hist_file_cache.keys()):
                 if dead_zk not in live_hist_keys:
@@ -4200,9 +4533,21 @@ class CodexUsageStore:
                 self._hist_series_cache[warm_slot] = warm_buckets
         else:
             part_cutoff = self._hist_cutoff_ms
-            for _zk, ent in zst_entries:
+            for zk, ent in zst_entries:
                 if _safe_int(ent.get("max_ts"), 0) >= part_cutoff:
-                    recent_zst_raws.extend(_unpack_raw_record_one(row) for row in (ent.get("rows") or ()))
+                    live_recent_zks.add(zk)
+                    zsig = str(ent.get("sig") or "")
+                    cached_ru = self._recent_zst_unpacked.get(zk)
+                    if cached_ru is not None and cached_ru[0] == zsig:
+                        recent_zst_raws.extend(cached_ru[1])
+                    else:
+                        unpacked = [_unpack_raw_record_one(row) for row in (ent.get("rows") or ())]
+                        self._recent_zst_unpacked[zk] = (zsig, unpacked)
+                        recent_zst_raws.extend(unpacked)
+        if len(self._recent_zst_unpacked) > len(live_recent_zks):
+            for dead_rzk in list(self._recent_zst_unpacked.keys()):
+                if dead_rzk not in live_recent_zks:
+                    self._recent_zst_unpacked.pop(dead_rzk, None)
 
         # Deduplicate recent/active records (active .jsonl prioritized ahead of recent .zst)
         unique_recent: list[dict[str, Any]] = []
@@ -4223,6 +4568,7 @@ class CodexUsageStore:
 
         # Two-pass SQLite span join strictly on recent/active turns (O(recent), never touches 100k old history!)
         matched_spans: list[dict[str, Any] | None] = [None] * len(unique_recent)
+        matched_sids: list[int | tuple[str, int] | None] = [None] * len(unique_recent)
         consumed_spans: set[int | tuple[str, int]] = set()
         if use_sqlite and sqlite_status.get("mode") != "missing" and unique_recent:
             for idx, raw in enumerate(unique_recent):
@@ -4236,6 +4582,7 @@ class CodexUsageStore:
                 )
                 if sp is not None:
                     matched_spans[idx] = sp
+                    matched_sids[idx] = sid
                     if sid is not None:
                         consumed_spans.add(sid)
             for idx, raw in enumerate(unique_recent):
@@ -4251,10 +4598,30 @@ class CodexUsageStore:
                 )
                 if sp is not None:
                     matched_spans[idx] = sp
+                    matched_sids[idx] = sid
                     if sid is not None:
                         consumed_spans.add(sid)
 
-        recent_enriched = [enrich_record(raw, matched_spans[i], tz_sig=tz_sig) for i, raw in enumerate(unique_recent)]
+        # Incremental memoized enrichment for committed recent turns (holds strong refs to raw & sp so id() can never alias)
+        prev_rc = self._recent_enrich_cache
+        next_rc: dict[tuple[int, int, tuple[Any, ...]], tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]] = {}
+        recent_enriched: list[dict[str, Any]] = []
+        for i, raw in enumerate(unique_recent):
+            sp = matched_spans[i]
+            sid_i = matched_sids[i]
+            if sid_i is None or type(sid_i) is int:
+                ekey = (id(raw), id(sp) if sp is not None else 0, tz_sig)
+                hit = prev_rc.get(ekey)
+                if hit is not None and hit[0] is raw and hit[1] is sp:
+                    cached_e = hit[2]
+                else:
+                    cached_e = enrich_record(raw, sp, tz_sig=tz_sig)
+                next_rc[ekey] = (raw, sp, cached_e)
+                recent_enriched.append(cached_e)
+            else:
+                # Active in-flight span: always enrich fresh
+                recent_enriched.append(enrich_record(raw, sp, tz_sig=tz_sig))
+        self._recent_enrich_cache = next_rc
         recent_enriched.sort(key=lambda r: (r["ts_ms"], r["step"]))
 
         hist_clean = False
@@ -4413,6 +4780,8 @@ class CodexUsageStore:
                     series = _emit_bucketed_series(merged_buckets, model_order, len(selected))
                 else:
                     series = _build_series(selected, model_order)
+            elif len(selected) > SERIES_BUCKET_THRESHOLD:
+                totals, models_out, series = _aggregate_and_bucket_series(selected)
             else:
                 totals, models_out = _aggregate_records(selected)
                 model_order = [m["model"] for m in models_out]
@@ -4437,29 +4806,96 @@ class CodexUsageStore:
             "max_day": records[-1]["day"] if records else "",
         }
 
-        # Filter/paginate requests table (newest first) in O(limit) when unfiltered (no 200k list copy!)
+        # Filter/paginate requests table (newest first) in O(limit) when unfiltered or model-only filtered!
         safe_limit = max(1, min(2000, _safe_int(limit, 250)))
         safe_offset = max(0, _safe_int(offset, 0))
         m_filter = model.strip().lower()
         q_filter = q.strip().lower()
         n_sel = len(selected)
-        if m_filter or q_filter:
+        if m_filter and not q_filter:
+            # Exact total matched_cnt is already known in O(1) from models_out -> stop scan immediately once page fills!
+            matched_cnt = 0
+            for mo in models_out:
+                if mo["model"].lower() == m_filter:
+                    matched_cnt = mo["requests"]
+                    break
+            page_slice = []
+            if matched_cnt > safe_offset:
+                seen_m = 0
+                slice_end = safe_offset + safe_limit
+                for r in reversed(selected):
+                    if r["model"].lower() != m_filter:
+                        continue
+                    if seen_m >= safe_offset:
+                        page_slice.append(r)
+                        if len(page_slice) >= safe_limit:
+                            break
+                    seen_m += 1
+        elif q_filter:
             matched_cnt = 0
             page_slice = []
             slice_end = safe_offset + safe_limit
-            for r in reversed(selected):
-                if m_filter and r["model"].lower() != m_filter:
-                    continue
-                if q_filter:
+            multi_token = " " in q_filter
+            if not multi_token:
+                # Zero-call single-token search: O(1) model hit set + low-cardinality 6-field tuple cache + session_id cache
+                matched_models = {mo["model"] for mo in models_out if q_filter in mo["model"].lower()}
+                meta_hit: dict[tuple[str, str, str, str, str, str], bool] = {}
+                meta_get = meta_hit.get
+                sid_hit: dict[str, bool] = {}
+                sid_get = sid_hit.get
+
+                for r in reversed(selected):
+                    rm = r["model"]
+                    if m_filter and rm.lower() != m_filter:
+                        continue
+                    is_match = rm in matched_models
+                    if not is_match:
+                        mk = (
+                            r["raw_model"],
+                            r["effort"],
+                            r["service_tier"],
+                            r["timing_source"],
+                            r["first_item_type"],
+                            r["call_kind"],
+                        )
+                        mh = meta_get(mk)
+                        if mh is None:
+                            mh = (
+                                q_filter in mk[0].lower()
+                                or q_filter in mk[1].lower()
+                                or q_filter in mk[2].lower()
+                                or q_filter in mk[3].lower()
+                                or q_filter in mk[4].lower()
+                                or q_filter in mk[5].lower()
+                            )
+                            meta_hit[mk] = mh
+                        if mh:
+                            is_match = True
+                        else:
+                            sid_v = r["session_id"]
+                            sh = sid_get(sid_v)
+                            if sh is None:
+                                sh = q_filter in sid_v.lower()
+                                sid_hit[sid_v] = sh
+                            is_match = sh
+                    if not is_match:
+                        continue
+                    if safe_offset <= matched_cnt < slice_end:
+                        page_slice.append(r)
+                    matched_cnt += 1
+            else:
+                for r in reversed(selected):
+                    if m_filter and r["model"].lower() != m_filter:
+                        continue
                     hay = (
                         f"{r['model']} {r['raw_model']} {r['effort']} {r['service_tier']} "
                         f"{r['session_id']} {r['timing_source']} {r['first_item_type']} {r['call_kind']}"
                     ).lower()
                     if q_filter not in hay:
                         continue
-                if safe_offset <= matched_cnt < slice_end:
-                    page_slice.append(r)
-                matched_cnt += 1
+                    if safe_offset <= matched_cnt < slice_end:
+                        page_slice.append(r)
+                    matched_cnt += 1
         else:
             matched_cnt = n_sel
             if safe_offset >= n_sel:
@@ -4836,6 +5272,134 @@ def _merge_finalize_agg(
         tot_ttft_sum_override=sum_a + sum_b,
     )
     return tot_out, models_out
+
+
+def _aggregate_and_bucket_series(
+    records: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    """Fused single-pass aggregation + series bucketing for large slices (> SERIES_BUCKET_THRESHOLD)."""
+    n_raw = len(records)
+    span_ms = max(60_000.0, float(max(0, records[-1]["ts_ms"] - records[0]["ts_ms"])))
+    slot_ms = _choose_series_slot_ms(span_ms)
+    by_model: dict[str, _AggBucket] = {}
+    buckets: dict[tuple[int, str], list[Any]] = {}
+    buckets_get = buckets.get
+    last_m: str | None = None
+    b: _AggBucket | None = None
+    last_sess = ""
+    last_day = ""
+
+    for r in records:
+        ts = r["ts_ms"]
+        m = r["model"]
+        if m != last_m:
+            b = by_model.get(m)
+            if b is None:
+                b = _AggBucket()
+                by_model[m] = b
+            last_m = m
+            last_sess = ""
+            last_day = ""
+        assert b is not None
+        tok = r["tokens"]
+        inp = r["input_total"]
+        cr = r["cache_read"]
+        out_t = r["output"]
+        c = r["cost"]
+        tf = r["ttft_ms"]
+        ta = r["tt_answer_ms"]
+        th = r["thinking_ms"]
+        dur = r["duration_ms"]
+        is_dec = r["speed_kind"] == "decode"
+        dms = r["decode_ms"] if is_dec else 0
+
+        b.requests += 1
+        b.tokens += tok
+        b.input_total += inp
+        b.input_uncached += r["input_uncached"]
+        b.cache_read += cr
+        b.cache_write += r["cache_write"]
+        b.output += out_t
+        b.reasoning_tokens += r["reasoning_tokens"]
+        b.answer_tokens += r["answer_tokens"]
+        if c is not None:
+            b.cost += c
+            b.cost_known += 1
+        else:
+            b.cost_unknown += 1
+        if tf > 0:
+            b.ttft_vals.append(tf)
+            b.ttft_sum += tf
+            tsrc = r["timing_source"]
+            if tsrc == "sqlite_log":
+                b.sqlite_ttft_count += 1
+            elif tsrc == "rollout":
+                b.rollout_ttft_count += 1
+        if ta > 0:
+            b.tt_ans_sum += ta
+            b.tt_ans_cnt += 1
+        if th > 0:
+            b.think_sum += th
+            b.think_cnt += 1
+        if dur > 0:
+            b.dur_sum += dur
+            b.dur_cnt += 1
+        if is_dec and dms > 0:
+            b.decode_tok += out_t
+            b.decode_ms += dms
+            b.decode_count += 1
+        sid = r["session_id"]
+        if sid != last_sess:
+            b.sessions.add(sid)
+            last_sess = sid
+        day = r["day"]
+        if day != last_day:
+            b.days.add(day)
+            last_day = day
+
+        bkey = (ts // slot_ms, m)
+        s = buckets_get(bkey)
+        if s is None:
+            s = [ts, 0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            buckets[bkey] = s
+        elif ts > s[0]:
+            s[0] = ts
+        s[1] += 1
+        s[2] += tok
+        if c is not None:
+            s[3] += c
+            s[4] += 1
+        if tf > 0:
+            s[5] += tf
+            s[6] += 1
+        if ta > 0:
+            s[7] += ta
+            s[8] += 1
+        if th > 0:
+            s[9] += th
+            s[10] += 1
+        if dur > 0:
+            s[11] += dur
+            s[12] += 1
+        if is_dec and dms > 0:
+            s[13] += out_t
+            s[14] += dms
+        s[15] += cr
+        s[16] += inp
+
+    tot_ttfts: list[int] = []
+    tot_ttft_sum = 0
+    for mb in by_model.values():
+        if mb.ttft_vals:
+            tot_ttfts.extend(mb.ttft_vals)
+            tot_ttft_sum += mb.ttft_sum
+            mb.ttft_vals.sort()
+    if tot_ttfts:
+        tot_ttfts.sort()
+
+    totals, models_out = _merge_finalize_agg((by_model, tot_ttfts, tot_ttft_sum), ({}, [], 0))
+    series = _emit_bucketed_series(buckets, [mo["model"] for mo in models_out], n_raw)
+    return totals, models_out, series
 
 
 def _aggregate_records(records: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]]]:

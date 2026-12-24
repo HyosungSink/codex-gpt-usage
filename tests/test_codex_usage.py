@@ -2817,6 +2817,55 @@ console.log("R5_ALL_OK");
         self.assertEqual(hm_merged["weeks"], 32)
         self.assertEqual(len(hm_merged["days"]), 224)
 
+        # Verify v1.3.13 fused _aggregate_and_bucket_series exact equivalence vs _aggregate_records + _build_series
+        base_ms = 1798000000_000
+        synth = []
+        for i in range(4200):
+            m = "gpt-6.3-astra" if i % 3 else "gpt-6.2-sol"
+            inp = 10000 + (i % 17) * 50
+            cr = 9000
+            out = 80 + (i % 9) * 15
+            synth.append({
+                "session_id": f"s-{i // 50}",
+                "step": i + 1,
+                "response_id": f"r-{i}",
+                "ts": round((base_ms + i * 20_000) / 1000.0, 3),
+                "ts_ms": base_ms + i * 20_000,
+                "time": "2026-12-24T12:00:00+08:00",
+                "day": "2026-12-24",
+                "model": m,
+                "raw_model": m,
+                "effort": "high",
+                "service_tier": "default",
+                "originator": "Codex",
+                "input_total": inp,
+                "input_uncached": inp - cr,
+                "cache_read": cr,
+                "cache_write": 0,
+                "output": out,
+                "reasoning_tokens": 20,
+                "answer_tokens": out - 20,
+                "tokens": inp + out,
+                "cache_hit": round(cr / inp, 4),
+                "cost": 0.012 if m == "gpt-6.3-astra" else 0.006,
+                "ttft_ms": 1500 + (i % 11) * 50,
+                "tt_answer_ms": 2800,
+                "thinking_ms": 1100,
+                "duration_ms": 4200,
+                "decode_ms": 2000,
+                "speed": round(out / 2.0, 1),
+                "speed_kind": "decode",
+                "timing_source": "rollout",
+                "first_item_type": "reasoning",
+                "call_kind": "message",
+            })
+        t_ref, m_ref = module._aggregate_records(synth)
+        s_ref = module._build_series(synth, [x["model"] for x in m_ref])
+        t_fused, m_fused, s_fused = module._aggregate_and_bucket_series(synth)
+        self.assertEqual(t_fused, t_ref)
+        self.assertEqual(m_fused, m_ref)
+        self.assertEqual(s_fused, s_ref)
+
 
 if __name__ == "__main__":
     unittest.main()
