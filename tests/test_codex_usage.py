@@ -2866,6 +2866,142 @@ console.log("R5_ALL_OK");
         self.assertEqual(m_fused, m_ref)
         self.assertEqual(s_fused, s_ref)
 
+    def test_v140_multi_source_extra_codex_homes_cold_jsonl_shards_and_filter(self) -> None:
+        """Verify multi-directory .codex ingestion, cold .jsonl monthly sharding, dedup, source filter, and zero writes."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            old_env, codex_home = self._env_sandbox(tmp)
+            try:
+                extra_home = tmp / "mini_machine" / ".codex"
+                extra_sess = extra_home / "sessions" / "2026" / "07" / "15"
+                extra_sess.mkdir(parents=True)
+
+                # 1) Path validation & sanitization security checks
+                san = module.sanitize_settings({
+                    "extra_codex_homes": [
+                        {"path": "/", "label": "Root"},
+                        {"path": "relative/path", "label": "Rel"},
+                        {"path": "/tmp/bad\x00path", "label": "Null"},
+                        {"path": str(extra_home), "label": "Mac Mini", "enabled": True},
+                        {"path": str(extra_home) + "/", "label": "Dup", "enabled": True},
+                    ]
+                })
+                self.assertEqual(len(san["extra_codex_homes"]), 1)
+                self.assertEqual(san["extra_codex_homes"][0]["label"], "Mac Mini")
+                self.assertTrue(san["extra_codex_homes"][0]["enabled"])
+                self.assertEqual(module._default_source_label(str(extra_home)), "mini_machine")
+
+                # 2) Pricing check for legacy Codex models
+                self.assertIsNotNone(module.estimate_cost("gpt-5-codex", 100000, 80000, 0, 500))
+                self.assertIsNotNone(module.estimate_cost("gpt-5.2-codex", 100000, 80000, 0, 500))
+
+                # 3) Write 2 primary records (1 unique + 1 shared response_id)
+                now_ms = int(time.time() * 1000) - 30_000
+                p_file = codex_home / "sessions" / "2026" / "12" / "24" / "rollout-2026-12-24T12-00-00-primary-1.jsonl"
+                p_file.write_text("\n".join(json.dumps(x) for x in [
+                    {"timestamp": _iso_ms(now_ms), "type": "session_meta", "payload": {"id": "p-sess-1"}},
+                    {"timestamp": _iso_ms(now_ms + 100), "type": "token_usage_record", "payload": {
+                        "thread_id": "p-sess-1", "model": "gpt-6.3-astra", "response_id": "resp_primary_only",
+                        "usage": {"input_tokens": 50000, "cached_input_tokens": 45000, "output_tokens": 200, "reasoning_output_tokens": 50},
+                    }},
+                    {"timestamp": _iso_ms(now_ms + 200), "type": "token_usage_record", "payload": {
+                        "thread_id": "p-sess-1", "model": "gpt-6.2-sol", "response_id": "resp_shared_dup",
+                        "usage": {"input_tokens": 40000, "cached_input_tokens": 35000, "output_tokens": 150, "reasoning_output_tokens": 30},
+                    }},
+                ]) + "\n", encoding="utf-8")
+
+                # 4) Write 35 backdated cold .jsonl files (> COLD_JSONL_THRESHOLD=32) + 1 overlapping dup in extra_home
+                old_sec = int(time.time()) - 40 * 86400
+                old_ms = old_sec * 1000
+                for idx in range(35):
+                    ef = extra_sess / f"rollout-2026-07-15T10-00-{idx:02d}-mini-{idx}.jsonl"
+                    lines = [
+                        {"timestamp": _iso_ms(old_ms + idx * 5000), "type": "session_meta", "payload": {"id": f"m-sess-{idx}"}},
+                        {"timestamp": _iso_ms(old_ms + idx * 5000 + 100), "type": "token_usage_record", "payload": {
+                            "thread_id": f"m-sess-{idx}", "model": "gpt-5.2-codex", "response_id": f"resp_mini_{idx}",
+                            "usage": {"input_tokens": 30000, "cached_input_tokens": 25000, "output_tokens": 100, "reasoning_output_tokens": 20},
+                        }},
+                    ]
+                    if idx == 0:
+                        # Duplicate of resp_shared_dup -> must be deduplicated with primary winning!
+                        lines.append({"timestamp": _iso_ms(now_ms + 200), "type": "token_usage_record", "payload": {
+                            "thread_id": "m-sess-0", "model": "gpt-6.2-sol", "response_id": "resp_shared_dup",
+                            "usage": {"input_tokens": 40000, "cached_input_tokens": 35000, "output_tokens": 150, "reasoning_output_tokens": 30},
+                        }})
+                    ef.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+                    os.utime(ef, (old_sec, old_sec))
+
+                extra_snapshot_before = sorted(p.relative_to(extra_home).as_posix() for p in extra_home.rglob("*"))
+
+                # Save extra directory into settings (also test cold .jsonl indexing works with include_zst=False!)
+                module.save_ui_settings({
+                    "include_zst": False,
+                    "extra_codex_homes": [{"path": str(extra_home), "label": "Mac Mini", "enabled": True}],
+                })
+
+                store = module.CodexUsageStore(allow_bg_zst=False)
+                # Index cold .jsonl synchronously (simulating background indexer)
+                st_idx = store.index_zst_now(include_archived=False)
+                self.assertEqual(st_idx["indexed_files"], 35)
+                self.assertEqual(st_idx["pending_files"], 0)
+
+                # Verify shard file uses half-month jsonl- prefix & NEVER leaks OS paths or usernames
+                shard_dir = tmp / "cache" / f"zst-cache-v{module.CACHE_VERSION}"
+                shard_names = sorted(p.name for p in shard_dir.glob("*.json.gz"))
+                self.assertEqual(shard_names, ["jsonl-2026-07a.json.gz"])
+                shard_raw = gzip.decompress((shard_dir / "jsonl-2026-07a.json.gz").read_bytes()).decode("utf-8")
+                self.assertNotIn("mini_machine", shard_raw)
+                self.assertIn("src/src_", shard_raw)
+
+                # Combined report: 2 primary + 35 extra (shared dup counted once under primary) = 37
+                rep_all = store.query_report(period="all", limit=100)
+                self.assertEqual(rep_all["totals"]["requests"], 37)
+                self.assertEqual(len(rep_all["sources"]), 2)
+                extra_src = next(s for s in rep_all["sources"] if not s["is_primary"])
+                self.assertEqual(extra_src["label"], "Mac Mini")
+                self.assertEqual(extra_src["requests"], 35)
+                self.assertEqual(extra_src["files"], 35)
+
+                # Filter by primary source only
+                rep_pri = store.query_report(period="all", source="primary", limit=100)
+                self.assertEqual(rep_pri["totals"]["requests"], 2)
+                self.assertEqual(rep_pri["source_filter"], "primary")
+                self.assertTrue(all(r["source_id"] == "primary" for r in rep_pri["requests"]))
+
+                # Filter by extra source only
+                rep_ext = store.query_report(period="all", source=extra_src["id"], limit=100)
+                self.assertEqual(rep_ext["totals"]["requests"], 35)
+                self.assertEqual(rep_ext["source_filter"], extra_src["id"])
+                self.assertTrue(all(r["source_id"] == extra_src["id"] for r in rep_ext["requests"]))
+
+                # Search by source label ("Mac Mini")
+                rep_q = store.query_report(period="all", q="Mac Mini", limit=100)
+                self.assertEqual(rep_q["requests_matched"], 35)
+
+                # Disabling extra source removes its records immediately while preserving shards on disk
+                module.save_ui_settings({
+                    "extra_codex_homes": [{"path": str(extra_home), "label": "Mac Mini", "enabled": False}],
+                })
+                store.invalidate_sources_cache()
+                rep_off = store.query_report(period="all", limit=100)
+                self.assertEqual(rep_off["totals"]["requests"], 2)
+                self.assertTrue((shard_dir / "jsonl-2026-07a.json.gz").is_file())
+
+                # Re-enabling restores all 37 instantly from warm shard cache without re-indexing
+                module.save_ui_settings({
+                    "extra_codex_homes": [{"path": str(extra_home), "label": "Mac Mini", "enabled": True}],
+                })
+                store.invalidate_sources_cache()
+                rep_on = store.query_report(period="all", limit=100)
+                self.assertEqual(rep_on["totals"]["requests"], 37)
+
+                # Strict zero-write guarantee on extra_home
+                extra_snapshot_after = sorted(p.relative_to(extra_home).as_posix() for p in extra_home.rglob("*"))
+                self.assertEqual(extra_snapshot_before, extra_snapshot_after)
+                store.stop()
+            finally:
+                self._restore_env(old_env)
+
 
 if __name__ == "__main__":
     unittest.main()

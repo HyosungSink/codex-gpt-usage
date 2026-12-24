@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.4.0] - 2026-12-24
+
+### Added
+- **多设备 / 额外本地 `.codex` 目录只读汇总与来源筛选（[`scripts/codex_usage.py`](scripts/codex_usage.py) / [`service.mjs`](service.mjs) / [`ui/app.js`](ui/app.js) / [`ui/style.css`](ui/style.css)）**：
+  - 支持在「设置 → 多设备 / 额外 .codex 目录」添加、启停、移除最多 16 个其他设备的本地 `.codex` 目录（如同步/备份到本机的 Mac Mini 目录），严格只读扫描 `sessions/` 与 `archived_sessions/`，绝不写入任何文件；
+  - 超过 32 个且 3 天未变更的历史纯文本 `.jsonl` 自动路由至独立的按半月 gzip 分片后台索引（`jsonl-YYYY-MMa/b.json.gz`，单分片解压上限提升至 256 MB，与 `.jsonl.zst` 分片完全解耦、零路径隐私泄露），自动识别跨用户无读取权限（`0600`）文件并静默跳过，二次启动与日常轮询毫秒级响应；
+  - 新增按来源惰性时间索引缓存（`_source_slice_cache`）与多词元组缓存搜索，80 万+ 合并记录下切换「本机 / 别名」视图或搜索设备名仍毫秒级完成；
+  - 对无近期（14 天内）活跃会话的只读额外目录自动跳过 `logs_<N>.sqlite` 打开，零 I/O、零跨用户 WAL 权限告警；活跃额外目录按源独立维护 `SqliteTimingStore` 且遇跨用户只读 `-shm` 时自动安全回退 `immutable=1`；
+  - 启用多目录时，顶栏自动展示来源筛选切换器（「全部 / 本机 / 别名」），请求明细支持来源标签展示、按设备别名搜索与跨目录自动去重（主目录优先）；
+  - 补齐 `gpt-5-codex`、`gpt-5.1-codex-max`、`gpt-5.2-codex` 参考价目表。
+
 ## [1.3.13] - 2026-12-24
 
 ### Performance

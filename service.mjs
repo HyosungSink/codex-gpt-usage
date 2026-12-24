@@ -516,7 +516,7 @@ function ensureWorker() {
   return proc;
 }
 
-function sendWorkerRequest(payload, timeoutMs = 45000) {
+function sendWorkerRequest(payload, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     let proc;
     try { proc = ensureWorker(); } catch (err) { reject(err); return; }
@@ -572,7 +572,7 @@ async function sendWorkerWithRetry(req, { retryOnTimeout = true } = {}) {
   }
 }
 
-async function queryReport({ period = "default", start = "", end = "", model = "", q = "", limit = 250, offset = 0, bypassCache = false } = {}) {
+async function queryReport({ period = "default", start = "", end = "", model = "", q = "", source = "", limit = 250, offset = 0, bypassCache = false } = {}) {
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
@@ -582,6 +582,7 @@ async function queryReport({ period = "default", start = "", end = "", model = "
   const selectedOffset = Number.isFinite(numOffset) && numOffset > 0 ? Math.min(10_000_000, Math.floor(numOffset)) : 0;
   const selectedModel = typeof model === "string" ? model.trim().slice(0, 128) : "";
   const selectedQ = typeof q === "string" ? q.trim().slice(0, 128) : "";
+  const selectedSource = typeof source === "string" ? source.trim().slice(0, 48) : "";
 
   const key = JSON.stringify([
     selectedPeriod,
@@ -591,6 +592,7 @@ async function queryReport({ period = "default", start = "", end = "", model = "
     selectedOffset,
     selectedModel,
     selectedQ,
+    selectedSource,
   ]);
   const reqEpoch = cacheEpoch;
   const skipCache = Boolean(bypassCache) || settingsWritesInFlight > 0;
@@ -608,6 +610,7 @@ async function queryReport({ period = "default", start = "", end = "", model = "
       end: selectedEnd,
       model: selectedModel,
       q: selectedQ,
+      source: selectedSource,
       limit: selectedLimit,
       offset: selectedOffset,
     },
@@ -771,6 +774,7 @@ async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", p
     const end = url.searchParams.get("end") || "";
     const model = url.searchParams.get("model") || "";
     const q = url.searchParams.get("q") || "";
+    const source = url.searchParams.get("source") || "";
     // Match frontend default fetchLimit=250 so cold-boot inflight query coalesces cleanly
     const limit = 250;
     const t0 = Date.now();
@@ -778,7 +782,7 @@ async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", p
     let bootTimer = null;
     try {
       bootData = await Promise.race([
-        queryReport({ period, start, end, model, q, limit }),
+        queryReport({ period, start, end, model, q, source, limit }),
         new Promise((resolve) => {
           bootTimer = setTimeout(() => resolve(null), 260);
         }),
@@ -1165,6 +1169,7 @@ export async function startServer({ port = 3499 } = {}) {
             end: url.searchParams.get("end") || "",
             model: url.searchParams.get("model") || "",
             q: url.searchParams.get("q") || "",
+            source: url.searchParams.get("source") || "",
             limit: url.searchParams.get("limit") || 250,
             offset: url.searchParams.get("offset") || 0,
             bypassCache: freshParam === "1" || freshParam === "true",

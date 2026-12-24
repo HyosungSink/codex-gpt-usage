@@ -49,6 +49,9 @@
       rangeToToday: "至今日",
       allModels: "全部模型",
       clearModelFilter: (m) => `清除模型筛选：${m}`,
+      allSources: (n) => `全部 (${n})`,
+      primarySource: "本机",
+      sourceFilterAria: "筛选数据来源目录",
       kpi: {
         ttft: "平均首字耗时 (TTFT)",
         ttftSub: (exact, roll, cov) => `精确日志 ${exact} · 会话估算 ${roll} · 覆盖 ${cov}`,
@@ -120,6 +123,7 @@
       srcEst: "估算",
       detail: {
         time: "完整时间",
+        source: "数据来源",
         session: "会话 ID",
         respId: "Response ID",
         timingSrc: "首字数据来源",
@@ -191,8 +195,9 @@
             zstandard: "zstandard",
             libzstd: "libzstd 进程内流式解压",
             zstd_cli: "zstd 管道流式解压",
+            plain_jsonl: "历史 JSONL 分片",
           };
-          if (zst.backend === "unavailable") {
+          if (zst.backend === "unavailable" && !(Number(zst.cold_jsonl_files) > 0)) {
             return { cls: "warn", txt: "未检测到 zstd 解压库（可安装 brew install zstd 或升级 Python 3.14+）" };
           }
           const bLbl = bMap[zst.backend] || zst.backend || "zstd";
@@ -200,7 +205,11 @@
           const done = Number(zst.indexed_files || 0);
           const pend = Number(zst.pending_files || 0);
           const fail = Number(zst.failed_files || 0);
-          const failTxt = fail > 0 ? ` · ${fail} 个损坏跳过` : "";
+          const unread = Number(zst.unreadable_files || 0);
+          const skipParts = [];
+          if (fail > 0) skipParts.push(`${fail} 个损坏跳过`);
+          if (unread > 0) skipParts.push(`${unread} 个无权限跳过`);
+          const failTxt = skipParts.length ? ` · ${skipParts.join(" · ")}` : "";
           if (tot === 0) return { cls: "", txt: `未发现 .jsonl.zst 历史归档（${bLbl} 已就绪）` };
           if (zst.indexing && pend > 0) {
             return { cls: "ok", txt: `后台低负载索引中 · ${done} / ${tot} 个（${bLbl}${failTxt}）` };
@@ -208,18 +217,34 @@
           if (pend > 0) {
             return { cls: "", txt: `已缓存 ${done} / ${tot} 个 · 待索引 ${pend} 个（${bLbl}${failTxt}）` };
           }
-          if (fail > 0 && done === 0) {
-            return { cls: "warn", txt: `0 / ${tot} 个历史归档可读（${fail} 个损坏跳过 · ${bLbl}）` };
+          if ((fail > 0 || unread > 0) && done === 0) {
+            return { cls: "warn", txt: `0 / ${tot} 个历史归档可读（${skipParts.join(" · ")} · ${bLbl}）` };
           }
-          if (fail > 0) {
-            return { cls: "ok", txt: `已索引 ${done} / ${tot} 个历史归档 · ${fail} 个损坏跳过（${bLbl}）` };
+          if (fail > 0 || unread > 0) {
+            return { cls: "ok", txt: `已索引 ${done} / ${tot} 个历史归档${failTxt}（${bLbl}）` };
           }
           return { cls: "ok", txt: `已全部索引 ${done} / ${tot} 个历史归档 · 按月分片缓存（${bLbl}）` };
         },
         archivedLabel: "包含已归档会话（archived_sessions）",
-        archivedDesc: "同时只读扫描 ~/.codex/archived_sessions 目录中的历史 JSONL 与 .jsonl.zst 记录",
+        archivedDesc: "同时只读扫描 ~/.codex/archived_sessions 及额外目录中的历史 JSONL 与 .jsonl.zst 记录",
         quotaLabel: "显示官方剩余额度",
         quotaDesc: "直接读取 rollout-*.jsonl 中内嵌的 rate_limits 剩余比例与重置倒计时（零网络请求、零外部 CLI）",
+        secSources: "多设备 / 额外 .codex 目录",
+        sourcesDesc: "可添加其他电脑同步或备份到本机的完整 .codex 目录，严格只读扫描 sessions/（绝不写入任何文件），旧历史会话自动按月分片后台缓存且不阻塞前台。",
+        primaryDirLabel: "本机主目录（~/.codex）",
+        primaryDirTag: "主目录 · 始终启用",
+        sourceStatusOk: (files, reqs, pend) => pend > 0
+          ? `已读取 ${files} 个文件 · ${reqs} 笔请求 · 后台索引中（剩余 ${pend} 个）`
+          : `正常 · ${files} 个文件 · ${reqs} 笔请求`,
+        sourceStatusMissing: "目录不存在或无读取权限",
+        sourceStatusDisabled: "已停用（本地缓存保留）",
+        addPathPlaceholder: "输入额外 .codex 目录绝对路径，如 /Users/other/.codex",
+        addLabelPlaceholder: "设备别名（可选，如 Mac Mini）",
+        addDirBtn: "添加目录",
+        removeDirAria: (lbl) => `移除目录 ${lbl}`,
+        addDirInvalid: "请输入有效的绝对路径（不能为根目录）",
+        addDirDup: "该目录已在列表中",
+        addDirLimit: "最多支持添加 16 个额外目录",
         secPrefs: "展示与刷新偏好",
         langLabel: "界面语言",
         langDesc: "跟随宿主/浏览器或手动指定语言",
@@ -248,7 +273,7 @@
         about4Title: "服务隔离与沙箱安全",
         about4Desc: "HTTP 服务仅监听 127.0.0.1，启用 Host 白名单、Origin + 每启 X-Page-Token 沙箱鉴权、单次请求 CSP Nonce 与严格 MIME 校验；缓存与配置仅存于 ~/.cache/codex-gpt-usage 与 ~/.config/codex-gpt-usage（0600 权限）。",
       },
-      footerNote: (files, sq, zst) => {
+      footerNote: (files, sq, zst, sources) => {
         const mode = sq?.mode || "disabled";
         const modeText = mode === "disabled"
           ? "纯文本零 SQLite 模式"
@@ -257,20 +282,25 @@
             : mode === "missing"
               ? "纯文本会话估算模式"
               : "WAL 安全只读增强";
+        const enabledSrcs = Array.isArray(sources) ? sources.filter((s) => s && s.enabled) : [];
+        const srcPrefix = enabledSrcs.length > 1
+          ? `${enabledSrcs.length} 个目录（${enabledSrcs.map((s) => (s.is_primary ? "本机" : (s.label || s.id))).join("、")}）共 `
+          : "本机 ";
         let zstPart = "";
-        if (zst?.enabled && zst.backend !== "unavailable" && Number(zst.total_files) > 0) {
+        if (zst?.enabled && Number(zst.total_files) > 0 && (zst.backend !== "unavailable" || Number(zst.cold_jsonl_files) > 0)) {
           const done = Number(zst.indexed_files || 0);
           const tot = Number(zst.total_files || 0);
           const pend = Number(zst.pending_files || 0);
+          const archLbl = Number(zst.cold_jsonl_files) > 0 ? "历史归档" : ".zst 历史归档";
           if (zst.indexing && pend > 0) {
-            zstPart = `（含 ${done}/${tot} 个 .zst 历史归档，后台索引中）`;
+            zstPart = `（含 ${done}/${tot} 个${archLbl}，后台索引中）`;
           } else if (done > 0 && pend > 0) {
-            zstPart = `（含 ${done}/${tot} 个 .zst 历史归档）`;
+            zstPart = `（含 ${done}/${tot} 个${archLbl}）`;
           } else if (done > 0) {
-            zstPart = `（含 ${done} 个 .zst 历史归档）`;
+            zstPart = `（含 ${done} 个${archLbl}）`;
           }
         }
-        return `只读解析 ${Number(files) || 0} 个本机 Codex 会话文件${zstPart} · ${modeText} · 零对话内容存储 · 费用为本地参考估算`;
+        return `只读解析 ${srcPrefix}${Number(files) || 0} 个 Codex 会话文件${zstPart} · ${modeText} · 零对话内容存储 · 费用为本地参考估算`;
       },
     },
     en: {
@@ -320,6 +350,9 @@
       rangeToToday: "To Today",
       allModels: "All models",
       clearModelFilter: (m) => `Clear model filter: ${m}`,
+      allSources: (n) => `All (${n})`,
+      primarySource: "Local",
+      sourceFilterAria: "Filter by data source",
       kpi: {
         ttft: "Avg Time to First Token",
         ttftSub: (exact, roll, cov) => `Exact log ${exact} · Rollout est. ${roll} · Coverage ${cov}`,
@@ -391,6 +424,7 @@
       srcEst: "Est",
       detail: {
         time: "Timestamp",
+        source: "Data Source",
         session: "Session ID",
         respId: "Response ID",
         timingSrc: "TTFT Source",
@@ -462,8 +496,9 @@
             zstandard: "zstandard",
             libzstd: "in-process libzstd stream",
             zstd_cli: "zstd pipe stream",
+            plain_jsonl: "sharded history JSONL",
           };
-          if (zst.backend === "unavailable") {
+          if (zst.backend === "unavailable" && !(Number(zst.cold_jsonl_files) > 0)) {
             return { cls: "warn", txt: "No zstd decoder detected (install zstd or upgrade to Python 3.14+)" };
           }
           const bLbl = bMap[zst.backend] || zst.backend || "zstd";
@@ -471,7 +506,11 @@
           const done = Number(zst.indexed_files || 0);
           const pend = Number(zst.pending_files || 0);
           const fail = Number(zst.failed_files || 0);
-          const failTxt = fail > 0 ? ` · ${fail} skipped` : "";
+          const unread = Number(zst.unreadable_files || 0);
+          const skipParts = [];
+          if (fail > 0) skipParts.push(`${fail} corrupt skipped`);
+          if (unread > 0) skipParts.push(`${unread} unreadable skipped`);
+          const failTxt = skipParts.length ? ` · ${skipParts.join(" · ")}` : "";
           if (tot === 0) return { cls: "", txt: `No .jsonl.zst archives found (${bLbl} ready)` };
           if (zst.indexing && pend > 0) {
             return { cls: "ok", txt: `Background indexing · ${done} / ${tot} archives (${bLbl}${failTxt})` };
@@ -479,18 +518,34 @@
           if (pend > 0) {
             return { cls: "", txt: `Cached ${done} / ${tot} · ${pend} pending (${bLbl}${failTxt})` };
           }
-          if (fail > 0 && done === 0) {
-            return { cls: "warn", txt: `0 / ${tot} archives readable (${fail} corrupt skipped · ${bLbl})` };
+          if ((fail > 0 || unread > 0) && done === 0) {
+            return { cls: "warn", txt: `0 / ${tot} archives readable (${skipParts.join(" · ")} · ${bLbl})` };
           }
-          if (fail > 0) {
-            return { cls: "ok", txt: `Indexed ${done} / ${tot} archives · ${fail} skipped (${bLbl})` };
+          if (fail > 0 || unread > 0) {
+            return { cls: "ok", txt: `Indexed ${done} / ${tot} archives${failTxt} (${bLbl})` };
           }
           return { cls: "ok", txt: `Indexed ${done} / ${tot} archives · monthly sharded cache (${bLbl})` };
         },
         archivedLabel: "Include archived sessions (archived_sessions)",
-        archivedDesc: "Also scan historical JSONL and .jsonl.zst files under ~/.codex/archived_sessions",
+        archivedDesc: "Also scan historical JSONL and .jsonl.zst files under ~/.codex/archived_sessions and extra directories",
         quotaLabel: "Show official quota",
         quotaDesc: "Reads rate_limits embedded inside local rollout-*.jsonl (zero network or CLI calls)",
+        secSources: "Multi-Device / Extra .codex Directories",
+        sourcesDesc: "Add synced or copied .codex directories from other machines (strictly read-only on sessions/; older history is indexed into monthly gzip shards in the background with zero lag).",
+        primaryDirLabel: "Primary directory (~/.codex)",
+        primaryDirTag: "Primary · Always on",
+        sourceStatusOk: (files, reqs, pend) => pend > 0
+          ? `${files} files · ${reqs} requests · indexing (${pend} pending)`
+          : `Ready · ${files} files · ${reqs} requests`,
+        sourceStatusMissing: "Directory not found or unreadable",
+        sourceStatusDisabled: "Disabled (local cache preserved)",
+        addPathPlaceholder: "Absolute path to extra .codex directory, e.g. /Users/other/.codex",
+        addLabelPlaceholder: "Device label (optional, e.g. Mac Mini)",
+        addDirBtn: "Add directory",
+        removeDirAria: (lbl) => `Remove directory ${lbl}`,
+        addDirInvalid: "Enter a valid absolute path (not filesystem root)",
+        addDirDup: "This directory is already configured",
+        addDirLimit: "Up to 16 extra directories are supported",
         secPrefs: "Display & Refresh Preferences",
         langLabel: "Language",
         langDesc: "Follow host/browser locale or pick explicitly",
@@ -519,7 +574,7 @@
         about4Title: "Local Isolation & Sandbox Hardening",
         about4Desc: "Binds strictly to 127.0.0.1 with Host whitelist, Origin + per-boot X-Page-Token sandbox auth, per-request CSP nonces, and strict MIME checks; local cache/settings use 0600 permissions.",
       },
-      footerNote: (files, sq, zst) => {
+      footerNote: (files, sq, zst, sources) => {
         const mode = sq?.mode || "disabled";
         const modeText = mode === "disabled"
           ? "Plaintext-only mode"
@@ -528,20 +583,25 @@
             : mode === "missing"
               ? "Rollout estimate mode"
               : "WAL-safe exact mode";
+        const enabledSrcs = Array.isArray(sources) ? sources.filter((s) => s && s.enabled) : [];
+        const srcPrefix = enabledSrcs.length > 1
+          ? `${enabledSrcs.length} directories (${enabledSrcs.map((s) => (s.is_primary ? "Local" : (s.label || s.id))).join(", ")}) · `
+          : "";
         let zstPart = "";
-        if (zst?.enabled && zst.backend !== "unavailable" && Number(zst.total_files) > 0) {
+        if (zst?.enabled && Number(zst.total_files) > 0 && (zst.backend !== "unavailable" || Number(zst.cold_jsonl_files) > 0)) {
           const done = Number(zst.indexed_files || 0);
           const tot = Number(zst.total_files || 0);
           const pend = Number(zst.pending_files || 0);
+          const archLbl = Number(zst.cold_jsonl_files) > 0 ? "archived sessions" : ".zst archives";
           if (zst.indexing && pend > 0) {
-            zstPart = ` (incl. ${done}/${tot} .zst archives, indexing…)`;
+            zstPart = ` (incl. ${done}/${tot} ${archLbl}, indexing…)`;
           } else if (done > 0 && pend > 0) {
-            zstPart = ` (incl. ${done}/${tot} .zst archives)`;
+            zstPart = ` (incl. ${done}/${tot} ${archLbl})`;
           } else if (done > 0) {
-            zstPart = ` (incl. ${done} .zst archives)`;
+            zstPart = ` (incl. ${done} ${archLbl})`;
           }
         }
-        return `Read-only from ${Number(files) || 0} local Codex sessions${zstPart} · ${modeText} · Zero prompt content stored · Cost is estimated`;
+        return `Read-only from ${srcPrefix}${Number(files) || 0} Codex sessions${zstPart} · ${modeText} · Zero prompt content stored · Cost is estimated`;
       },
     },
   };
@@ -710,7 +770,7 @@
     return { offset, limit };
   }
 
-  function filterClientRequests(reqs, selectedModel, searchText) {
+  function filterClientRequests(reqs, selectedModel, searchText, sourceNameById = null) {
     const list = Array.isArray(reqs) ? reqs : [];
     const mFilter = String(selectedModel || "").trim().toLowerCase();
     const qFilter = String(searchText || "").trim().toLowerCase();
@@ -719,7 +779,8 @@
       if (!r || typeof r !== "object") return false;
       if (mFilter && String(r.model || "").toLowerCase() !== mFilter) return false;
       if (qFilter) {
-        const hay = `${r.model || ""} ${r.raw_model || ""} ${r.effort || ""} ${r.service_tier || ""} ${r.session_id || ""} ${r.timing_source || ""} ${r.first_item_type || ""} ${r.call_kind || ""}`.toLowerCase();
+        const sLbl = (sourceNameById && r.source_id && sourceNameById[r.source_id]) ? sourceNameById[r.source_id] : "";
+        const hay = `${r.model || ""} ${r.raw_model || ""} ${r.effort || ""} ${r.service_tier || ""} ${r.session_id || ""} ${r.timing_source || ""} ${r.first_item_type || ""} ${r.call_kind || ""} ${sLbl}`.toLowerCase();
         if (!hay.includes(qFilter)) return false;
       }
       return true;
@@ -998,6 +1059,7 @@
       include_zst: true,
       include_archived: false,
       show_quota: true,
+      extra_codex_homes: [],
     };
 
     const state = {
@@ -1015,15 +1077,19 @@
       additiveMode: "cumulative",
       cacheZoom: true,
       selectedModel: (params.get("model") || "").trim() || null,
+      selectedSource: (params.get("source") || "").trim(),
       search: (params.get("q") || "").trim(),
       page: 1,
       fetchOffset: 0,
       fetchLimit: 250,
       expandedRow: null,
-      settings: { ...defaultSettings },
+      settings: { ...defaultSettings, extra_codex_homes: [] },
       settingsHydrated: false,
       saveState: "",
       saveError: "",
+      newExtraPath: "",
+      newExtraLabel: "",
+      extraDirError: "",
       data: null,
       decodedRef: null,
       decoded: null,
@@ -1087,6 +1153,8 @@
         else nextUrl.searchParams.delete("end");
         if (state.selectedModel) nextUrl.searchParams.set("model", state.selectedModel);
         else nextUrl.searchParams.delete("model");
+        if (state.selectedSource) nextUrl.searchParams.set("source", state.selectedSource);
+        else nextUrl.searchParams.delete("source");
         if (state.search.trim()) nextUrl.searchParams.set("q", state.search.trim());
         else nextUrl.searchParams.delete("q");
         nextUrl.searchParams.set("_rt", String(Date.now()));
@@ -1256,15 +1324,23 @@
         Boolean(b.expired),
         b.resets_at ?? null,
       ]);
+      const srcFp = (d.sources || []).map((s) => [
+        s.id || "",
+        Boolean(s.enabled),
+        Boolean(s.exists),
+        Number(s.files || 0),
+        Number(s.pending_files || 0),
+        Number(s.requests || 0),
+      ]);
       return JSON.stringify([
-        d.period, d.start_date, d.end_date, d.requests_total, d.requests_matched, d.requests_offset,
+        d.period, d.start_date, d.end_date, d.source_filter || "", d.requests_total, d.requests_matched, d.requests_offset,
         d.requests_filter?.model, d.requests_filter?.q,
         tot.requests, tot.tokens, tot.avg_ttft_ms, tot.p95_ttft_ms, tot.avg_duration_ms, tot.avg_speed,
         tot.cache_hit, tot.cost, tot.sqlite_ttft_count,
         d.sqlite?.mode, d.sqlite?.last_id, d.sqlite?.last_error, d.sqlite?.spans_cached,
         d.data_bounds?.min_day, d.data_bounds?.max_day,
         hmDays.length, hmReqs, hmToks,
-        d.quota?.updated_ms, d.quota?.plan_type || "", qBuckets, d.settings,
+        d.quota?.updated_ms, d.quota?.plan_type || "", qBuckets, srcFp, d.settings,
       ]);
     }
 
@@ -1320,7 +1396,7 @@
         }
       }
       const foot = mount.querySelector("#foot-note");
-      const nextFoot = tr.footerNote(payload.files || 0, sq, zst);
+      const nextFoot = tr.footerNote(payload.files || 0, sq, zst, payload.sources);
       if (foot && foot.textContent !== nextFoot) foot.textContent = nextFoot;
       const zstPill = mount.querySelector("#zst-status-pill");
       if (zstPill) {
@@ -1335,6 +1411,24 @@
         const nextCls = `status-pill ${sInfo.cls}`.trim();
         if (sqPill.className !== nextCls) sqPill.className = nextCls;
         if (sqPill.textContent !== sInfo.txt) sqPill.textContent = sInfo.txt;
+      }
+      for (const sm of (payload.sources || [])) {
+        if (!sm || !sm.id) continue;
+        const sp = mount.querySelector(`#src-status-pill-${CSS?.escape ? CSS.escape(sm.id) : sm.id}`);
+        if (!sp) continue;
+        let nextCls = "status-pill";
+        let nextTxt = "";
+        if (!sm.enabled) {
+          nextTxt = tr.settings.sourceStatusDisabled;
+        } else if (!sm.exists) {
+          nextCls = "status-pill warn";
+          nextTxt = tr.settings.sourceStatusMissing;
+        } else {
+          nextCls = "status-pill ok";
+          nextTxt = tr.settings.sourceStatusOk(sm.files || 0, sm.requests_all ?? sm.requests ?? 0, sm.pending_files || 0);
+        }
+        if (sp.className !== nextCls) sp.className = nextCls;
+        if (sp.textContent !== nextTxt) sp.textContent = nextTxt;
       }
     }
 
@@ -1375,7 +1469,10 @@
 
     function applySettings(s, isFirst = false) {
       if (!s || typeof s !== "object") return;
-      state.settings = { ...state.settings, ...s };
+      const nextExtras = Array.isArray(s.extra_codex_homes)
+        ? s.extra_codex_homes.map((x) => ({ path: String(x.path || ""), label: String(x.label || ""), enabled: x.enabled !== false }))
+        : (Array.isArray(state.settings.extra_codex_homes) ? state.settings.extra_codex_homes : []);
+      state.settings = { ...state.settings, ...s, extra_codex_homes: nextExtras };
       state.lang = state.settings.lang === "auto" ? hostLang : state.settings.lang;
       const pageSize = Math.max(1, Math.min(500, Number(state.settings.rows_per_page || 20)));
       state.fetchLimit = Math.max(250, pageSize * 2);
@@ -1423,13 +1520,24 @@
       return !rf.model && !rf.q && (data.requests_offset || 0) === 0 && loaded >= total;
     }
 
+    function getSourceNameMap(data) {
+      const tr = t();
+      const map = { primary: tr.primarySource };
+      for (const s of (data?.sources || [])) {
+        if (!s || !s.id) continue;
+        map[s.id] = s.is_primary ? tr.primarySource : (s.label || s.id);
+      }
+      return map;
+    }
+
     function getRequestView(data) {
       const allReqs = data?.requests || [];
       const pageSize = Math.max(1, Math.min(500, Number(state.settings.rows_per_page || 20)));
       const wantModel = state.selectedModel || "";
       const wantQ = state.search.trim();
       const localFilter = canFilterLocally(data);
-      const list = localFilter ? filterClientRequests(allReqs, wantModel, wantQ) : allReqs;
+      const srcMap = localFilter ? getSourceNameMap(data) : null;
+      const list = localFilter ? filterClientRequests(allReqs, wantModel, wantQ, srcMap) : allReqs;
       const totalMatched = localFilter ? list.length : (data?.requests_matched ?? list.length);
       const offset = localFilter ? 0 : (data?.requests_offset || 0);
       const totalPages = Math.max(1, Math.ceil(totalMatched / pageSize));
@@ -1511,6 +1619,7 @@
       if (state.period === "custom" && state.customStart) qs.set("start", state.customStart);
       if (state.period === "custom" && state.customEnd) qs.set("end", state.customEnd);
       if (state.selectedModel) qs.set("model", state.selectedModel);
+      if (state.selectedSource) qs.set("source", state.selectedSource);
       if (state.search.trim()) qs.set("q", state.search.trim());
       qs.set("limit", String(state.fetchLimit));
       if (state.fetchOffset > 0) qs.set("offset", String(state.fetchOffset));
@@ -1855,7 +1964,13 @@
       settingsEpoch += 1;
       const needsDataReload = Boolean(
         reset ||
-        (patch && (patch.use_logs_sqlite !== undefined || patch.include_zst !== undefined || patch.include_archived !== undefined || patch.show_quota !== undefined))
+        (patch && (
+          patch.use_logs_sqlite !== undefined ||
+          patch.include_zst !== undefined ||
+          patch.include_archived !== undefined ||
+          patch.show_quota !== undefined ||
+          patch.extra_codex_homes !== undefined
+        ))
       );
       if (reset) {
         queuedReset = true;
@@ -1863,12 +1978,18 @@
         queuedNeedsReload = true;
         pendingTouchedScale = true;
         pendingTouchedAdd = true;
+        state.selectedSource = "";
         state.page = 1;
         state.fetchOffset = 0;
         applySettings(defaultSettings, true);
       } else if (patch) {
         queuedPatch = { ...(queuedPatch || {}), ...patch };
         if (needsDataReload) queuedNeedsReload = true;
+        if (patch.extra_codex_homes !== undefined) {
+          state.selectedSource = "";
+          state.page = 1;
+          state.fetchOffset = 0;
+        }
         applySettings({ ...state.settings, ...patch }, false);
         if (patch.default_x_scale) {
           state.xScale = patch.default_x_scale;
@@ -3637,9 +3758,13 @@
            </div>`
         : "";
 
+      const enabledSources = (data.sources || []).filter((s) => s && s.enabled);
+      const multiSource = enabledSources.length > 1;
+      const sourceNameById = getSourceNameMap(data);
+
       const rowsHtml = view.shown.length
         ? view.shown.map((r) => {
-            const rk = `${r.session_id || ""}:${r.step || 0}:${r.ts_ms || 0}:${r.response_id || ""}`;
+            const rk = `${r.source_id || "primary"}:${r.session_id || ""}:${r.step || 0}:${r.ts_ms || 0}:${r.response_id || ""}`;
             const isExp = state.expandedRow === rk;
             const normEff = String(r.effort || "").toLowerCase();
             const effCls = sem && SAFE_EFFORT_CLASSES.has(normEff) ? ` eff-${normEff}` : "";
@@ -3648,6 +3773,10 @@
             const tierLabel = tr.tiers[tierKey] || r.service_tier || tr.tiers.default;
             const tierBadge = r.service_tier && tierKey !== "default"
               ? `<span class="badge-tier" title="${esc(`service_tier: ${tierKey}`)}">${esc(tierLabel)}</span>`
+              : "";
+            const rowSrcName = sourceNameById[r.source_id || "primary"] || tr.primarySource;
+            const sourceBadge = multiSource
+              ? `<span class="badge-source${r.source_id && r.source_id !== "primary" ? " extra" : ""}">${esc(rowSrcName)}</span>`
               : "";
             const srcBadge = r.timing_source === "sqlite_log"
               ? `<span class="badge-src exact" title="${esc(tr.srcLabels.sqlite_log)}">${esc(tr.srcExact)}</span>`
@@ -3670,6 +3799,7 @@
                   <td colspan="10">
                     <div class="detail-grid">
                       <div><div class="detail-item-label">${esc(tr.detail.time)}</div><div class="detail-item-val num">${esc(r.time)}</div></div>
+                      ${multiSource ? `<div><div class="detail-item-label">${esc(tr.detail.source)}</div><div class="detail-item-val">${esc(rowSrcName)}</div></div>` : ""}
                       <div><div class="detail-item-label">${esc(tr.detail.session)}</div><div class="detail-item-val mono">${esc(r.session_id)}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.respId)}</div><div class="detail-item-val mono">${esc(r.response_id || "—")}</div></div>
                       <div><div class="detail-item-label">${esc(tr.detail.timingSrc)}</div><div class="detail-item-val">${esc(tr.srcLabels[r.timing_source] || r.timing_source)}</div></div>
@@ -3688,7 +3818,7 @@
             return `
               <tr class="req-row${isExp ? " expanded" : ""}" data-row-key="${esc(rk)}" tabindex="0" role="button" aria-expanded="${isExp ? "true" : "false"}">
                 <td class="left num">${esc(fmtReqTime(r.time))}</td>
-                <td class="left"><span class="model-dot" style="background:${hashColor(r.model)};display:inline-block;margin-right:6px"></span><strong>${esc(r.model)}</strong>${effBadge}${tierBadge}</td>
+                <td class="left"><span class="model-dot" style="background:${hashColor(r.model)};display:inline-block;margin-right:6px"></span><strong>${esc(r.model)}</strong>${effBadge}${tierBadge}${sourceBadge}</td>
                 <td class="num">${esc(compact(r.input_total))}</td>
                 <td class="num">${esc(compact(r.output))}${r.reasoning_tokens > 0 ? ` <span class="muted-cell">(${Math.round((r.reasoning_tokens / Math.max(1, r.output)) * 100)}%)</span>` : ""}</td>
                 <td class="num ${hitCls}">${esc(pct(r.cache_hit))}</td>
@@ -3762,6 +3892,50 @@
       const sqInfo = st.sqliteStatus(data?.sqlite, cfg.use_logs_sqlite);
       const zstInfo = st.zstStatus(data?.zst, cfg.include_zst);
 
+      const extraHomes = Array.isArray(cfg.extra_codex_homes) ? cfg.extra_codex_homes : [];
+      const srcList = Array.isArray(data?.sources) ? data.sources : [];
+      const primaryMeta = srcList.find((s) => s && s.is_primary) || null;
+      const srcMetaByPath = new Map();
+      for (const s of srcList) {
+        if (s && !s.is_primary && s.path) srcMetaByPath.set(s.path, s);
+      }
+
+      const primaryStatusHtml = primaryMeta
+        ? (primaryMeta.exists
+          ? `<div class="status-pill ok" id="src-status-pill-primary">${esc(st.sourceStatusOk(primaryMeta.files || 0, primaryMeta.requests_all ?? primaryMeta.requests ?? 0, primaryMeta.pending_files || 0))}</div>`
+          : `<div class="status-pill warn" id="src-status-pill-primary">${esc(st.sourceStatusMissing)}</div>`)
+        : "";
+
+      const extraRowsHtml = extraHomes.map((item, idx) => {
+        const sm = srcMetaByPath.get(item.path) || null;
+        let pillCls = "";
+        let pillTxt = "";
+        if (!item.enabled) {
+          pillTxt = st.sourceStatusDisabled;
+        } else if (sm && !sm.exists) {
+          pillCls = "warn";
+          pillTxt = st.sourceStatusMissing;
+        } else if (sm) {
+          pillCls = "ok";
+          pillTxt = st.sourceStatusOk(sm.files || 0, sm.requests_all ?? sm.requests ?? 0, sm.pending_files || 0);
+        }
+        const pillIdAttr = sm?.id ? ` id="src-status-pill-${esc(sm.id)}"` : "";
+        return `
+          <div class="extra-dir-row">
+            <div class="extra-dir-meta">
+              <div class="extra-dir-head">
+                <span class="settings-row-label">${esc(item.label || item.path)}</span>
+              </div>
+              <div class="extra-dir-path mono">${esc(item.path)}</div>
+              ${pillTxt ? `<div class="status-pill ${pillCls}"${pillIdAttr}>${esc(pillTxt)}</div>` : ""}
+            </div>
+            <div class="extra-dir-actions">
+              <button class="toggle-switch${item.enabled ? " on" : ""}" type="button" role="switch" aria-checked="${item.enabled ? "true" : "false"}" aria-label="${esc(item.label || item.path)}" data-extra-toggle="${idx}"><span class="toggle-knob"></span></button>
+              <button class="danger-icon-btn" type="button" data-extra-remove="${idx}" aria-label="${esc(st.removeDirAria(item.label || item.path))}" title="${esc(st.removeDirAria(item.label || item.path))}">×</button>
+            </div>
+          </div>`;
+      }).join("");
+
       return `
         <section class="settings-page">
           <div class="settings-header">
@@ -3773,6 +3947,33 @@
               <span id="settings-save-badge" role="status" aria-live="polite">${renderSaveBadgeInner()}</span>
               <button class="more-btn" data-action="reset-settings" type="button">${esc(st.reset)}</button>
             </div>
+          </div>
+
+          <div class="card settings-card">
+            <div class="settings-card-head">${esc(st.secSources)}</div>
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <div class="settings-row-desc" style="margin-top:0">${esc(st.sourcesDesc)}</div>
+              </div>
+            </div>
+            <div class="extra-dir-list">
+              <div class="extra-dir-row primary">
+                <div class="extra-dir-meta">
+                  <div class="extra-dir-head">
+                    <span class="settings-row-label">${esc(st.primaryDirLabel)}</span>
+                    <span class="status-pill" style="margin-top:0">${esc(st.primaryDirTag)}</span>
+                  </div>
+                  ${primaryStatusHtml}
+                </div>
+              </div>
+              ${extraRowsHtml}
+            </div>
+            <div class="extra-dir-add">
+              <input class="text-input extra-path-input mono" id="extra-dir-path" type="text" value="${esc(state.newExtraPath)}" placeholder="${esc(st.addPathPlaceholder)}" aria-label="${esc(st.addPathPlaceholder)}"/>
+              <input class="text-input extra-label-input" id="extra-dir-label" type="text" maxlength="48" value="${esc(state.newExtraLabel)}" placeholder="${esc(st.addLabelPlaceholder)}" aria-label="${esc(st.addLabelPlaceholder)}"/>
+              <button class="primary-btn" data-action="add-extra-dir" type="button">${esc(st.addDirBtn)}</button>
+            </div>
+            ${state.extraDirError ? `<div class="extra-dir-error" role="alert">${esc(state.extraDirError)}</div>` : ""}
           </div>
 
           <div class="card settings-card">
@@ -3924,6 +4125,33 @@
         ? (data.start_date === data.end_date ? data.start_date.slice(5) : `${data.start_date.slice(5)}~${data.end_date.slice(5)}`)
         : tr.periods.custom;
 
+      const enabledSources = (data.sources || []).filter((s) => s && s.enabled);
+      const effSource = data.source_filter || "";
+      if (state.selectedSource && !enabledSources.some((s) => s.id === state.selectedSource)) {
+        state.selectedSource = "";
+      }
+      let sourceControlHtml = "";
+      if (state.activeTab !== "settings" && enabledSources.length > 1) {
+        if (enabledSources.length <= 4) {
+          sourceControlHtml = `<div class="seg source-seg" role="group" aria-label="${esc(tr.sourceFilterAria)}">` +
+            `<button class="seg-btn${!effSource ? " active" : ""}" data-source="" aria-pressed="${!effSource ? "true" : "false"}" type="button">${esc(tr.allSources(enabledSources.length))}</button>` +
+            enabledSources.map((s) => {
+              const lbl = s.is_primary ? tr.primarySource : (s.label || s.id);
+              const active = effSource === s.id;
+              return `<button class="seg-btn${active ? " active" : ""}" data-source="${esc(s.id)}" aria-pressed="${active ? "true" : "false"}" type="button">${esc(lbl)}</button>`;
+            }).join("") +
+            `</div>`;
+        } else {
+          sourceControlHtml = `<select class="source-select" id="source-select" aria-label="${esc(tr.sourceFilterAria)}">` +
+            `<option value=""${!effSource ? " selected" : ""}>${esc(tr.allSources(enabledSources.length))}</option>` +
+            enabledSources.map((s) => {
+              const lbl = s.is_primary ? tr.primarySource : (s.label || s.id);
+              return `<option value="${esc(s.id)}"${effSource === s.id ? " selected" : ""}>${esc(lbl)}</option>`;
+            }).join("") +
+            `</select>`;
+        }
+      }
+
       const periodSeg = ["1h", "today", "7d", "30d", "all"].map((p) =>
         `<button class="seg-btn${state.period === p && !state.rangeOpen ? " active" : ""}" data-period="${p}" aria-pressed="${state.period === p && !state.rangeOpen ? "true" : "false"}" type="button">${esc(tr.periods[p])}</button>`
       ).join("") + `<button class="seg-btn${state.period === "custom" || state.rangeOpen ? " active" : ""}" data-action="toggle-custom" aria-pressed="${state.period === "custom" || state.rangeOpen ? "true" : "false"}" type="button">${ICONS.cal}<span>${esc(customLbl)}</span></button>`;
@@ -3971,6 +4199,7 @@
               </div>
             </div>
             <div class="topbar-controls">
+              ${sourceControlHtml}
               ${state.activeTab !== "settings" ? `<div class="seg">${periodSeg}</div>` : ""}
               <button class="icon-btn square" data-action="theme" title="${esc(tr.themeToggle)}" aria-label="${esc(tr.themeToggle)}" type="button">${isDark() ? ICONS.sun : ICONS.moon}</button>
               ${state.activeTab !== "settings" ? `<button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>` : ""}
@@ -3981,7 +4210,7 @@
           ${customBar}
           <main id="panel-${state.activeTab}" role="tabpanel" aria-labelledby="tab-${state.activeTab}">${bodyHtml}</main>
           <footer class="foot">
-            <span id="foot-note">${esc(tr.footerNote(data.files || 0, sq, zst))}</span>
+            <span id="foot-note">${esc(tr.footerNote(data.files || 0, sq, zst, data.sources))}</span>
           </footer>
         </div>`;
 
@@ -4402,6 +4631,107 @@
           if (!key) return;
           const val = (key === "rows_per_page" || key === "auto_refresh_sec") ? Number(raw) : raw;
           if (state.settings[key] !== val) saveSettingsPatch({ [key]: val }, { forceRender: true });
+        });
+      });
+
+      mount.querySelectorAll("[data-source]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const sid = btn.getAttribute("data-source") || "";
+          if (sid === state.selectedSource) return;
+          state.selectedSource = sid;
+          state.page = 1;
+          state.fetchOffset = 0;
+          mount.querySelectorAll("[data-source]").forEach((b) => {
+            const isAct = (b.getAttribute("data-source") || "") === sid;
+            b.classList.toggle("active", isAct);
+            b.setAttribute("aria-pressed", isAct ? "true" : "false");
+          });
+          void refresh({ keepScroll: false, fresh: false, kind: "period" });
+        });
+      });
+
+      const sourceSel = mount.querySelector("#source-select");
+      if (sourceSel) {
+        sourceSel.addEventListener("change", () => {
+          state.selectedSource = sourceSel.value || "";
+          state.page = 1;
+          state.fetchOffset = 0;
+          void refresh({ keepScroll: false, fresh: false, kind: "period" });
+        });
+      }
+
+      mount.querySelectorAll("[data-extra-toggle]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.getAttribute("data-extra-toggle"));
+          const cur = Array.isArray(state.settings.extra_codex_homes) ? state.settings.extra_codex_homes : [];
+          if (!Number.isInteger(idx) || idx < 0 || idx >= cur.length) return;
+          const next = cur.map((x, i) => (i === idx ? { ...x, enabled: !x.enabled } : { ...x }));
+          state.extraDirError = "";
+          saveSettingsPatch({ extra_codex_homes: next }, { forceRender: true });
+        });
+      });
+
+      mount.querySelectorAll("[data-extra-remove]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.getAttribute("data-extra-remove"));
+          const cur = Array.isArray(state.settings.extra_codex_homes) ? state.settings.extra_codex_homes : [];
+          if (!Number.isInteger(idx) || idx < 0 || idx >= cur.length) return;
+          const next = cur.filter((_, i) => i !== idx).map((x) => ({ ...x }));
+          state.extraDirError = "";
+          saveSettingsPatch({ extra_codex_homes: next }, { forceRender: true });
+        });
+      });
+
+      const extraPathEl = mount.querySelector("#extra-dir-path");
+      const extraLabelEl = mount.querySelector("#extra-dir-label");
+      const addExtraBtn = mount.querySelector("[data-action='add-extra-dir']");
+      if (extraPathEl) {
+        extraPathEl.addEventListener("input", () => {
+          state.newExtraPath = extraPathEl.value;
+          if (state.extraDirError) state.extraDirError = "";
+        });
+      }
+      if (extraLabelEl) {
+        extraLabelEl.addEventListener("input", () => {
+          state.newExtraLabel = extraLabelEl.value;
+        });
+      }
+      const commitAddExtraDir = () => {
+        const st = t().settings;
+        const rawPath = (extraPathEl ? extraPathEl.value : state.newExtraPath).trim();
+        const rawLabel = (extraLabelEl ? extraLabelEl.value : state.newExtraLabel).trim().slice(0, 48);
+        const cur = Array.isArray(state.settings.extra_codex_homes) ? state.settings.extra_codex_homes : [];
+        if (cur.length >= 16) {
+          state.extraDirError = st.addDirLimit;
+          renderPreservingFocusAndScroll();
+          return;
+        }
+        const isAbs = rawPath.startsWith("/") || rawPath.startsWith("~/") || /^[A-Za-z]:[/\\]/.test(rawPath);
+        const cleanNorm = rawPath.replace(/\/+$/, "");
+        if (!rawPath || !isAbs || !cleanNorm || cleanNorm === "~" || /[\x00-\x1f\x7f]/.test(rawPath)) {
+          state.extraDirError = st.addDirInvalid;
+          renderPreservingFocusAndScroll();
+          return;
+        }
+        if (cur.some((x) => String(x.path || "").replace(/\/+$/, "") === cleanNorm)) {
+          state.extraDirError = st.addDirDup;
+          renderPreservingFocusAndScroll();
+          return;
+        }
+        const next = [...cur.map((x) => ({ ...x })), { path: cleanNorm, label: rawLabel, enabled: true }];
+        state.newExtraPath = "";
+        state.newExtraLabel = "";
+        state.extraDirError = "";
+        saveSettingsPatch({ extra_codex_homes: next }, { forceRender: true });
+      };
+      if (addExtraBtn) addExtraBtn.addEventListener("click", commitAddExtraDir);
+      [extraPathEl, extraLabelEl].forEach((el) => {
+        if (!el) return;
+        el.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" && !ev.isComposing) {
+            ev.preventDefault();
+            commitAddExtraDir();
+          }
         });
       });
 
