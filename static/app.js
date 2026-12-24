@@ -559,8 +559,35 @@
     bar: `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="5" y1="16" x2="5" y2="10"/><line x1="10" y1="16" x2="10" y2="5"/><line x1="15" y1="16" x2="15" y2="8"/></svg>`,
   };
 
-  const PALETTE_LIGHT = ["#059669", "#4338ca", "#b45309", "#0369a1", "#7e22ce", "#be123c", "#0f766e", "#c2410c"];
-  const PALETTE_DARK = ["#34d399", "#818cf8", "#fbbf24", "#38bdf8", "#c084fc", "#fb7185", "#2dd4bf", "#fb923c"];
+  // 12 maximally separated, perceptually distinct hues (ordered so top-N models never collide)
+  const PALETTE_LIGHT = [
+    "#059669", // Emerald Green
+    "#4338ca", // Indigo
+    "#d97706", // Amber Gold
+    "#e11d48", // Crimson Rose
+    "#0284c7", // Sky Blue
+    "#9333ea", // Vivid Violet
+    "#ea580c", // Tangerine Orange
+    "#0d9488", // Deep Teal
+    "#65a30d", // Olive Lime
+    "#db2777", // Magenta Pink
+    "#475569", // Cool Slate
+    "#92400e", // Chestnut Brown
+  ];
+  const PALETTE_DARK = [
+    "#34d399", // Emerald Green
+    "#818cf8", // Indigo
+    "#fbbf24", // Amber Gold
+    "#fb7185", // Coral Rose
+    "#38bdf8", // Sky Blue
+    "#c084fc", // Bright Violet
+    "#fb923c", // Bright Orange
+    "#2dd4bf", // Bright Teal
+    "#a3e635", // Lime Green
+    "#f472b6", // Hot Pink
+    "#94a3b8", // Cool Silver
+    "#d97706", // Warm Ochre
+  ];
   const SAFE_EFFORT_CLASSES = new Set(["low", "medium", "high", "xhigh", "max"]);
 
   function esc(v) {
@@ -1076,18 +1103,69 @@
       return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
     }
 
+    let modelColorCacheRef = null;
+    let modelColorCacheDark = null;
+    let modelColorMap = new Map();
+
+    function getModelColorMap(dark) {
+      const modelsArr = state.data?.models || [];
+      if (modelColorCacheRef === modelsArr && modelColorCacheDark === dark) {
+        return modelColorMap;
+      }
+      const pal = dark ? PALETTE_DARK : PALETTE_LIGHT;
+      const map = new Map();
+      const usedSlots = new Set();
+
+      // Reserve flagship signature colors ONLY for exact primary models present in current view
+      const names = [];
+      for (const m of modelsArr) {
+        const k = String(m?.model || "");
+        if (k && !names.includes(k)) names.push(k);
+      }
+      const pinIfPresent = (exactPred, slotIdx) => {
+        const hit = names.find((n) => !map.has(n) && exactPred(n));
+        if (hit && !usedSlots.has(slotIdx)) {
+          map.set(hit, pal[slotIdx]);
+          usedSlots.add(slotIdx);
+        }
+      };
+      pinIfPresent((n) => n === "gpt-6.3-astra" || n.startsWith("gpt-6.3-astra-"), 0);
+      pinIfPresent((n) => n === "gpt-6.2-sol" || n.startsWith("gpt-6.2-sol-"), 1);
+
+      // Assign every remaining visible model (ranked by volume) the next unused maximally distinct hue
+      let cursor = 0;
+      for (const n of names) {
+        if (map.has(n)) continue;
+        while (cursor < pal.length && usedSlots.has(cursor)) cursor++;
+        if (cursor < pal.length) {
+          map.set(n, pal[cursor]);
+          usedSlots.add(cursor);
+          cursor++;
+        } else {
+          // Beyond 12 simultaneous models, cycle deterministically
+          map.set(n, pal[map.size % pal.length]);
+        }
+      }
+
+      modelColorCacheRef = modelsArr;
+      modelColorCacheDark = dark;
+      modelColorMap = map;
+      return map;
+    }
+
     function hashColor(name) {
       const dark = isDark();
       const s = String(name || "");
-      if (s.includes("6.3-astra")) return dark ? "#34d399" : "#059669";
-      if (s.includes("6.2-sol")) return dark ? "#818cf8" : "#4338ca";
-      if (s.includes("6.2-astra") || s.includes("6-astra")) return dark ? "#38bdf8" : "#0369a1";
-      if (s.includes("sol")) return dark ? "#a5b4fc" : "#4f46e5";
-      if (s.includes("terra")) return dark ? "#fbbf24" : "#b45309";
-      if (s.includes("luna") || s.includes("mini")) return dark ? "#c084fc" : "#7e22ce";
-      let h = 0;
-      for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+      const mapped = getModelColorMap(dark).get(s);
+      if (mapped) return mapped;
       const pal = dark ? PALETTE_DARK : PALETTE_LIGHT;
+      if (s === "gpt-6.3-astra" || s.startsWith("gpt-6.3-astra-")) return pal[0];
+      if (s === "gpt-6.2-sol" || s.startsWith("gpt-6.2-sol-")) return pal[1];
+      let h = 2166136261;
+      for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+      }
       return pal[h % pal.length];
     }
 
@@ -2275,7 +2353,7 @@
       const getDurColor = (s) => {
         if (seriesList.length === 1) {
           const c = String(s.color || "").toLowerCase();
-          if (c === "#b45309" || c === "#d97706" || c === "#fbbf24" || c === "#c2410c" || c === "#fb923c") {
+          if (c === "#b45309" || c === "#d97706" || c === "#fbbf24" || c === "#c2410c" || c === "#ea580c" || c === "#fb923c" || c === "#92400e") {
             return dark ? "#818cf8" : "#4338ca";
           }
           return rightAccentDefault;
@@ -2572,9 +2650,13 @@
       const canvasTextColor = (col) => {
         if (dark) return col;
         const low = String(col || "").toLowerCase();
-        if (low === "#059669") return cs.getPropertyValue("--accent-strong").trim() || "#047857";
-        if (low === "#0891b2") return "#0e7490";
+        if (low === "#059669") return cs.getPropertyValue("--accent-strong").trim() || "#065f46";
         if (low === "#d97706") return "#b45309";
+        if (low === "#0284c7") return "#0369a1";
+        if (low === "#0891b2") return "#0e7490";
+        if (low === "#ea580c") return "#c2410c";
+        if (low === "#0d9488") return "#0f766e";
+        if (low === "#65a30d") return "#4d7c0f";
         return col;
       };
 

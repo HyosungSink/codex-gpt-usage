@@ -2533,6 +2533,42 @@ const rLoop = await runReloadCase(`?lang=zh&period=30d&_rt=${Date.now() - 1000}`
 assert.equal(rLoop.ok, false, "Reload within 8s _rt window must be blocked by anti-loop guard");
 assert.equal(rLoop.replaced, null);
 
+// [v1.3.7] Multi-model collision-free 12-hue palette: 4 sol variants + 8 other models MUST get 12 strictly distinct colors
+const palSrc = fs.readFileSync("./ui/app.js", "utf8").replace(
+  '      try { delete window.__BOOT_MS__; } catch {}',
+  '      globalThis.__PAL_TEST__ = { hashColor, state };\n      try { delete window.__BOOT_MS__; } catch {}'
+);
+const testModels = [
+  "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-sol", "gpt-5.6-sol",
+  "gpt-6-astra", "gpt-6.1-terra", "gpt-6.3-astra", "deepseek-flash",
+  "deepseek-v4.1-flash", "gpt-6-luna", "gpt-5.6-luna", "gpt-6.2-astra",
+];
+for (const theme of ["light", "dark"]) {
+  const fakeM = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [], addEventListener: () => {} };
+  const pCtx = vm.createContext({
+    URL, URLSearchParams, setTimeout: () => 1, clearTimeout: () => {},
+    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+    performance: { now: () => 1 }, navigator: { language: "zh-CN" },
+    location: { href: `http://127.0.0.1:3499/?theme=${theme}`, search: `?theme=${theme}`, replace: () => {}, reload: () => {} },
+    document: {
+      readyState: "complete", hidden: false,
+      documentElement: { lang: "zh-CN", setAttribute: () => {} },
+      body: { appendChild: () => {} },
+      getElementById: (id) => (id === "app" ? fakeM : null),
+      addEventListener: () => {},
+    },
+    window: {
+      __PAGE_TOKEN__: "b".repeat(48),
+      __BOOT_DATA__: { period: "all", totals: {}, models: testModels.map((m) => ({ model: m })), requests: [], sqlite: {}, zst: {} },
+      __BOOT_MS__: 5, addEventListener: () => {}, scrollTo: () => {}, devicePixelRatio: 1,
+    },
+  });
+  pCtx.window.location = pCtx.location;
+  vm.runInContext(palSrc, pCtx);
+  const cols = testModels.map((m) => pCtx.__PAL_TEST__.hashColor(m));
+  assert.equal(new Set(cols).size, 12, `Expected 12 distinct colors in ${theme} mode, got ${JSON.stringify(cols)}`);
+}
+
 console.log("R5_ALL_OK");
 """
             node_bin = shutil.which("node") or "node"
