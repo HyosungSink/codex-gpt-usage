@@ -34,6 +34,8 @@
       avgRefTtft: (v) => `均首字 ${v}`,
       avgRefDur: (v) => `均耗时 ${v}`,
       tipThisCall: "本次新增",
+      tipBucketAdd: "本桶新增",
+      tipBucketTotal: "桶内合计",
       tipCallIndex: (n) => `累计第 ${n} 次`,
       tipCalls: "次调用",
       tipDecode: "净解码耗时",
@@ -165,8 +167,8 @@
         secSafety: "数据源与 WAL 只读安全",
         useSqliteLabel: "启用 logs_<N>.sqlite 精确首字增强（推荐）",
         useSqliteDesc: "以只读 URI + PRAGMA query_only=ON 毫秒级增量读取 ~/.codex/logs_<N>.sqlite（Codex 退出时自动使用 immutable=1 纯 pread 并做读后复核），将纯工具调用与官方请求精确到毫秒级 TTFT；关闭后完全不触碰任何 SQLite 文件，仅读纯文本 rollout-*.jsonl。",
-        sqliteStatus: (sq) => {
-          if (!sq || sq.mode === "disabled") return { cls: "", txt: "当前模式：纯文本零 SQLite（仅读取 rollout-*.jsonl）" };
+        sqliteStatus: (sq, cfgEnabled = true) => {
+          if (!cfgEnabled || !sq || sq.mode === "disabled") return { cls: "", txt: "当前模式：纯文本零 SQLite（仅读取 rollout-*.jsonl）" };
           if (sq.last_error) return { cls: "warn", txt: `SQLite 读取异常（已自动回退纯文本）：${sq.last_error}` };
           if (sq.mode === "missing") return { cls: "", txt: "未检测到 ~/.codex/logs_<N>.sqlite，当前自动使用 rollout-*.jsonl" };
           const tag = sq.mode === "immutable_ro" ? "immutable=1 纯只读（Codex 未运行）" : "WAL 短连接只读增量（读完立即关闭不占锁）";
@@ -174,9 +176,12 @@
         },
         includeZstLabel: "解析历史压缩归档（*.jsonl.zst）",
         includeZstDesc: "只读流式解压 Codex 自动压缩的历史会话（~/.codex/sessions/**/*.jsonl.zst），单后台线程按月分片增量缓存且绝不阻塞前台查询，也不修改 ~/.codex/ 任何文件。",
-        zstStatus: (zst) => {
-          if (!zst || !zst.enabled || zst.backend === "disabled") {
+        zstStatus: (zst, cfgEnabled = true) => {
+          if (!cfgEnabled) {
             return { cls: "", txt: "当前已关闭（仅扫描未压缩的 rollout-*.jsonl）" };
+          }
+          if (!zst || !zst.enabled || zst.backend === "disabled") {
+            return { cls: "", txt: "正在加载历史归档索引状态…" };
           }
           const bMap = {
             stdlib_zstd: "Python zstd",
@@ -187,7 +192,7 @@
           if (zst.backend === "unavailable") {
             return { cls: "warn", txt: "未检测到 zstd 解压库（可安装 brew install zstd 或升级 Python 3.14+）" };
           }
-          const bLbl = bMap[zst.backend] || zst.backend;
+          const bLbl = bMap[zst.backend] || zst.backend || "zstd";
           const tot = Number(zst.total_files || 0);
           const done = Number(zst.indexed_files || 0);
           const pend = Number(zst.pending_files || 0);
@@ -200,7 +205,13 @@
           if (pend > 0) {
             return { cls: "", txt: `已缓存 ${done} / ${tot} 个 · 待索引 ${pend} 个（${bLbl}${failTxt}）` };
           }
-          return { cls: "ok", txt: `已全部索引 ${done} / ${tot} 个历史归档 · 按月分片缓存（${bLbl}${failTxt}）` };
+          if (fail > 0 && done === 0) {
+            return { cls: "warn", txt: `0 / ${tot} 个历史归档可读（${fail} 个损坏跳过 · ${bLbl}）` };
+          }
+          if (fail > 0) {
+            return { cls: "ok", txt: `已索引 ${done} / ${tot} 个历史归档 · ${fail} 个损坏跳过（${bLbl}）` };
+          }
+          return { cls: "ok", txt: `已全部索引 ${done} / ${tot} 个历史归档 · 按月分片缓存（${bLbl}）` };
         },
         archivedLabel: "包含已归档会话（archived_sessions）",
         archivedDesc: "同时只读扫描 ~/.codex/archived_sessions 目录中的历史 JSONL 与 .jsonl.zst 记录",
@@ -244,12 +255,19 @@
               ? "纯文本会话估算模式"
               : "WAL 安全只读增强";
         let zstPart = "";
-        if (zst?.enabled && zst.total_files > 0) {
-          zstPart = zst.indexing && zst.pending_files > 0
-            ? `（含 ${zst.indexed_files}/${zst.total_files} 个 .zst 历史归档，后台索引中）`
-            : `（含 ${zst.indexed_files} 个 .zst 历史归档）`;
+        if (zst?.enabled && zst.backend !== "unavailable" && Number(zst.total_files) > 0) {
+          const done = Number(zst.indexed_files || 0);
+          const tot = Number(zst.total_files || 0);
+          const pend = Number(zst.pending_files || 0);
+          if (zst.indexing && pend > 0) {
+            zstPart = `（含 ${done}/${tot} 个 .zst 历史归档，后台索引中）`;
+          } else if (done > 0 && pend > 0) {
+            zstPart = `（含 ${done}/${tot} 个 .zst 历史归档）`;
+          } else if (done > 0) {
+            zstPart = `（含 ${done} 个 .zst 历史归档）`;
+          }
         }
-        return `只读解析 ${files} 个本机 Codex 会话文件${zstPart} · ${modeText} · 零对话内容存储 · 费用为本地参考估算`;
+        return `只读解析 ${Number(files) || 0} 个本机 Codex 会话文件${zstPart} · ${modeText} · 零对话内容存储 · 费用为本地参考估算`;
       },
     },
     en: {
@@ -284,6 +302,8 @@
       avgRefTtft: (v) => `Avg TTFT ${v}`,
       avgRefDur: (v) => `Avg Dur ${v}`,
       tipThisCall: "This call",
+      tipBucketAdd: "This bucket",
+      tipBucketTotal: "Bucket total",
       tipCallIndex: (n) => `Call #${n}`,
       tipCalls: "calls",
       tipDecode: "Net decode",
@@ -415,8 +435,8 @@
         secSafety: "Data Sources & WAL Read-Only Safety",
         useSqliteLabel: "Enable logs_<N>.sqlite exact TTFT enrichment (Recommended)",
         useSqliteDesc: "Incrementally reads ~/.codex/logs_<N>.sqlite with mode=ro + PRAGMA query_only=ON and closes immediately (uses immutable=1 with post-read verification when Codex is idle). Turn off for strict zero-SQLite plaintext rollout mode.",
-        sqliteStatus: (sq) => {
-          if (!sq || sq.mode === "disabled") return { cls: "", txt: "Mode: Strict Plaintext Only (zero SQLite access)" };
+        sqliteStatus: (sq, cfgEnabled = true) => {
+          if (!cfgEnabled || !sq || sq.mode === "disabled") return { cls: "", txt: "Mode: Strict Plaintext Only (zero SQLite access)" };
           if (sq.last_error) return { cls: "warn", txt: `SQLite read warning (fell back to plaintext): ${sq.last_error}` };
           if (sq.mode === "missing") return { cls: "", txt: "~/.codex/logs_<N>.sqlite not found — using rollout-*.jsonl" };
           const tag = sq.mode === "immutable_ro" ? "immutable=1 pread (Codex idle)" : "WAL short read-only incremental";
@@ -424,9 +444,12 @@
         },
         includeZstLabel: "Index compressed history archives (*.jsonl.zst)",
         includeZstDesc: "Streams Codex's Zstandard-compressed history (~/.codex/sessions/**/*.jsonl.zst) read-only in a single paced background thread with monthly sharded cache — zero foreground lag and zero writes inside ~/.codex/.",
-        zstStatus: (zst) => {
-          if (!zst || !zst.enabled || zst.backend === "disabled") {
+        zstStatus: (zst, cfgEnabled = true) => {
+          if (!cfgEnabled) {
             return { cls: "", txt: "Disabled (scanning uncompressed rollout-*.jsonl only)" };
+          }
+          if (!zst || !zst.enabled || zst.backend === "disabled") {
+            return { cls: "", txt: "Loading archive index status…" };
           }
           const bMap = {
             stdlib_zstd: "Python zstd",
@@ -437,7 +460,7 @@
           if (zst.backend === "unavailable") {
             return { cls: "warn", txt: "No zstd decoder detected (install zstd or upgrade to Python 3.14+)" };
           }
-          const bLbl = bMap[zst.backend] || zst.backend;
+          const bLbl = bMap[zst.backend] || zst.backend || "zstd";
           const tot = Number(zst.total_files || 0);
           const done = Number(zst.indexed_files || 0);
           const pend = Number(zst.pending_files || 0);
@@ -450,7 +473,13 @@
           if (pend > 0) {
             return { cls: "", txt: `Cached ${done} / ${tot} · ${pend} pending (${bLbl}${failTxt})` };
           }
-          return { cls: "ok", txt: `Indexed ${done} / ${tot} archives · monthly sharded cache (${bLbl}${failTxt})` };
+          if (fail > 0 && done === 0) {
+            return { cls: "warn", txt: `0 / ${tot} archives readable (${fail} corrupt skipped · ${bLbl})` };
+          }
+          if (fail > 0) {
+            return { cls: "ok", txt: `Indexed ${done} / ${tot} archives · ${fail} skipped (${bLbl})` };
+          }
+          return { cls: "ok", txt: `Indexed ${done} / ${tot} archives · monthly sharded cache (${bLbl})` };
         },
         archivedLabel: "Include archived sessions (archived_sessions)",
         archivedDesc: "Also scan historical JSONL and .jsonl.zst files under ~/.codex/archived_sessions",
@@ -494,12 +523,19 @@
               ? "Rollout estimate mode"
               : "WAL-safe exact mode";
         let zstPart = "";
-        if (zst?.enabled && zst.total_files > 0) {
-          zstPart = zst.indexing && zst.pending_files > 0
-            ? ` (incl. ${zst.indexed_files}/${zst.total_files} .zst archives, indexing…)`
-            : ` (incl. ${zst.indexed_files} .zst archives)`;
+        if (zst?.enabled && zst.backend !== "unavailable" && Number(zst.total_files) > 0) {
+          const done = Number(zst.indexed_files || 0);
+          const tot = Number(zst.total_files || 0);
+          const pend = Number(zst.pending_files || 0);
+          if (zst.indexing && pend > 0) {
+            zstPart = ` (incl. ${done}/${tot} .zst archives, indexing…)`;
+          } else if (done > 0 && pend > 0) {
+            zstPart = ` (incl. ${done}/${tot} .zst archives)`;
+          } else if (done > 0) {
+            zstPart = ` (incl. ${done} .zst archives)`;
+          }
         }
-        return `Read-only from ${files} local Codex sessions${zstPart} · ${modeText} · Zero prompt content stored · Cost is estimated`;
+        return `Read-only from ${Number(files) || 0} local Codex sessions${zstPart} · ${modeText} · Zero prompt content stored · Cost is estimated`;
       },
     },
   };
@@ -628,6 +664,17 @@
     const parsed = parseInt(String(raw ?? "").trim(), 10);
     if (Number.isNaN(parsed)) return 20;
     return Math.max(1, Math.min(500, parsed));
+  }
+
+  function computeFetchWindow(sliceStart, pageSize) {
+    const safeStart = Math.max(0, Math.floor(Number(sliceStart) || 0));
+    const safePage = Math.max(1, Math.min(500, Math.floor(Number(pageSize) || 20)));
+    const limit = Math.max(250, safePage * 2);
+    let offset = Math.floor(safeStart / 250) * 250;
+    if (offset + limit < safeStart + safePage) {
+      offset = safeStart;
+    }
+    return { offset, limit };
   }
 
   function filterClientRequests(reqs, selectedModel, searchText) {
@@ -952,12 +999,16 @@
     let savedBadgeTimer = null;
     let silentInFlight = false;
     let deferredSilentRender = false;
-    let lastFingerprint = "";
+    let lastDataFp = "";
+    let lastZstFp = "";
     let searchComposing = false;
     let pendingSearchRender = false;
     let tooltipEl = null;
     let chartResizeObserver = null;
+    let chartDrawRafId = 0;
     let hoverRafId = 0;
+    let clearChartOverlay = null;
+    let isChartHovered = false;
     let settingsInFlight = false;
     let queuedPatch = null;
     let queuedReset = false;
@@ -1020,6 +1071,24 @@
 
     function hideTooltip() {
       if (tooltipEl) tooltipEl.style.display = "none";
+      if (clearChartOverlay) clearChartOverlay();
+    }
+
+    function hasActiveSelection() {
+      try {
+        const sel = window.getSelection ? String(window.getSelection()) : "";
+        return Boolean(sel && sel.trim().length > 0);
+      } catch {
+        return false;
+      }
+    }
+
+    function scheduleChartDraw() {
+      if (chartDrawRafId) return;
+      chartDrawRafId = requestAnimationFrame(() => {
+        chartDrawRafId = 0;
+        if (state.activeTab === "overview" && state.data) drawChart();
+      });
     }
 
     function isEditableFocused() {
@@ -1038,17 +1107,56 @@
       return state.decoded;
     }
 
-    function computeFingerprint(d) {
+    function computeDataFingerprint(d) {
       if (!d) return "";
       const tot = d.totals || {};
       return JSON.stringify([
-        d.period, d.start_date, d.end_date, d.files, d.requests_total, d.requests_matched, d.requests_offset,
+        d.period, d.start_date, d.end_date, d.requests_total, d.requests_matched, d.requests_offset,
         d.requests_filter?.model, d.requests_filter?.q,
-        tot.requests, tot.tokens, tot.avg_ttft_ms, tot.avg_speed, tot.cost,
-        d.sqlite?.mode, d.sqlite?.last_id, d.sqlite?.last_error,
-        d.zst?.enabled, d.zst?.backend, d.zst?.indexed_files, d.zst?.pending_files, d.zst?.indexing,
+        tot.requests, tot.tokens, tot.avg_ttft_ms, tot.p95_ttft_ms, tot.avg_duration_ms, tot.avg_speed,
+        tot.cache_hit, tot.cost, tot.sqlite_ttft_count,
+        d.sqlite?.mode, d.sqlite?.last_id, d.sqlite?.last_error, d.sqlite?.spans_cached,
+        d.data_bounds?.min_day, d.data_bounds?.max_day,
         d.quota?.updated_ms, d.settings,
       ]);
+    }
+
+    function computeZstFingerprint(d) {
+      if (!d) return "";
+      return JSON.stringify([
+        d.files, d.zst?.enabled, d.zst?.backend, d.zst?.total_files,
+        d.zst?.indexed_files, d.zst?.pending_files, d.zst?.failed_files, d.zst?.indexing,
+      ]);
+    }
+
+    function renderZstBadgeInner(zst, tr) {
+      if (!zst || !zst.indexing || !(Number(zst.pending_files) > 0)) return "";
+      return `<span class="zst-badge num" role="status" aria-live="polite"><span class="zst-dot" aria-hidden="true"></span>${esc(tr.zstIndexing(zst.indexed_files || 0, zst.total_files || 0))}</span>`;
+    }
+
+    function updateZstProgressInPlace(payload) {
+      if (!payload) return;
+      const tr = t();
+      const sq = payload.sqlite || {};
+      const zst = payload.zst || {};
+      const sub = mount.querySelector(".brand-sub");
+      if (sub) sub.textContent = tr.updatedAt(fmtUpdatedTime(payload.generated_at), state.latencyMs);
+      const badgeSlot = mount.querySelector("#zst-badge-slot");
+      if (badgeSlot) badgeSlot.innerHTML = renderZstBadgeInner(zst, tr);
+      const foot = mount.querySelector("#foot-note");
+      if (foot) foot.textContent = tr.footerNote(payload.files || 0, sq, zst);
+      const zstPill = mount.querySelector("#zst-status-pill");
+      if (zstPill) {
+        const zInfo = tr.settings.zstStatus(zst, state.settings.include_zst);
+        zstPill.className = `status-pill ${zInfo.cls}`.trim();
+        zstPill.textContent = zInfo.txt;
+      }
+      const sqPill = mount.querySelector("#sqlite-status-pill");
+      if (sqPill) {
+        const sInfo = tr.settings.sqliteStatus(sq, state.settings.use_logs_sqlite);
+        sqPill.className = `status-pill ${sInfo.cls}`.trim();
+        sqPill.textContent = sInfo.txt;
+      }
     }
 
     function applySettings(s, isFirst = false) {
@@ -1070,14 +1178,15 @@
       autoRefreshTimer = null;
       if (document.hidden) return;
       const sec = Number(state.settings.auto_refresh_sec || 0);
-      if (sec <= 0) return;
       const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
-      const effectiveSec = isZstIndexing ? Math.min(sec, 3) : sec;
+      if (!isZstIndexing && sec <= 0) return;
+      const effectiveSec = isZstIndexing ? (sec > 0 ? Math.min(sec, 3) : 3) : sec;
       autoRefreshTimer = setTimeout(() => {
         autoRefreshTimer = null;
+        const allowSettingsPoll = state.activeTab !== "settings" || isZstIndexing;
         if (
           !document.hidden &&
-          state.activeTab !== "settings" &&
+          allowSettingsPoll &&
           !state.loading &&
           !silentInFlight &&
           !settingsInFlight &&
@@ -1199,10 +1308,12 @@
         const payload = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(payload.error || `HTTP ${resp.status}`);
         if (seq !== fetchSeq) return;
-        const nextFp = computeFingerprint(payload);
-        const unchanged = silent && !state.error && Boolean(state.data) && nextFp === lastFingerprint;
+        const nextDataFp = computeDataFingerprint(payload);
+        const nextZstFp = computeZstFingerprint(payload);
+        const dataUnchanged = silent && !deferredSilentRender && !state.error && Boolean(state.data) && nextDataFp === lastDataFp;
         state.data = payload;
-        lastFingerprint = nextFp;
+        lastDataFp = nextDataFp;
+        lastZstFp = nextZstFp;
         state.latencyMs = Math.max(1, Math.round(performance.now() - t0));
         state.loading = false;
         silentInFlight = false;
@@ -1222,17 +1333,25 @@
           if (payload.start_date) state.customStart = payload.start_date;
           if (payload.end_date) state.customEnd = payload.end_date;
         }
-        if (unchanged) {
-          const sub = mount.querySelector(".brand-sub");
-          if (sub) sub.textContent = t().updatedAt(fmtUpdatedTime(payload.generated_at), state.latencyMs);
+        // Auto-clear selectedModel when a period switch lands on a range that does not contain that model
+        if (kind === "period" && state.selectedModel) {
+          const hasSelected = (payload.models || []).some((m) => m.model === state.selectedModel);
+          if (!hasSelected) {
+            state.selectedModel = null;
+            state.page = 1;
+            state.fetchOffset = 0;
+          }
+        }
+        if (dataUnchanged) {
+          // Even if .zst progress counters advanced, update pills/badge/footer in-place without tearing down DOM!
+          updateZstProgressInPlace(payload);
           scheduleAutoRefresh();
           return;
         }
-        // Guard silent poll against clobbering Settings edits, custom range picker, or active input focus
-        if (silent && (state.activeTab === "settings" || state.rangeOpen || isEditableFocused())) {
+        // Guard silent poll against clobbering Settings edits, custom range picker, active input, chart hover, or text selection
+        if (silent && (state.activeTab === "settings" || state.rangeOpen || isEditableFocused() || isChartHovered || hasActiveSelection())) {
           deferredSilentRender = true;
-          const sub = mount.querySelector(".brand-sub");
-          if (sub) sub.textContent = t().updatedAt(fmtUpdatedTime(payload.generated_at), state.latencyMs);
+          updateZstProgressInPlace(payload);
           scheduleAutoRefresh();
           return;
         }
@@ -1240,9 +1359,15 @@
           pendingSearchRender = true;
         } else {
           deferredSilentRender = false;
-          const sy = keepScroll ? window.scrollY : 0;
-          render();
-          if (keepScroll && sy > 0) window.scrollTo(0, sy);
+          if (kind === "settings" && state.activeTab === "settings") {
+            if (isEditableFocused()) updateZstProgressInPlace(payload);
+            else renderPreservingFocusAndScroll();
+          } else if (keepScroll) {
+            renderPreservingFocusAndScroll();
+          } else {
+            render();
+            window.scrollTo(0, 0);
+          }
         }
         scheduleAutoRefresh();
       } catch (err) {
@@ -1282,17 +1407,33 @@
       const setK = el.getAttribute("data-set");
       const setV = el.getAttribute("data-val");
       if (setK && setV !== null) return `[data-set="${setK}"][data-val="${setV}"]`;
+      const act = el.getAttribute("data-action");
+      if (act) return `[data-action="${act}"]`;
+      const rk = el.getAttribute("data-row-key");
+      if (rk) return `[data-row-key="${rk.replace(/"/g, '\\"')}"]`;
       return null;
     }
 
     function renderPreservingFocusAndScroll() {
       const sy = window.scrollY;
+      const tblScroll = mount.querySelector(".table-scroll")?.scrollLeft || 0;
+      const bdScroll = mount.querySelector(".breakdown-list")?.scrollTop || 0;
       const focusSel = captureFocusTarget();
       render();
       if (sy > 0) window.scrollTo(0, sy);
+      if (tblScroll > 0) {
+        const nextTbl = mount.querySelector(".table-scroll");
+        if (nextTbl) nextTbl.scrollLeft = tblScroll;
+      }
+      if (bdScroll > 0) {
+        const nextBd = mount.querySelector(".breakdown-list");
+        if (nextBd) nextBd.scrollTop = bdScroll;
+      }
       if (focusSel) {
-        const nextEl = mount.querySelector(focusSel);
-        if (nextEl && typeof nextEl.focus === "function") nextEl.focus({ preventScroll: true });
+        try {
+          const nextEl = mount.querySelector(focusSel);
+          if (nextEl && typeof nextEl.focus === "function") nextEl.focus({ preventScroll: true });
+        } catch {}
       }
     }
 
@@ -1300,13 +1441,19 @@
       if (settingsInFlight) return;
       settingsInFlight = true;
       let batchNeedsReload = false;
+      let confirmedNeedsReload = false;
       let batchHadRowsChange = false;
+      let touchedScaleOrAdd = false;
       try {
         while (queuedReset || queuedPatch) {
           const isReset = queuedReset;
           const patchToSend = isReset ? {} : { ...queuedPatch };
-          if (queuedNeedsReload) batchNeedsReload = true;
+          const stepNeedsReload = queuedNeedsReload;
+          if (stepNeedsReload) batchNeedsReload = true;
           if (isReset || patchToSend.rows_per_page !== undefined) batchHadRowsChange = true;
+          if (isReset || patchToSend.default_x_scale !== undefined || patchToSend.default_additive_mode !== undefined) {
+            touchedScaleOrAdd = true;
+          }
           queuedReset = false;
           queuedPatch = null;
           queuedNeedsReload = false;
@@ -1320,6 +1467,7 @@
           const saved = await resp.json().catch(() => ({}));
           if (!resp.ok) throw new Error(saved.error || `HTTP ${resp.status}`);
 
+          if (stepNeedsReload) confirmedNeedsReload = true;
           lastConfirmedSettings = { ...defaultSettings, ...saved };
           // Only overwrite state.settings when no newer optimistic edit is queued behind this request
           if (!queuedReset && !queuedPatch) {
@@ -1360,11 +1508,14 @@
         queuedReset = false;
         queuedPatch = null;
         queuedNeedsReload = false;
-        // Rollback optimistic UI state to last server-confirmed settings
-        applySettings(lastConfirmedSettings, false);
+        // Rollback optimistic UI state (including xScale/additiveMode) to last server-confirmed settings
+        applySettings(lastConfirmedSettings, touchedScaleOrAdd);
         state.saveState = "error";
         state.saveError = err?.message || String(err);
         renderPreservingFocusAndScroll();
+        if (confirmedNeedsReload) {
+          void refresh({ keepScroll: true, fresh: true, kind: "settings" });
+        }
       } finally {
         settingsInFlight = false;
       }
@@ -1619,6 +1770,9 @@
         : `<div class="kpi-sub">${esc(tr.noData)}</div>`;
 
       const modeBadge = getSqliteBadgeInfo(sq, tr);
+      const ovFilterChip = state.selectedModel
+        ? `<button class="filter-chip" data-clear-model="1" type="button"><span class="model-dot" style="background:${hashColor(state.selectedModel)}"></span><span>${esc(state.selectedModel)}</span><span aria-hidden="true">×</span></button>`
+        : "";
       return `
         <section class="card overview-bento">${card1}${card2}${card3}${card4}</section>
         <section class="card analytics-card">
@@ -1631,8 +1785,9 @@
                 <button class="seg-btn${state.xScale === "linear" ? " active" : ""}" data-xscale="linear" type="button">${esc(tr.scaleLinear)}</button>
               </div>
               ${chartTypeSeg}
+              ${ovFilterChip}
             </div>
-            <span class="chart-meta-pill num" id="chart-meta-pill"><span class="chart-meta-dot"></span>${esc(modeBadge.label)}</span>
+            <span class="chart-meta-pill num" id="chart-meta-pill"><span class="chart-meta-dot" aria-hidden="true"></span>${esc(modeBadge.label)}</span>
           </div>
           <div class="analytics-body">
             <div class="chart-stage" id="chart-stage"></div>
@@ -1880,18 +2035,24 @@
             if (s.xs[j] < slot.tStart) slot.tStart = s.xs[j];
             if (s.xs[j] > slot.tEnd) slot.tEnd = s.xs[j];
             const cell = slot.perSeries[si];
-            cell.reqCnt += s.rcs[j];
+            const w = Math.max(1, s.rcs[j] || 1);
+            cell.reqCnt += w;
             const v1 = s.incs[j];
             if (!Number.isNaN(v1)) {
-              cell.sum += v1;
-              cell.cnt += 1;
+              if (isInstant) {
+                cell.sum += v1 * w;
+                cell.cnt += w;
+              } else {
+                cell.sum += v1;
+                cell.cnt += 1;
+              }
               leftValCount++;
             }
             if (isDual && s.ys2) {
               const v2 = s.ys2[j];
               if (!Number.isNaN(v2)) {
-                cell.sum2 += v2;
-                cell.cnt2 += 1;
+                cell.sum2 += v2 * w;
+                cell.cnt2 += w;
               }
             }
           }
@@ -2215,28 +2376,39 @@
         const sameSingleDay = uniqueDays.size === 1;
         const hasRepeatedDay = uniqueDays.size < tickItems.length;
 
-        const fmtCompressedTick = (ms) => {
+        const fmtCompressedTick = (ms, withSec = false) => {
           const d = new Date(ms);
           const mo = String(d.getMonth() + 1).padStart(2, "0");
           const da = String(d.getDate()).padStart(2, "0");
           const hh = String(d.getHours()).padStart(2, "0");
           const mm = String(d.getMinutes()).padStart(2, "0");
           const ss = String(d.getSeconds()).padStart(2, "0");
-          if (sameSingleDay) return rawSpanMs <= 12 * 60e3 ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`;
-          if (hasRepeatedDay || rawSpanMs <= 4 * 86400e3) return `${mo}/${da} ${hh}:${mm}`;
+          if (sameSingleDay) return (withSec || rawSpanMs <= 12 * 60e3) ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`;
+          if (hasRepeatedDay || rawSpanMs <= 4 * 86400e3) return withSec ? `${mo}/${da} ${hh}:${mm}:${ss}` : `${mo}/${da} ${hh}:${mm}`;
           return `${mo}/${da}`;
         };
 
+        let compLabels = tickItems.map((it) => fmtCompressedTick(it.ts, false));
+        if (sameSingleDay && new Set(compLabels).size < compLabels.length) {
+          compLabels = tickItems.map((it) => fmtCompressedTick(it.ts, true));
+        }
+
         let prevLabel = "";
-        let prevLabelX = -100;
-        for (const it of tickItems) {
-          const lbl = fmtCompressedTick(it.ts);
-          if (lbl === prevLabel || (it.i > 0 && it.x - prevLabelX < 58)) continue;
-          ctx.textAlign = it.i === 0 ? "left" : it.i === xTickCount ? "right" : "center";
+        let prevRightEdge = -Infinity;
+        for (let k = 0; k < tickItems.length; k++) {
+          const it = tickItems[k];
+          const lbl = compLabels[k];
+          if (lbl === prevLabel) continue;
+          const align = it.i === 0 ? "left" : it.i === xTickCount ? "right" : "center";
           const drawX = it.i === 0 ? padL : it.i === xTickCount ? W - padR : it.x;
+          const tw = ctx.measureText(lbl).width;
+          const leftEdge = align === "left" ? drawX : align === "right" ? drawX - tw : drawX - tw / 2;
+          const rightEdge = leftEdge + tw;
+          if (k > 0 && leftEdge < prevRightEdge + 10) continue;
+          ctx.textAlign = align;
           ctx.fillText(lbl, drawX, baseY + 9);
           prevLabel = lbl;
-          prevLabelX = drawX;
+          prevRightEdge = rightEdge;
         }
       } else if (M === 1) {
         ctx.textAlign = "center";
@@ -2247,10 +2419,18 @@
           linTimes.push(domainStart + (i / xTickCount) * spanMs);
         }
         const linLabels = formatAxisTickLabels(linTimes, spanMs);
+        let prevRightEdge = -Infinity;
         for (let i = 0; i <= xTickCount; i++) {
           const x = padL + (i / xTickCount) * plotW;
-          ctx.textAlign = i === 0 ? "left" : i === xTickCount ? "right" : "center";
-          ctx.fillText(linLabels[i], x, baseY + 9);
+          const align = i === 0 ? "left" : i === xTickCount ? "right" : "center";
+          const lbl = linLabels[i];
+          const tw = ctx.measureText(lbl).width;
+          const leftEdge = align === "left" ? x : align === "right" ? x - tw : x - tw / 2;
+          const rightEdge = leftEdge + tw;
+          if (i > 0 && leftEdge < prevRightEdge + 10) continue;
+          ctx.textAlign = align;
+          ctx.fillText(lbl, x, baseY + 9);
+          prevRightEdge = rightEdge;
         }
       }
 
@@ -2259,6 +2439,17 @@
       ctx.beginPath();
       ctx.rect(padL - 2, padT - 4, plotW + 4, plotH + 6);
       ctx.clip();
+
+      const drawTopClipTriangle = (ox, fillColor) => {
+        const oy = padT + 4;
+        ctx.fillStyle = fillColor;
+        ctx.beginPath();
+        ctx.moveTo(ox, oy - 3.5);
+        ctx.lineTo(ox + 3, oy + 2);
+        ctx.lineTo(ox - 3, oy + 2);
+        ctx.closePath();
+        ctx.fill();
+      };
 
       if (state.chartType === "area") {
         const drawOrder = [...seriesList].reverse();
@@ -2274,17 +2465,20 @@
           let xs = xsRaw;
           let px = pxRaw;
           let ys = ysRaw;
+          let origIdx = null;
           let len = rawLen;
           if (validCount < rawLen) {
             xs = new Float64Array(validCount);
             px = new Float64Array(validCount);
             ys = new Float64Array(validCount);
+            origIdx = new Int32Array(validCount);
             let w = 0;
             for (let j = 0; j < rawLen; j++) {
               if (!Number.isNaN(ysRaw[j])) {
                 xs[w] = xsRaw[j];
                 px[w] = pxRaw[j];
                 ys[w] = ysRaw[j];
+                origIdx[w] = j;
                 w++;
               }
             }
@@ -2311,27 +2505,16 @@
             }
           };
 
-          const drawClipTriangle = (ox) => {
-            const oy = padT + 4;
-            ctx.beginPath();
-            ctx.moveTo(ox, oy - 3.5);
-            ctx.lineTo(ox + 3, oy + 2);
-            ctx.lineTo(ox - 3, oy + 2);
-            ctx.closePath();
-            ctx.fill();
-          };
-
           if (len === 1) {
             drawDot(px[0], yFn(ys[0]), hollowDots ? 3.6 : 4);
             if (clippedFlag && ys[0] > yMaxVal) {
-              ctx.fillStyle = colorToRgba(color, alpha);
-              drawClipTriangle(px[0]);
+              drawTopClipTriangle(px[0], colorToRgba(color, alpha));
             }
             return;
           }
 
           const maxColsTotal = Math.max(300, Math.round(plotW));
-          const overallDec = decimatePixelColumns(px, ys, maxColsTotal);
+          const overallDense = len > maxColsTotal * 2;
 
           let segStart = 0;
           const drawSeg = (from, to) => {
@@ -2341,8 +2524,7 @@
               const oy = yFn(ys[from]);
               drawDot(ox, oy, hollowDots ? 3 : 3.4);
               if (clippedFlag && ys[from] > yMaxVal) {
-                ctx.fillStyle = colorToRgba(color, alpha);
-                drawClipTriangle(ox);
+                drawTopClipTriangle(ox, colorToRgba(color, alpha));
               }
               return;
             }
@@ -2354,7 +2536,7 @@
             const spy = new Float64Array(segDec.len);
             for (let k = 0; k < segDec.len; k++) spy[k] = yFn(segDec.val[k]);
 
-            if (!segDec.decimated && !overallDec.decimated) {
+            if (!segDec.decimated && !overallDense) {
               if (areaFill) {
                 const grad = ctx.createLinearGradient(0, padT, 0, baseY);
                 grad.addColorStop(0, colorToRgba(color, 0.14));
@@ -2393,17 +2575,19 @@
             }
 
             if (clippedFlag) {
-              ctx.fillStyle = colorToRgba(color, alpha);
+              const clipColor = colorToRgba(color, alpha);
               for (let k = 0; k < segDec.len; k++) {
-                if (segDec.val[k] > yMaxVal) drawClipTriangle(spx[k]);
+                if (segDec.val[k] > yMaxVal) drawTopClipTriangle(spx[k], clipColor);
               }
             }
           };
 
           for (let j = 1; j < len; j++) {
-            if (xs[j] - xs[j - 1] > gapBreakMs) {
+            const isTimeGap = xs[j] - xs[j - 1] > gapBreakMs;
+            const isMissingGap = origIdx !== null && (origIdx[j] - origIdx[j - 1] > 1);
+            if (isTimeGap || isMissingGap) {
               drawSeg(segStart, j - 1);
-              if (!isActiveScale) {
+              if (isTimeGap && !isActiveScale && !isMissingGap) {
                 ctx.save();
                 ctx.beginPath();
                 ctx.setLineDash([3, 4]);
@@ -2502,6 +2686,7 @@
       } else if (barSlots) {
         const { slots, slotCount, slotPx } = barSlots;
         const barW = Math.max(2.5, Math.min(18, slotPx * 0.72));
+        const maxSlotW = Math.max(4, Math.min(20, slotPx * 0.88));
         for (let i = 0; i < slotCount; i++) {
           const slot = slots[i];
           const cx = slot.cx;
@@ -2513,8 +2698,9 @@
               const yTop = yFor(stack + val);
               const yBot = yFor(stack);
               const h = Math.max(1.5, yBot - yTop);
+              const drawY = Math.max(padT, yBot - h);
               ctx.fillStyle = colorToRgba(seriesList[si].color, 0.88);
-              ctx.fillRect(cx - barW / 2, yTop, barW, h);
+              ctx.fillRect(cx - barW / 2, drawY, barW, h);
               stack += val;
             }
           } else if (isDual) {
@@ -2530,26 +2716,37 @@
               }
             }
             if (active.length) {
-              const groupW = Math.max(3, (barW - (active.length - 1)) / active.length);
-              const halfW = Math.max(1.5, (groupW - 1) / 2);
+              const gap = active.length > 1 && maxSlotW / active.length >= 6 ? 1 : 0;
+              const groupW = Math.max(2, (maxSlotW - gap * (active.length - 1)) / active.length);
+              const innerGap = groupW >= 5 ? 1 : 0;
+              const halfW = Math.max(1, (groupW - innerGap) / 2);
+              const totalW = active.length * groupW + gap * (active.length - 1);
+              const startX = cx - totalW / 2;
               active.forEach((item, ai) => {
                 const s = seriesList[item.si];
-                const gx = cx - barW / 2 + ai * (groupW + 1);
+                const gx = startX + ai * (groupW + gap);
                 if (!Number.isNaN(item.valL)) {
                   const yTop = yFor(item.valL);
                   const h = Math.max(2, baseY - yTop);
                   ctx.fillStyle = colorToRgba(s.color, 0.88);
                   ctx.fillRect(gx, baseY - h, halfW, h);
+                  if (yClipped && item.valL > yMax) {
+                    drawTopClipTriangle(gx + halfW / 2, s.color);
+                  }
                 }
                 if (!Number.isNaN(item.valR)) {
                   const durCol = getDurColor(s);
+                  const rx = gx + halfW + innerGap;
                   const yTopR = yForR(item.valR);
                   const hR = Math.max(2, baseY - yTopR);
                   ctx.fillStyle = colorToRgba(durCol, 0.34);
-                  ctx.fillRect(gx + halfW + 1, baseY - hR, halfW, hR);
+                  ctx.fillRect(rx, baseY - hR, halfW, hR);
                   ctx.strokeStyle = colorToRgba(durCol, 0.85);
                   ctx.lineWidth = 0.8;
-                  ctx.strokeRect(gx + halfW + 1 + 0.4, baseY - hR + 0.4, Math.max(0.5, halfW - 0.8), Math.max(0.5, hR - 0.8));
+                  ctx.strokeRect(rx + 0.4, baseY - hR + 0.4, Math.max(0.5, halfW - 0.8), Math.max(0.5, hR - 0.8));
+                  if (yClippedR && item.valR > yMaxR) {
+                    drawTopClipTriangle(rx + halfW / 2, durCol);
+                  }
                 }
               });
             }
@@ -2560,23 +2757,18 @@
               if (c.cnt > 0) active.push({ si, val: c.sum / c.cnt });
             }
             if (active.length) {
-              const subW = Math.max(2, (barW - (active.length - 1)) / active.length);
+              const gap = active.length > 1 && maxSlotW / active.length >= 4 ? 1 : 0;
+              const subW = Math.max(1.2, (maxSlotW - gap * (active.length - 1)) / active.length);
+              const totalW = active.length * subW + gap * (active.length - 1);
+              const startX = cx - totalW / 2;
               active.forEach((item, ai) => {
                 const yTop = yFor(item.val);
                 const h = Math.max(2, baseY - yTop);
-                const x = cx - barW / 2 + ai * (subW + 1);
+                const x = startX + ai * (subW + gap);
                 ctx.fillStyle = colorToRgba(seriesList[item.si].color, 0.88);
                 ctx.fillRect(x, baseY - h, subW, h);
                 if (yClipped && item.val > yMax) {
-                  const ox = x + subW / 2;
-                  const oy = padT + 4;
-                  ctx.fillStyle = seriesList[item.si].color;
-                  ctx.beginPath();
-                  ctx.moveTo(ox, oy - 3.5);
-                  ctx.lineTo(ox + 3, oy + 2);
-                  ctx.lineTo(ox - 3, oy + 2);
-                  ctx.closePath();
-                  ctx.fill();
+                  drawTopClipTriangle(x + subW / 2, seriesList[item.si].color);
                 }
               });
             }
@@ -2594,6 +2786,9 @@
                 const h = Math.max(2, baseY - yTop);
                 ctx.fillStyle = colorToRgba(s.color, 0.86);
                 ctx.fillRect(s.px[j] - hw - 0.5, baseY - h, hw, h);
+                if (yClipped && s.ys[j] > yMax) {
+                  drawTopClipTriangle(s.px[j] - hw / 2 - 0.5, s.color);
+                }
               }
               if (s.ys2 && !Number.isNaN(s.ys2[j])) {
                 const yTopR = yForR(s.ys2[j]);
@@ -2603,6 +2798,9 @@
                 ctx.strokeStyle = colorToRgba(durCol, 0.85);
                 ctx.lineWidth = 0.8;
                 ctx.strokeRect(s.px[j] + 0.9, baseY - hR + 0.4, Math.max(0.5, hw - 0.8), Math.max(0.5, hR - 0.8));
+                if (yClippedR && s.ys2[j] > yMaxR) {
+                  drawTopClipTriangle(s.px[j] + hw / 2 + 0.5, durCol);
+                }
               }
             } else if (!Number.isNaN(s.ys[j])) {
               ctx.fillStyle = colorToRgba(s.color, 0.86);
@@ -2611,15 +2809,7 @@
               const h = Math.max(2, baseY - yTop);
               ctx.fillRect(x, baseY - h, barW, h);
               if (yClipped && s.ys[j] > yMax) {
-                const ox = s.px[j];
-                const oy = padT + 4;
-                ctx.fillStyle = s.color;
-                ctx.beginPath();
-                ctx.moveTo(ox, oy - 3.5);
-                ctx.lineTo(ox + 3, oy + 2);
-                ctx.lineTo(ox - 3, oy + 2);
-                ctx.closePath();
-                ctx.fill();
+                drawTopClipTriangle(s.px[j], s.color);
               }
             }
           }
@@ -2862,11 +3052,12 @@
         } else if (isCum) {
           const cumText = formatChartMetricVal(metric, s.ys[idx], state.lang);
           const incText = `+${formatChartMetricVal(metric, s.incs[idx], state.lang)}`;
+          const incLbl = dec.bucketed && ptRc > 1 ? tr.tipBucketAdd : tr.tipThisCall;
           detailRows =
             `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val num">${esc(cumText)}</span></div>` +
-            `<div class="tip-row"><span class="tip-name">${esc(tr.tipThisCall)}</span><span class="tip-val num">${esc(incText)}</span></div>`;
+            `<div class="tip-row"><span class="tip-name">${esc(incLbl)}</span><span class="tip-val num">${esc(incText)}</span></div>`;
         } else {
-          const modeTag = isPerCallAvg ? tr.perCallAvg : tr.perCallMode;
+          const modeTag = isPerCallAvg ? tr.perCallAvg : (dec.bucketed && ptRc > 1 ? tr.tipBucketTotal : tr.perCallMode);
           const singleText = formatChartMetricVal(metric, s.ys[idx], state.lang);
           detailRows =
             `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(`${s.key} (${modeTag})`)}</span><span class="tip-val num">${esc(singleText)}</span></div>`;
@@ -2879,7 +3070,25 @@
 
       let hoverPendingX = 0;
       let hoverPendingY = 0;
+      const clearHover = () => {
+        isChartHovered = false;
+        if (hoverRafId) {
+          cancelAnimationFrame(hoverRafId);
+          hoverRafId = 0;
+        }
+        octx.clearRect(0, 0, W, H);
+        if (tooltipEl) tooltipEl.style.display = "none";
+        if (deferredSilentRender && state.activeTab === "overview" && !state.rangeOpen && !isEditableFocused() && !hasActiveSelection()) {
+          deferredSilentRender = false;
+          renderPreservingFocusAndScroll();
+        }
+      };
+      clearChartOverlay = () => {
+        isChartHovered = false;
+        octx.clearRect(0, 0, W, H);
+      };
       const scheduleHover = (ev) => {
+        isChartHovered = true;
         hoverPendingX = ev.clientX;
         hoverPendingY = ev.clientY;
         if (hoverRafId) return;
@@ -2890,14 +3099,8 @@
       };
       overCanvas.onpointermove = scheduleHover;
       overCanvas.onpointerdown = scheduleHover;
-      overCanvas.onpointerleave = () => {
-        if (hoverRafId) {
-          cancelAnimationFrame(hoverRafId);
-          hoverRafId = 0;
-        }
-        octx.clearRect(0, 0, W, H);
-        hideTooltip();
-      };
+      overCanvas.onpointerleave = clearHover;
+      overCanvas.onpointercancel = clearHover;
     }
 
     function observeChartStage() {
@@ -2909,7 +3112,7 @@
       const stage = mount.querySelector("#chart-stage");
       if (!stage) return;
       chartResizeObserver = new ResizeObserver(() => {
-        if (state.activeTab === "overview" && state.data) drawChart();
+        if (state.activeTab === "overview" && state.data) scheduleChartDraw();
       });
       chartResizeObserver.observe(stage);
     }
@@ -3062,7 +3265,7 @@
               </div>
               <div class="pagination-controls">
                 <button class="page-btn" data-page="${esc(view.page - 1)}" ${view.page <= 1 ? "disabled" : ""} type="button">‹ ${esc(tr.prev)}</button>
-                <span class="num">${view.page} / ${view.totalPages}</span>
+                <span class="num">${Number(view.page) || 1} / ${Number(view.totalPages) || 1}</span>
                 <button class="page-btn" data-page="${esc(view.page + 1)}" ${view.page >= view.totalPages ? "disabled" : ""} type="button">${esc(tr.next)} ›</button>
               </div>
             </div>
@@ -3074,8 +3277,8 @@
       const tr = t();
       const st = tr.settings;
       const cfg = state.settings;
-      const sqInfo = st.sqliteStatus(data?.sqlite);
-      const zstInfo = st.zstStatus(data?.zst);
+      const sqInfo = st.sqliteStatus(data?.sqlite, cfg.use_logs_sqlite);
+      const zstInfo = st.zstStatus(data?.zst, cfg.include_zst);
 
       return `
         <section class="settings-page">
@@ -3096,7 +3299,7 @@
               <div class="settings-row-info">
                 <div class="settings-row-label" id="lbl-use_logs_sqlite">${esc(st.useSqliteLabel)}</div>
                 <div class="settings-row-desc">${esc(st.useSqliteDesc)}</div>
-                <div class="status-pill ${sqInfo.cls}">${esc(sqInfo.txt)}</div>
+                <div class="status-pill ${sqInfo.cls}" id="sqlite-status-pill">${esc(sqInfo.txt)}</div>
               </div>
               <button class="toggle-switch${cfg.use_logs_sqlite ? " on" : ""}" type="button" role="switch" aria-checked="${cfg.use_logs_sqlite ? "true" : "false"}" aria-labelledby="lbl-use_logs_sqlite" data-toggle="use_logs_sqlite"><span class="toggle-knob"></span></button>
             </div>
@@ -3104,7 +3307,7 @@
               <div class="settings-row-info">
                 <div class="settings-row-label" id="lbl-include_zst">${esc(st.includeZstLabel)}</div>
                 <div class="settings-row-desc">${esc(st.includeZstDesc)}</div>
-                <div class="status-pill ${zstInfo.cls}">${esc(zstInfo.txt)}</div>
+                <div class="status-pill ${zstInfo.cls}" id="zst-status-pill" role="status" aria-live="polite">${esc(zstInfo.txt)}</div>
               </div>
               <button class="toggle-switch${cfg.include_zst ? " on" : ""}" type="button" role="switch" aria-checked="${cfg.include_zst ? "true" : "false"}" aria-labelledby="lbl-include_zst" data-toggle="include_zst"><span class="toggle-knob"></span></button>
             </div>
@@ -3209,6 +3412,12 @@
         cancelAnimationFrame(hoverRafId);
         hoverRafId = 0;
       }
+      if (chartDrawRafId) {
+        cancelAnimationFrame(chartDrawRafId);
+        chartDrawRafId = 0;
+      }
+      clearChartOverlay = null;
+      isChartHovered = false;
       hideTooltip();
       syncDocumentMeta();
       searchComposing = false;
@@ -3228,9 +3437,7 @@
       const sq = data.sqlite || {};
       const zst = data.zst || {};
       const badge = getSqliteBadgeInfo(sq, tr);
-      const zstBadgeHtml = zst.indexing && zst.pending_files > 0
-        ? `<span class="zst-badge num"><span class="zst-dot"></span>${esc(tr.zstIndexing(zst.indexed_files || 0, zst.total_files || 0))}</span>`
-        : "";
+      const zstBadgeHtml = renderZstBadgeInner(zst, tr);
       const customLbl = state.period === "custom" && data.start_date
         ? (data.start_date === data.end_date ? data.start_date.slice(5) : `${data.start_date.slice(5)}~${data.end_date.slice(5)}`)
         : tr.periods.custom;
@@ -3272,12 +3479,12 @@
             <div class="topbar-left">
               <nav class="page-tabs" role="tablist" aria-label="${esc(tr.navLabel)}">
                 <button class="page-tab${state.activeTab === "overview" ? " active" : ""}" role="tab" aria-selected="${state.activeTab === "overview" ? "true" : "false"}" data-tab="overview" type="button">${ICONS.overview}<span>${esc(tr.tabOverview)}</span></button>
-                <button class="page-tab${state.activeTab === "requests" ? " active" : ""}" role="tab" aria-selected="${state.activeTab === "requests" ? "true" : "false"}" data-tab="requests" type="button">${ICONS.list}<span>${esc(tr.tabRequests)}</span><span class="tab-count num">${data.requests_total || 0}</span></button>
+                <button class="page-tab${state.activeTab === "requests" ? " active" : ""}" role="tab" aria-selected="${state.activeTab === "requests" ? "true" : "false"}" data-tab="requests" type="button">${ICONS.list}<span>${esc(tr.tabRequests)}</span><span class="tab-count num">${Number(data.requests_total) || 0}</span></button>
                 <button class="page-tab${state.activeTab === "settings" ? " active" : ""}" role="tab" aria-selected="${state.activeTab === "settings" ? "true" : "false"}" data-tab="settings" type="button">${ICONS.settings}<span>${esc(tr.tabSettings)}</span></button>
               </nav>
               <div class="brand-inline">
-                <span class="mode-badge${badge.cls}"${badge.title ? ` title="${esc(badge.title)}"` : ""}><span class="mode-dot"></span>${esc(badge.label)}</span>
-                ${zstBadgeHtml}
+                <span class="mode-badge${badge.cls}"${badge.title ? ` title="${esc(badge.title)}"` : ""}><span class="mode-dot" aria-hidden="true"></span>${esc(badge.label)}</span>
+                <span id="zst-badge-slot">${zstBadgeHtml}</span>
                 <span class="brand-sub">${esc(tr.updatedAt(fmtUpdatedTime(data.generated_at), state.latencyMs))}</span>
               </div>
             </div>
@@ -3291,7 +3498,7 @@
           ${customBar}
           ${bodyHtml}
           <footer class="foot">
-            <span>${esc(tr.footerNote(data.files || 0, sq, zst))}</span>
+            <span id="foot-note">${esc(tr.footerNote(data.files || 0, sq, zst))}</span>
           </footer>
         </div>`;
 
@@ -3305,22 +3512,21 @@
       bindEvents();
       if (state.activeTab === "overview") {
         observeChartStage();
-        requestAnimationFrame(() => drawChart());
+        scheduleChartDraw();
       } else if (chartResizeObserver) {
         chartResizeObserver.disconnect();
         chartResizeObserver = null;
       }
-      // If requests view needs a wider server window (e.g., rows_per_page > 250 on boot), fetch automatically once
+      // If requests view needs a wider/shifted server window (e.g., rows_per_page > 250 or crossing 250 boundary), fetch once
       if (state.activeTab === "requests" && !state.loading) {
         const view = getRequestView(data);
         if (view.windowMissing) {
-          const nextOffset = Math.floor(view.sliceStart / 250) * 250;
-          const nextLimit = Math.max(250, view.pageSize * 2);
-          const winKey = `${state.period}|${state.customStart}|${state.customEnd}|${state.selectedModel || ""}|${state.search.trim()}|${nextOffset}|${nextLimit}`;
+          const win = computeFetchWindow(view.sliceStart, view.pageSize);
+          const winKey = `${state.period}|${state.customStart}|${state.customEnd}|${state.selectedModel || ""}|${state.search.trim()}|${win.offset}|${win.limit}`;
           if (lastWindowFetchKey !== winKey) {
             lastWindowFetchKey = winKey;
-            state.fetchOffset = nextOffset;
-            state.fetchLimit = nextLimit;
+            state.fetchOffset = win.offset;
+            state.fetchLimit = win.limit;
             void refresh({ keepScroll: true, kind: "filter" });
           }
         } else {
@@ -3343,8 +3549,9 @@
       const loadedStart = view.offset;
       const loadedEnd = view.loadedEnd;
       if (sliceStart < loadedStart || Math.min(view.totalMatched, sliceStart + view.pageSize) > loadedEnd) {
-        state.fetchOffset = Math.floor(sliceStart / 250) * 250;
-        state.fetchLimit = Math.max(250, view.pageSize * 2);
+        const win = computeFetchWindow(sliceStart, view.pageSize);
+        state.fetchOffset = win.offset;
+        state.fetchLimit = win.limit;
         void refresh({ keepScroll: true, kind: "filter" });
       } else {
         render();
@@ -3541,7 +3748,7 @@
           state.selectedModel = null;
           state.page = 1;
           state.fetchOffset = 0;
-          if (needsServerRefetch(state.data)) void refresh({ keepScroll: false, kind: "filter" });
+          if (state.activeTab === "requests" && needsServerRefetch(state.data)) void refresh({ keepScroll: false, kind: "filter" });
           else { cancelObsoleteInflight(); render(); }
         });
       }
@@ -3596,11 +3803,10 @@
         const toggleRow = () => {
           const k = row.getAttribute("data-row-key");
           state.expandedRow = state.expandedRow === k ? null : k;
-          render();
+          renderPreservingFocusAndScroll();
         };
         row.addEventListener("click", () => {
-          const sel = window.getSelection ? String(window.getSelection()) : "";
-          if (sel && sel.trim().length > 0) return;
+          if (hasActiveSelection()) return;
           toggleRow();
         });
         row.addEventListener("keydown", (ev) => {
@@ -3679,8 +3885,18 @@
         goToPage(state.page + 1);
       }
     });
-    window.addEventListener("resize", () => {
-      if (state.activeTab === "overview" && state.data) drawChart();
+    if (typeof ResizeObserver !== "function") {
+      window.addEventListener("resize", () => {
+        if (state.activeTab === "overview" && state.data) scheduleChartDraw();
+      });
+    }
+    mount.addEventListener("focusout", () => {
+      setTimeout(() => {
+        if (deferredSilentRender && state.activeTab !== "settings" && !state.rangeOpen && !isEditableFocused() && !searchComposing) {
+          deferredSilentRender = false;
+          renderPreservingFocusAndScroll();
+        }
+      }, 0);
     });
     window.addEventListener("scroll", hideTooltip, { passive: true });
     if (window.matchMedia) {
@@ -3693,7 +3909,8 @@
     }
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && state.data) {
-        if (state.activeTab !== "settings" && !state.loading && !silentInFlight && !settingsInFlight && !state.rangeOpen && !isEditableFocused()) {
+        const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+        if ((state.activeTab !== "settings" || isZstIndexing) && !state.loading && !silentInFlight && !settingsInFlight && !state.rangeOpen && !isEditableFocused()) {
           void refresh({ silent: true, keepScroll: true, kind: "silent" });
         }
         scheduleAutoRefresh();
@@ -3706,7 +3923,10 @@
     if (window.__BOOT_DATA__) {
       state.data = window.__BOOT_DATA__;
       state.latencyMs = Number(window.__BOOT_MS__) || 1;
-      lastFingerprint = computeFingerprint(state.data);
+      try { delete window.__BOOT_DATA__; } catch {}
+      try { delete window.__BOOT_MS__; } catch {}
+      lastDataFp = computeDataFingerprint(state.data);
+      lastZstFp = computeZstFingerprint(state.data);
       if (state.data.settings) {
         state.settingsHydrated = true;
         lastConfirmedSettings = { ...defaultSettings, ...state.data.settings };

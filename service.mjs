@@ -16,8 +16,31 @@ const MAX_WORKER_LINE_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_CHARS = 2048;
 const BODY_READ_TIMEOUT_MS = 5000;
 
-function buildHtmlCsp(port, nonce = "") {
-  const origins = `'self' http://127.0.0.1:${port} http://localhost:${port} http://[::1]:${port}`;
+const VALID_FWD_HOST_RE = /^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i;
+
+function parseForwardedOrigin(req) {
+  const remote = String(req?.socket?.remoteAddress || "");
+  if (remote && remote !== "127.0.0.1" && remote !== "::1" && remote !== "::ffff:127.0.0.1") {
+    return "";
+  }
+  const rawProto = String(req?.headers?.["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  const rawHost = String(req?.headers?.["x-forwarded-host"] || "").split(",")[0].trim();
+  if ((rawProto !== "http" && rawProto !== "https") || !rawHost || rawHost.length > 255 || !VALID_FWD_HOST_RE.test(rawHost)) {
+    return "";
+  }
+  try {
+    return new URL(`${rawProto}://${rawHost}`).origin;
+  } catch {
+    return "";
+  }
+}
+
+function buildHtmlCsp(port, nonce = "", extraOrigin = "") {
+  const originList = [`'self'`, `http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://[::1]:${port}`];
+  if (extraOrigin && !originList.includes(extraOrigin)) {
+    originList.push(extraOrigin);
+  }
+  const origins = originList.join(" ");
   const scriptSrc = nonce ? `${origins} 'nonce-${nonce}'` : origins;
   return [
     `default-src ${origins}`,
@@ -106,18 +129,27 @@ function terminateProc(proc, { immediate = false } = {}) {
     if (proc.stdin && !proc.stdin.destroyed) proc.stdin.end();
   } catch {}
   if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
-  try {
-    proc.kill(immediate ? "SIGKILL" : "SIGTERM");
-  } catch {}
-  if (!immediate) {
-    const killTimer = setTimeout(() => {
-      if (proc.exitCode === null && proc.signalCode === null) {
-        try { proc.kill("SIGKILL"); } catch {}
-      }
-    }, 1500);
-    if (typeof killTimer.unref === "function") killTimer.unref();
-    proc.once("exit", () => clearTimeout(killTimer));
+  if (immediate) {
+    try { proc.kill("SIGKILL"); } catch {}
+    return;
   }
+  // Allow Python worker to exit cleanly on stdin EOF (flushing dirty .zst shards) before escalating
+  const termTimer = setTimeout(() => {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try { proc.kill("SIGTERM"); } catch {}
+    }
+  }, 700);
+  const killTimer = setTimeout(() => {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try { proc.kill("SIGKILL"); } catch {}
+    }
+  }, 2200);
+  if (typeof termTimer.unref === "function") termTimer.unref();
+  if (typeof killTimer.unref === "function") killTimer.unref();
+  proc.once("exit", () => {
+    clearTimeout(termTimer);
+    clearTimeout(killTimer);
+  });
 }
 
 function rejectPendingFor(targetProc, err) {
@@ -241,15 +273,30 @@ function ensureWorker() {
 
   proc.on("error", (err) => {
     err.workerProc = proc;
+    if (err?.code === "ENOENT" || err?.code === "EACCES") {
+      err.isFatalSpawnError = true;
+    }
     stopWorker(proc, { reason: err?.message || "codex worker spawn error" });
   });
 
   proc.on("close", (code, signal) => {
+    stderrBuf = safeTailChars(stderrBuf + stderrDecoder.end(), MAX_STDERR_CHARS);
     const tailOut = stdoutLineBuf + stdoutDecoder.end();
     stdoutLineBuf = "";
     stdoutLineBytes = 0;
-    if (tailOut.trim()) handleStdoutFrame(tailOut);
-    stderrBuf = safeTailChars(stderrBuf + stderrDecoder.end(), MAX_STDERR_CHARS);
+    if (tailOut.trim()) {
+      // Preserve real stderr exit diagnostics if worker crashed mid-frame
+      let validTail = true;
+      if (code !== 0 || signal) {
+        try {
+          const parsed = JSON.parse(tailOut.trim());
+          validTail = Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed));
+        } catch {
+          validTail = false;
+        }
+      }
+      if (validTail) handleStdoutFrame(tailOut);
+    }
     if (workerProc === proc) workerProc = null;
     const statusDesc = signal ? `signal ${signal}` : `code ${code}`;
     const errMsg = stderrBuf.trim()
@@ -261,7 +308,7 @@ function ensureWorker() {
   return proc;
 }
 
-function sendWorkerRequest(payload, timeoutMs = 30000) {
+function sendWorkerRequest(payload, timeoutMs = 45000) {
   return new Promise((resolve, reject) => {
     let proc;
     try { proc = ensureWorker(); } catch (err) { reject(err); return; }
@@ -287,7 +334,7 @@ function sendWorkerRequest(payload, timeoutMs = 30000) {
 }
 
 function shouldRecycleWorker(err) {
-  if (!err || err.isWorkerAppError || err.isShutdownError) return false;
+  if (!err || err.isWorkerAppError || err.isShutdownError || err.isFatalSpawnError) return false;
   const failedProc = err.workerProc;
   if (!failedProc || workerProc !== failedProc) return false;
   if (err.timedOut || failedProc.exitCode !== null || failedProc.signalCode !== null || failedProc.killed) return true;
@@ -298,7 +345,7 @@ async function sendWorkerWithRetry(req, { retryOnTimeout = true } = {}) {
   try {
     return await sendWorkerRequest(req);
   } catch (err) {
-    if (shuttingDown || err?.isWorkerAppError || err?.isShutdownError) throw err;
+    if (shuttingDown || err?.isWorkerAppError || err?.isShutdownError || err?.isFatalSpawnError) throw err;
     if (shouldRecycleWorker(err)) {
       stopWorker(err.workerProc);
     }
@@ -312,9 +359,9 @@ async function queryReport({ period = "default", start = "", end = "", model = "
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
   const numLimit = Number(limit);
-  const selectedLimit = Number.isFinite(numLimit) && numLimit > 0 ? Math.min(2000, Math.floor(numLimit)) : 250;
+  const selectedLimit = Number.isFinite(numLimit) && numLimit > 0 ? Math.max(1, Math.min(2000, Math.floor(numLimit))) : 250;
   const numOffset = Number(offset);
-  const selectedOffset = Number.isFinite(numOffset) && numOffset > 0 ? Math.floor(numOffset) : 0;
+  const selectedOffset = Number.isFinite(numOffset) && numOffset > 0 ? Math.min(10_000_000, Math.floor(numOffset)) : 0;
   const selectedModel = typeof model === "string" ? model.trim().slice(0, 128) : "";
   const selectedQ = typeof q === "string" ? q.trim().slice(0, 128) : "";
 
@@ -335,16 +382,19 @@ async function queryReport({ period = "default", start = "", end = "", model = "
     if (inflight.has(key)) return inflight.get(key);
   }
 
-  const req = sendWorkerWithRetry({
-    cmd: "query",
-    period: selectedPeriod,
-    start: selectedStart,
-    end: selectedEnd,
-    model: selectedModel,
-    q: selectedQ,
-    limit: selectedLimit,
-    offset: selectedOffset,
-  }).then((data) => {
+  const req = sendWorkerWithRetry(
+    {
+      cmd: "query",
+      period: selectedPeriod,
+      start: selectedStart,
+      end: selectedEnd,
+      model: selectedModel,
+      q: selectedQ,
+      limit: selectedLimit,
+      offset: selectedOffset,
+    },
+    { retryOnTimeout: false }
+  ).then((data) => {
     if (cacheEpoch === reqEpoch && settingsWritesInFlight === 0) {
       setMicroCache(key, data);
     }
@@ -455,10 +505,10 @@ function sendStatic(res, filePath, type, headOnly = false, extraCsp = "") {
   }
 }
 
-async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", port = 3499 } = {}) {
+async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", port = 3499, extraOrigin = "" } = {}) {
   if (res.writableEnded || res.destroyed) return;
   const nonce = randomBytes(16).toString("base64");
-  const htmlCsp = buildHtmlCsp(port, nonce);
+  const htmlCsp = buildHtmlCsp(port, nonce, extraOrigin);
   // Short-circuit HEAD / without spawning a Python query or building inline HTML
   if (headOnly) {
     res.writeHead(200, {
@@ -479,7 +529,8 @@ async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", p
     const end = url.searchParams.get("end") || "";
     const model = url.searchParams.get("model") || "";
     const q = url.searchParams.get("q") || "";
-    const limit = url.searchParams.get("limit") || 250;
+    // Match frontend default fetchLimit=250 so cold-boot inflight query coalesces cleanly
+    const limit = 250;
     const reqLang = (url.searchParams.get("lang") || "").toLowerCase().startsWith("en") ? "en" : "zh-CN";
     const pageTitle = reqLang === "en" ? "Codex GPT Telemetry" : "Codex GPT 观测";
     const t0 = Date.now();
@@ -513,7 +564,22 @@ async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", p
     });
     res.end(buf);
   } catch {
-    sendStatic(res, path.join(STATIC, "index.html"), "text/html; charset=utf-8", false, buildHtmlCsp(port, ""));
+    // Fallback shell still injects __PAGE_TOKEN__ with CSP nonce so sandbox clients stay authenticated
+    const fallbackNonce = randomBytes(16).toString("base64");
+    const tokenScript = pageToken
+      ? `<script nonce="${fallbackNonce}">window.__PAGE_TOKEN__=${safeInlineJson(pageToken)};</script>`
+      : "";
+    const fallbackHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Codex GPT 观测</title><link rel="icon" href="icon.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css"></head><body><div id="app"></div>${tokenScript}<script src="app.js" nonce="${fallbackNonce}"></script></body></html>`;
+    const buf = Buffer.from(fallbackHtml, "utf8");
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": buildHtmlCsp(port, fallbackNonce, extraOrigin),
+      "Content-Length": buf.length,
+    });
+    res.end(buf);
   }
 }
 
@@ -691,22 +757,29 @@ export async function startServer({ port = 3499 } = {}) {
         return;
       }
       const rawUrl = typeof req.url === "string" ? req.url : "/";
-      // Require origin-form request target (reject //evil.example or absolute-form URLs)
-      if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
+      // Require strict origin-form request target (reject //evil, /\evil, or absolute-form URLs)
+      if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.startsWith("/\\")) {
         sendJson(res, 400, { error: "invalid request url" }, "", headOnly);
         return;
       }
 
       const rawOrigin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+      const forwardedOrigin = parseForwardedOrigin(req);
       const isLoopbackOrigin = isAllowedOrigin(rawOrigin);
+      const isForwardedOrigin = Boolean(forwardedOrigin && rawOrigin === forwardedOrigin);
       const isNullOrigin = rawOrigin === "null";
       const tokenOk = hasValidPageToken(req);
-      // Magpie desktop & web mount plugin pages in <iframe sandbox="allow-scripts"> (opaque Origin: null).
-      // Only grant CORS & mutation access for Origin: null when accompanied by the per-boot X-Page-Token.
-      const reqOrigin = isLoopbackOrigin ? rawOrigin : (isNullOrigin && tokenOk ? "null" : "");
+      const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+      // Magpie desktop & web mount plugin pages in <iframe sandbox="allow-scripts"> (opaque Origin: null)
+      // or via same-origin reverse proxy (X-Forwarded-Proto/Host + X-Page-Token).
+      const reqOrigin = isLoopbackOrigin
+        ? rawOrigin
+        : (isNullOrigin && tokenOk)
+          ? "null"
+          : (isForwardedOrigin && tokenOk ? rawOrigin : "");
 
       if (method === "OPTIONS") {
-        if (rawOrigin && !isLoopbackOrigin && !isNullOrigin) {
+        if (rawOrigin && !isLoopbackOrigin && !isNullOrigin && !isForwardedOrigin) {
           sendJson(res, 403, { error: "forbidden origin" });
           return;
         }
@@ -723,10 +796,15 @@ export async function startServer({ port = 3499 } = {}) {
         return;
       }
 
+      const expectedOrigin = `http://127.0.0.1:${actualPort}`;
       let url;
       try {
-        url = new URL(rawUrl, `http://127.0.0.1:${actualPort}`);
+        url = new URL(rawUrl, expectedOrigin);
       } catch {
+        sendJson(res, 400, { error: "invalid request url" }, reqOrigin, headOnly);
+        return;
+      }
+      if (url.origin !== expectedOrigin) {
         sendJson(res, 400, { error: "invalid request url" }, reqOrigin, headOnly);
         return;
       }
@@ -742,9 +820,9 @@ export async function startServer({ port = 3499 } = {}) {
           return;
         }
         if (method === "POST") {
-          const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
           const disallowedFetchSite = Boolean(fetchSite && fetchSite !== "same-origin" && fetchSite !== "none");
-          if ((rawOrigin && !reqOrigin) || (!reqOrigin && disallowedFetchSite)) {
+          const sameOriginTokenAuth = Boolean(tokenOk && fetchSite === "same-origin");
+          if (((rawOrigin && !reqOrigin) && !sameOriginTokenAuth) || (!reqOrigin && !sameOriginTokenAuth && disallowedFetchSite)) {
             sendJson(res, 403, { error: "forbidden origin" });
             return;
           }
@@ -819,7 +897,7 @@ export async function startServer({ port = 3499 } = {}) {
         return;
       }
       if (url.pathname === "/" || url.pathname === "/index.html") {
-        return sendHydratedIndex(res, url, headOnly, { pageToken, port: actualPort });
+        return sendHydratedIndex(res, url, headOnly, { pageToken, port: actualPort, extraOrigin: forwardedOrigin });
       }
       if (url.pathname === "/app.js") {
         return sendStatic(res, path.join(STATIC, "app.js"), "text/javascript; charset=utf-8", headOnly);
@@ -828,7 +906,7 @@ export async function startServer({ port = 3499 } = {}) {
         return sendStatic(res, path.join(STATIC, "style.css"), "text/css; charset=utf-8", headOnly);
       }
       if (url.pathname === "/icon.svg") {
-        return sendStatic(res, STATIC_ICON, "image/svg+xml", headOnly, "default-src 'none'; style-src 'unsafe-inline'");
+        return sendStatic(res, STATIC_ICON, "image/svg+xml", headOnly, "default-src 'none'");
       }
       sendJson(res, 404, { error: "not found" }, reqOrigin, headOnly);
     } catch (unhandled) {
@@ -892,7 +970,7 @@ export async function startServer({ port = 3499 } = {}) {
       });
       const waitWorker = procRef && procRef.exitCode === null && procRef.signalCode === null
         ? new Promise((resW) => {
-            const t = setTimeout(resW, 300);
+            const t = setTimeout(resW, 1500);
             if (typeof t.unref === "function") t.unref();
             procRef.once("exit", () => { clearTimeout(t); resW(); });
           })

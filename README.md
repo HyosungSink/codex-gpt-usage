@@ -30,7 +30,7 @@
 ## 环境要求
 
 - **Python**: `python3`（3.9 及以上，仅使用标准库，零第三方依赖）
-- **Node.js / Bun**: Node.js `>= 18` 或 Magpie 内置 Bun 运行时（仓库已预构建 `static/`，无需 `npm install`）
+- **Node.js / Bun**: Node.js `>= 18.18.0` 或 Magpie 内置 Bun 运行时（仓库已预构建 `static/`，无需 `npm install`）
 
 ---
 
@@ -72,11 +72,11 @@ python3 scripts/codex_usage.py --period all --index-zst --index-zst-budget 15  #
 
 | 端点 | 方法 | 说明 |
 | :--- | :--- | :--- |
-| `/` | `GET` / `HEAD` | 服务端水合 HTML 页面（每请求随机 CSP `nonce`） |
-| `/api/data` | `GET` / `HEAD` / `OPTIONS` | 查询统计与分页明细，支持 `period` / `start` / `end` / `model` / `q` / `limit` / `offset` / `fresh` |
-| `/api/settings` | `GET` / `POST` / `OPTIONS` | 读取或保存用户设置（`POST` 需精确 `application/json` 且体长 ≤ 8 KB，`{"reset": true}` 恢复默认） |
-| `/api/health` | `GET` / `HEAD` | 服务健康探针 |
-| `/icon.svg` | `GET` / `HEAD` | 侧栏/页面 SVG 图标（附加 `Content-Security-Policy: default-src 'none'`） |
+| `/`、`/index.html` | `GET` / `HEAD` / `OPTIONS` | 服务端水合 HTML 页面（每请求随机 CSP `nonce`） |
+| `/api/data` | `GET` / `HEAD` / `OPTIONS` | 查询统计与分页明细，支持 `period` / `start` / `end` / `model` / `q` / `limit` / `offset` / `fresh` / `bypass_cache` |
+| `/api/settings` | `GET` / `HEAD` / `POST` / `OPTIONS` | 读取或保存用户设置（`POST` 需精确 `application/json` 且体长 ≤ 8 KB，`{"reset": true}` 恢复默认） |
+| `/api/health` | `GET` / `HEAD` / `OPTIONS` | 服务健康探针 |
+| `/app.js`、`/style.css`、`/icon.svg` | `GET` / `HEAD` / `OPTIONS` | 静态资源与侧栏/页面 SVG 图标（`/icon.svg` 附加 `Content-Security-Policy: default-src 'none'`） |
 
 ---
 

@@ -12,7 +12,7 @@ codex-gpt-usage/
 │   ├── boot.js               # 桥接握手、回环与 magpie web 同源反代校验跳转脚本
 │   └── icon.svg              # 侧栏与 favicon 图标
 ├── scripts/
-│   ├── codex_usage.py        # 单源只读解析引擎（rollout JSONL + WAL 安全增量 logs_<N>.sqlite）
+│   ├── codex_usage.py        # 单源只读解析引擎（rollout JSONL / .jsonl.zst 流式分片 + WAL 安全增量 logs_<N>.sqlite）
 │   └── build_ui.mjs          # 零依赖原子静态资源构建脚本（随机独占临时文件）
 ├── ui/
 │   ├── app.js                # 仪表盘前端源码（Canvas 图表、客户端/服务端筛选分页与设置队列）
@@ -27,11 +27,11 @@ codex-gpt-usage/
 ## 数据流与关联算法
 
 1. **会话扫描（`~/.codex/sessions/**/*.jsonl` 与 `*.jsonl.zst`，可选 `archived_sessions`）**：
-   - 活跃 `.jsonl` 按相对路径键（绝不把 `$HOME` 或 OS 用户名写入磁盘缓存）与 `(size, mtime_ns)` 做增量文件缓存（`~/.cache/codex-gpt-usage/rollout-cache-v2.json`，损坏自动自愈）；
-   - 历史压缩 `.jsonl.zst` 由 `ZstRolloutCache` 管理：自动选用 `stdlib compression.zstd` / `zstandard` / 进程内 `ctypes libzstd` 流式解压（128 KB 输入 / 256 KB 输出定长块，无临时解压文件，单行上限 `64 MiB`）或 `zstd -dc --` 管道回退；采用字节级头部正则快筛跳过无关事件并免反序列化超大 `response_item` / `item_completed` 行；
-   - 缓存采用紧凑无损位置数组 + `gzip(level=1)` 按 `YYYY-MM` 分片原子落盘至 `~/.cache/codex-gpt-usage/zst-cache-v2/<YYYY-MM>.json.gz`（`0600` 权限，仅刷脏分片），并自动剥离 >15 天历史记录中不再用于 SQLite 关联的 `item_ids`；前台查询永不阻塞，立即返回已缓存分片，同时 `--worker` 模式下单后台守护线程按**由新到旧**顺序以温和协作式节流（`stop_event.wait()` 让出 ~20% 时间）增量补全，并在损坏归档上记录失败签名防止死循环；
+   - 活跃 `.jsonl` 按相对路径键（绝不把 `$HOME` 或 OS 用户名写入磁盘缓存）与 `(size, mtime_ns)` 做增量文件缓存（`~/.cache/codex-gpt-usage/rollout-cache-v3.json`，损坏自动自愈）；
+   - 历史压缩 `.jsonl.zst` 由 `ZstRolloutCache` 管理：自动选用 `stdlib compression.zstd` / `zstandard`（开启 `read_across_frames=True`）/ 进程内 `ctypes libzstd` 流式解压（128 KB 输入 / 256 KB 输出定长块，严格校验 EOF 帧完整性 `ret == 0`，无临时解压文件，单行上限 `64 MiB` 并保留首尾边界）或 `zstd -dc --` 管道回退；采用字节级头部正则快筛跳过无关事件（保留 `thread_settings_applied` 完整还原 `service_tier`），对超大 `response_item`（含 `encrypted_content` 回退保护）与 `item_completed`（仅从尾部提取时间戳）免反序列化大对象；
+   - 缓存采用紧凑无损位置元组（内存态同样以元组 + `sys.intern()` 存放，显著降低 20 万级记录常驻内存）+ `gzip(level=1)` 按 `YYYY-MM` 分片原子落盘至 `~/.cache/codex-gpt-usage/zst-cache-v3/<YYYY-MM>.json.gz`（`0600` 权限、64 MiB 解压上限、`zlib.error` 损坏自动删片自愈、仅刷脏分片、已删除 `.zst` 自动淘汰）；前台查询永不阻塞，单后台守护线程按**由新到旧**顺序以温和协作式节流增量补全（空闲零唤醒，关闭 `include_zst` 立即中断解码并释放内存；永久损坏归档签名持久化至分片防重复失败，瞬时 `OSError` 支持退避重试）；
    - 扫描顺序严格优先 `sessions/`、再 `archived_sessions/`，并在关闭归档开关时保留归档缓存条目避免重复全量解析；
-   - 分层关联与二分查询：超出 SQLite 保留期的不可变历史 `.zst` 记录独立去重富化并缓存一次，近期会话单独执行 SQLite 两阶段关联后归并，时间范围筛选与 12 周热力图使用 `bisect.bisect_left` 实现 `O(log N)` 切片；
+   - 分层关联与多级记忆化：按 UTC 日界量化 15 天 SQLite 保留截断防止跨日漂移，不可变历史 `.zst` 记录按单文件富化缓存一次，近期会话单独执行 SQLite 两阶段关联后归并；时间范围筛选与 12 周热力图使用 `bisect.bisect_left` 二分切片，并对同数据切片的聚合/序列/热力图做记忆化缓存与 `O(limit)` 无拷贝翻页；
    - 单文件内将 `token_usage_record` 与旧版兜底 `event_msg:token_count` 独立收集、互不污染轮次累加器，仅当整文件无 `token_usage_record` 时才启用 `token_count`（支持上下文压缩回滚与 `total_token_usage` 差分）；
    - 覆盖 `custom_tool_call` / `function_call` / `web_search_call` / `mcp_tool_call` / `local_shell_call` / `computer_call` 及其 `*_output` 与 `CommandExecution` 事件，提取 `service_tier`、推理档位与内嵌 `rate_limits`（按 `limit_id` 分桶并标注是否已过期），同时立即丢弃所有对话正文、思考摘要与工具内容。
 
@@ -48,7 +48,7 @@ codex-gpt-usage/
 | :--- | :--- |
 | **损坏 Codex SQLite WAL / 阻塞回收** | 先 `resolve()` 再检查 `-wal`/`-shm`/`-journal`；空闲期 `immutable=1` + 读后 TOCTOU 复核；活跃期 `mode=ro` + `PRAGMA query_only=ON` 限窗读完立即 `conn.close()`；设置页支持一键零 SQLite 纯文本模式。 |
 | **凭据与对话隐私泄露** | 绝不读取 `auth.json`、`config.toml` 或 API Key；绝不将 prompt/reply/tool 内容写入缓存或响应 JSON；缓存键使用相对路径、错误文本脱敏绝对路径；`rate_limits` 仅保留白名单标量字段；应用专用目录 `0700`、原子临时文件 `fchmod(0600)` 且不改动通用父目录权限。 |
-| **Magpie 沙箱隔离与跨站 CSRF** | 仅绑定 `127.0.0.1`；强制校验 RFC 9112 回环 `Host` 与 origin-form URL（拒绝 `//evil`）；Magpie 桌面端与 `magpie web` 在 `<iframe sandbox="allow-scripts">`（不透明 `Origin: null`）中嵌入页面，因此服务端有意**省略 `frame-ancestors`**，改为每次启动生成 192-bit `X-Page-Token` 并通过 `timingSafeEqual` 验证，结合 `OPTIONS` 预检、回环 `Origin` / `Sec-Fetch-Site` 校验、精确 MIME `application/json` 与 8 KB 请求体硬截断（413）防御 CSRF 与跨站读取。 |
-| **DOM XSS / 脚本注入 / 恶意跳转** | 前后端对 `effort`/`service_tier` 执行白名单校验且所有动态文本经 `esc()` 转义；SSR 响应为每次请求生成随机 CSP `nonce`（移除 `script-src` 的 `'unsafe-inline'`），显式放行本机回环 `connect-src`（兼容 macOS WKWebView 不透明源）并启用 `object-src 'none'; base-uri 'none'; form-action 'none'`；转义 `</script`、`<!--`、`<`/`>`/`&`/`\u2028`/`\u2029`；`/icon.svg` 附加 `default-src 'none'`；`page/boot.js` 仅允许跳转至无凭据 `http:` 回环地址或同源 `/_magpie/service/` 反代路径。 |
-| **历史压缩会话解压 CPU / 内存与磁盘损伤** | 绝不在 `~/.codex/` 内解压或写入临时文件；采用定长流式解压（`128 KB / 256 KB`）+ `64 MiB` 单行上限防 OOM + 字节级快筛跳过数 MB 工具输出；按 `YYYY-MM` 分片仅刷脏月避免写放大；单后台线程协作式节流不阻塞前台查询与 Codex 进程，损坏 `.zst` 自动跳过不崩溃。 |
+| **Magpie 沙箱隔离与跨站 CSRF** | 仅绑定 `127.0.0.1`；强制校验 RFC 9112 回环 `Host` 与严格 origin-form URL（拒绝 `//evil` 与 `/\evil`）；Magpie 桌面端与 `magpie web` 在 `<iframe sandbox="allow-scripts">`（不透明 `Origin: null`）或同源反代下嵌入页面，因此服务端有意**省略 `frame-ancestors`**，改为每次启动生成 192-bit `X-Page-Token` 并通过 `timingSafeEqual` 验证，支持经严格语法校验的回环反代 `X-Forwarded-Proto/Host` 注入 CSP，结合 `OPTIONS` 预检、回环 `Origin` / `Sec-Fetch-Site` 校验、精确 MIME `application/json` 与 8 KB 请求体硬截断（413）防御 CSRF 与跨站读取。 |
+| **DOM XSS / 脚本注入 / 恶意跳转** | 前后端对 `effort`/`service_tier` 执行白名单校验且所有动态文本经 `esc()` 转义；SSR 响应为每次请求生成随机 CSP `nonce`（禁用 `script-src 'unsafe-inline'`），显式放行本机回环与经校验的反代 `connect-src` 并启用 `object-src 'none'; base-uri 'none'; form-action 'none'`；转义 `</script`、`<!--`、`<`/`>`/`&`/`\u2028`/`\u2029`；`/icon.svg` 附加严格 `default-src 'none'`；`page/boot.js` 仅允许跳转至无凭据 `http:` 回环地址或同源 `/_magpie/service/` 前缀反代路径。 |
+| **历史压缩会话解压 CPU / 内存与磁盘损伤** | 绝不在 `~/.codex/` 内解压或写入临时文件；采用定长流式解压（`128 KB / 256 KB`）+ EOF 帧完整校验 + `64 MiB` 单行上限保留首尾边界防 OOM + 字节级快筛跳过数 MB 工具输出；内存态使用紧凑元组 + `sys.intern()` 控内存、关闭开关即释放；按 `YYYY-MM` 分片仅刷脏月避免写放大；`SIGTERM` / `stdin EOF` 平滑落盘且原子写以 `BaseException` 清理临时文件，单后台线程空闲零唤醒。 |
 | **Worker 崩溃、OOM 与进程泄漏** | Python `--worker` 采用有界 `stdin.buffer.readline(65537)`、`ensure_ascii=True`、有限数/孤立代理清洗；Node `service.mjs` 采用带 `16 MiB` 上限的手动 `StringDecoder` `\n` 拆帧，拒绝 `null`/非对象帧并立即回收异常子进程；`saveSettings` 串行化并加缓存围栏（禁超时盲重试）；`index.mjs` 串行化停启并在端口变更时自动回收旧实例，监听后挂载持久 `server.on("error")` 防宿主崩溃。 |

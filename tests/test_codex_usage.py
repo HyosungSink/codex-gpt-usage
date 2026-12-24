@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -304,7 +305,9 @@ class CodexUsageTests(unittest.TestCase):
                 tc_file.write_text("\n".join(json.dumps(x) for x in tc_lines) + "\n", encoding="utf-8")
                 tc_recs, _ = module.parse_rollout_file(tc_file)
                 self.assertEqual(len(tc_recs), 3)
-                self.assertEqual(tc_recs[2]["input_total"], 550)  # reset prev_totals after compaction
+                # Turn 2 left total_token_usage at (250 in, 50 out); turn 3 delta is 550-250=300 in, 150-50=100 out (400 total)
+                self.assertEqual(tc_recs[2]["input_total"], 300)
+                self.assertEqual(tc_recs[2]["output"], 100)
 
                 # Put an older duplicate in archived_sessions with the same empty-response_id record -> active sessions/ must win with 0 dupes!
                 arch_dir = codex_home / "archived_sessions"
@@ -767,6 +770,57 @@ try {
   assert.equal(dataRes.settings.rows_per_page, 35);
   assert.equal(typeof dataRes.zst, "object");
   assert.equal(dataRes.zst.enabled, true);
+
+  // Round 2 security & reverse-proxy checks: /\evil rejected, /icon.svg strict CSP, limit=0.5 & offset cap, magpie web reverse proxy
+  const rawSlashBack = await new Promise((resolve, reject) => {
+    const sock = net.connect(s2.port, "127.0.0.1", () => {
+      sock.write(`GET /\\evil.example/api/health HTTP/1.1\r\nHost: 127.0.0.1:${s2.port}\r\nConnection: close\r\n\r\n`);
+    });
+    let out = "";
+    sock.setEncoding("utf8");
+    sock.on("data", (d) => { out += d; });
+    sock.on("end", () => resolve(out));
+    sock.on("error", reject);
+  });
+  assert.ok(rawSlashBack.startsWith("HTTP/1.1 400 "), `Expected 400 for /\\evil, got: ${rawSlashBack.slice(0, 60)}`);
+
+  const iconResp = await fetch(`http://127.0.0.1:${s2.port}/icon.svg`);
+  assert.equal(iconResp.status, 200);
+  assert.equal(iconResp.headers.get("content-security-policy"), "default-src 'none'");
+
+  const clampedRes = await (await fetch(`http://127.0.0.1:${s2.port}/api/data?period=today&limit=0.5&offset=999999999999999`)).json();
+  assert.equal(clampedRes.requests_limit, 1);
+  assert.ok(clampedRes.requests_offset <= 10_000_000);
+
+  // magpie web reverse proxy: X-Forwarded-Proto/Host enters CSP & same-origin POST with X-Page-Token succeeds
+  const ssrProxied = await fetch(`http://127.0.0.1:${s2.port}/`, {
+    headers: { "X-Forwarded-Proto": "https", "X-Forwarded-Host": "magpie.local" },
+  });
+  assert.equal(ssrProxied.status, 200);
+  const proxiedCsp = ssrProxied.headers.get("content-security-policy") || "";
+  assert.ok(proxiedCsp.includes("https://magpie.local"), `Expected proxy origin in CSP: ${proxiedCsp}`);
+  const ssrHtml = await ssrProxied.text();
+  const tokM = ssrHtml.match(/window\.__PAGE_TOKEN__\s*=\s*"([^"]+)"/);
+  assert.ok(tokM, "Missing __PAGE_TOKEN__");
+  const proxySave = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: "https://magpie.local",
+      "Sec-Fetch-Site": "same-origin",
+      "X-Page-Token": tokM[1],
+    },
+    body: JSON.stringify({ include_zst: false }),
+  });
+  assert.equal(proxySave.status, 200);
+  assert.equal((await proxySave.json()).include_zst, false);
+
+  // Live port-change recycling in index.mjs without explicit s2.stop()
+  const p3 = await getFreePort();
+  const s3 = await plugin.server(null, { port: p3 });
+  assert.equal(s3.port, p3);
+  assert.notEqual(s3, s2);
+  await s3.stop();
 } finally {
   await s2.stop();
 }
@@ -823,6 +877,16 @@ const u3 = await runBoot(
   "https://magpie.local/_magpie/page/codex-gpt-usage/index.html"
 );
 assert.equal(u3, "https://magpie.local/_magpie/service/codex-gpt-usage/?lang=en");
+// Reject non-prefix /_magpie/service/ substring and infer same-origin HTTPS service fallback on magpie web
+const u4 = await runBoot(
+  {
+    ready: Promise.resolve({ lang: "zh" }),
+    options: { get: () => Promise.resolve({}) },
+    service: "https://magpie.local/evil/_magpie/service/codex-gpt-usage/",
+  },
+  "https://magpie.local/_magpie/page/codex-gpt-usage/index.html"
+);
+assert.equal(u4, "https://magpie.local/_magpie/service/codex-gpt-usage/?lang=zh");
 console.log("BOOT_OK");
 """
             res_b = subprocess.run(
@@ -846,7 +910,7 @@ const src = fs.readFileSync("./ui/app.js", "utf8");
 // Expose pure helpers inside isolated vm for unit verification without modifying production code
 const instrumented = src.replace(
   '  if (document.readyState === "loading") {',
-  '  globalThis.__TEST__ = { esc, money, fmtAggCost, fmtSec, parseRowsInput, filterClientRequests, SAFE_EFFORT_CLASSES, computeNiceYAxis, decimatePixelColumns, nearestSortedIndex, formatAxisTickLabels };\n  if (document.readyState === "loading") {'
+  '  globalThis.__TEST__ = { I18N, esc, money, fmtAggCost, fmtSec, parseRowsInput, computeFetchWindow, filterClientRequests, SAFE_EFFORT_CLASSES, computeNiceYAxis, decimatePixelColumns, traceMonotoneCanvas, decodeSeries, nearestSortedIndex, formatAxisTickLabels };\n  if (document.readyState === "loading") {'
 );
 const ctx = vm.createContext({
   document: { readyState: "complete", getElementById: () => null, addEventListener: () => {} },
@@ -907,6 +971,49 @@ const sample = [
 assert.equal(T.filterClientRequests(sample, "gpt-5.4", "").length, 1);
 assert.equal(T.filterClientRequests(sample, "", "priority").length, 1);
 assert.equal(T.filterClientRequests(sample, "gpt-6.3-astra", "s2").length, 0);
+
+// Round 2 frontend regressions: 250-boundary pagination window, decodeSeries, traceMonotoneCanvas, zstStatus/footerNote
+const w13 = T.computeFetchWindow(240, 20);
+assert.ok(w13.offset <= 240 && w13.offset + w13.limit >= 260, `Page 13 (240..260) must be covered: ${JSON.stringify(w13)}`);
+const w3 = T.computeFetchWindow(200, 100);
+assert.ok(w3.offset <= 200 && w3.offset + w3.limit >= 300, `Page 3 (200..300) must be covered: ${JSON.stringify(w3)}`);
+const w17 = T.computeFetchWindow(240, 15);
+assert.ok(w17.offset <= 240 && w17.offset + w17.limit >= 255, `Page 17 (240..255) must be covered: ${JSON.stringify(w17)}`);
+
+const decSer = T.decodeSeries({
+  models: ["gpt-6.3-astra"], t0: 1000, count: 2, bucketed: true, raw_count: 10,
+  dt: [0, 500], m: [0, 0], tok: [100, 200], cost: [-1, 150000], tf: [0, 800], ta: [0, 900],
+  th: [0, 100], dur: [2000, 3000], sp: [0, 50], ch: [-1, 9500], rc: [4, 6],
+});
+assert.equal(decSer.n, 2);
+assert.ok(Number.isNaN(decSer.cost[0]) && Math.abs(decSer.cost[1] - 1.5) < 1e-6);
+assert.ok(Number.isNaN(decSer.tf[0]) && decSer.tf[1] === 800);
+assert.ok(Number.isNaN(decSer.ch[0]) && Math.abs(decSer.ch[1] - 95) < 1e-6);
+
+// traceMonotoneCanvas must clamp all bezier control points inside [padT, baseY] and tolerate duplicate X
+const ops = [];
+const mockCtx = {
+  moveTo: (x, y) => ops.push(["M", x, y]),
+  lineTo: (x, y) => ops.push(["L", x, y]),
+  bezierCurveTo: (c1x, c1y, c2x, c2y, x, y) => ops.push(["C", c1x, c1y, c2x, c2y, x, y]),
+};
+T.traceMonotoneCanvas(mockCtx, Float64Array.from([10, 10, 40, 80]), Float64Array.from([100, 20, 100, 20]), 4, 100, 10);
+assert.ok(ops.length >= 2);
+for (const op of ops) {
+  if (op[0] === "C") {
+    assert.ok(op[2] >= 10 && op[2] <= 100, `c1y out of bounds: ${op[2]}`);
+    assert.ok(op[4] >= 10 && op[4] <= 100, `c2y out of bounds: ${op[4]}`);
+  }
+}
+
+const zstFailOnly = T.I18N.zh.settings.zstStatus({ enabled: true, backend: "libzstd", total_files: 3, indexed_files: 0, pending_files: 0, failed_files: 3, indexing: false }, true);
+assert.equal(zstFailOnly.cls, "warn");
+assert.ok(!zstFailOnly.txt.includes("已全部索引"));
+const zstDisabledOpt = T.I18N.zh.settings.zstStatus({ enabled: true, backend: "libzstd", total_files: 3, indexed_files: 3, pending_files: 0, failed_files: 0, indexing: false }, false);
+assert.equal(zstDisabledOpt.cls, "");
+assert.ok(zstDisabledOpt.txt.includes("已关闭"));
+const footUnavail = T.I18N.zh.footerNote(5, { mode: "disabled" }, { enabled: true, backend: "unavailable", total_files: 50, indexed_files: 0, pending_files: 50, indexing: false });
+assert.ok(!footUnavail.includes("含 0 个"));
 console.log("FRONTEND_VM_OK");
 """
             res_fe = subprocess.run(
@@ -1233,6 +1340,211 @@ console.log("FRONTEND_VM_OK");
                         except Exception:
                             pass
                 proc.wait(timeout=5)
+
+    def test_round2_zst_audit_regressions(self) -> None:
+        zstd_bin = shutil.which("zstd") or (
+            "/opt/homebrew/bin/zstd" if Path("/opt/homebrew/bin/zstd").is_file() else None
+        )
+        if not zstd_bin:
+            self.skipTest("zstd binary unavailable for test fixture generation")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex_home = root / "codex_home"
+            cache_dir = root / "cache"
+            settings_path = root / "cfg" / "settings.json"
+            sess_dir = codex_home / "sessions" / "2026" / "10" / "15"
+            sess_dir.mkdir(parents=True)
+
+            t0_ms = int(datetime(2026, 10, 15, 10, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+            enc_blob = "E" * 6000
+            cmd_decoy = '{"started_at_ms":9999999999999,"completed_at_ms":9999999999999}' + ("Z" * 9000)
+
+            # Session with:
+            # 1) event_msg:thread_settings_applied setting service_tier="priority" (2.0x cost on gpt-6.3-astra)
+            # 2) >5KB custom_tool_call where encrypted_content precedes call_id (must NOT drop item_ids)
+            # 3) >9KB item_completed with decoy started_at_ms in payload text (must use real tail timestamp)
+            # 4) second thread_settings_applied resetting service_tier to "default"
+            lines = [
+                json.dumps({"timestamp": "2026-10-15T10:00:00.000Z", "type": "session_meta", "payload": {"id": "sess-r2-001"}}),
+                json.dumps({
+                    "timestamp": "2026-10-15T10:00:00.050Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "thread_settings_applied",
+                        "thread_settings": {"model": "gpt-6.3-astra", "reasoning_effort": "xhigh", "service_tier": "priority"},
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-10-15T10:00:00.200Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {"type": "CommandExecution", "id": "cmd_r2_1", "aggregated_output": cmd_decoy},
+                        "started_at_ms": t0_ms + 100,
+                        "completed_at_ms": t0_ms + 200,
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-10-15T10:00:01.000Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call",
+                        "encrypted_content": enc_blob,
+                        "call_id": "ctc_after_encrypted_123",
+                        "name": "exec_command",
+                        "input": "ls",
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-10-15T10:00:02.000Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp_r2_1",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 100000, "cached_input_tokens": 0, "output_tokens": 10000, "reasoning_output_tokens": 0},
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-10-15T10:00:03.000Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "thread_settings_applied",
+                        "thread_settings": {"service_tier": "default"},
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-10-15T10:00:04.000Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp_r2_2",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 100000, "cached_input_tokens": 0, "output_tokens": 10000, "reasoning_output_tokens": 0},
+                    },
+                }),
+            ]
+            plain_ref = root / "r2_plain.jsonl"
+            plain_ref.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            zst_ok = sess_dir / "rollout-2026-10-15T10-00-00-sess-r2-001.jsonl.zst"
+            subprocess.run([zstd_bin, "-q", "-f", "-o", str(zst_ok), str(plain_ref)], check=True)
+
+            # Truncated zst frame + empty 0-byte zst must BOTH fail (not silently cache 0 records!)
+            raw_zst_bytes = zst_ok.read_bytes()
+            zst_trunc = sess_dir / "rollout-2026-10-15T09-00-00-truncated.jsonl.zst"
+            zst_trunc.write_bytes(raw_zst_bytes[: max(8, len(raw_zst_bytes) // 2)])
+            zst_empty = sess_dir / "rollout-2026-10-15T08-00-00-empty.jsonl.zst"
+            zst_empty.write_bytes(b"")
+
+            # Verify direct parse: priority tier, encrypted_content call_id preserved, real tail timestamp used
+            recs, _q = module.parse_rollout_file(zst_ok)
+            self.assertEqual(len(recs), 2)
+            self.assertEqual(recs[0]["service_tier"], "priority")
+            self.assertEqual(recs[0]["effort"], "xhigh")
+            self.assertIn("ctc_after_encrypted_123", recs[0]["item_ids"])
+            self.assertEqual(recs[0]["prev_boundary_ms"], t0_ms + 200)  # NOT decoy 9999999999999
+            self.assertEqual(recs[1]["service_tier"], "default")
+
+            with self.assertRaises(RuntimeError):
+                module.parse_rollout_file(zst_trunc)
+            with self.assertRaises(RuntimeError):
+                module.parse_rollout_file(zst_empty)
+
+            # Verify >MAX_ROLLOUT_LINE_BYTES overflow still preserves head & tail timestamps
+            old_cap = module.MAX_ROLLOUT_LINE_BYTES
+            module.MAX_ROLLOUT_LINE_BYTES = 4096
+            try:
+                recs_ov, _ = module.parse_rollout_file(zst_ok)
+                self.assertEqual(len(recs_ov), 2)
+                self.assertEqual(recs_ov[0]["prev_boundary_ms"], t0_ms + 200)
+            finally:
+                module.MAX_ROLLOUT_LINE_BYTES = old_cap
+
+            # Verify shard validation rejects bool ints, non-str item_ids, and self-heals zlib.error
+            self.assertFalse(module._is_valid_cached_raw_record({"ts_ms": True, "model": "gpt-5", "output": 1, "input_total": 1}))
+            self.assertFalse(module._is_valid_cached_raw_record({"ts_ms": 1, "model": "gpt-5", "output": 1, "input_total": 1, "item_ids": [{}]}))
+            self.assertIsNone(module._validate_packed_rows([["t", 1, True, "", "m", "m", "", "", "C", 1, 0, 0, 1, 0, None, "", None, "", None, 0, None, 0, []]]))
+
+            old_env = {k: os.environ.get(k) for k in ("CODEX_HOME", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_SETTINGS_PATH")}
+            os.environ["CODEX_HOME"] = str(codex_home)
+            os.environ["CODEX_USAGE_CACHE_DIR"] = str(cache_dir)
+            os.environ["CODEX_USAGE_SETTINGS_PATH"] = str(settings_path)
+            try:
+                # Plant a corrupt deflate payload shard (zlib.error) -> must self-heal without crashing
+                shard_dir = cache_dir / f"zst-cache-v{module.CACHE_VERSION}"
+                shard_dir.mkdir(parents=True, exist_ok=True)
+                bad_shard = shard_dir / "2026-09.json.gz"
+                good_gz = bytearray(gzip.compress(b'{"version":3,"month":"2026-09","files":{}}'))
+                good_gz[len(good_gz) // 2] ^= 0xFF
+                bad_shard.write_bytes(bytes(good_gz))
+
+                store = module.CodexUsageStore(allow_bg_zst=False)
+                st = store.index_zst_now(include_archived=False, budget_sec=10.0)
+                self.assertFalse(bad_shard.exists(), "Corrupt zlib shard must be unlinked to self-heal")
+                self.assertEqual(st["indexed_files"], 1)
+                self.assertEqual(st["failed_files"], 2)  # truncated + empty
+
+                # Priority turn cost must be exactly 2.0x default turn cost
+                rep = store.query_report(period="all")
+                self.assertEqual(rep["totals"]["requests"], 2)
+                by_rid = {r["response_id"]: r for r in rep["requests"]}
+                self.assertAlmostEqual(by_rid["resp_r2_1"]["cost"], by_rid["resp_r2_2"]["cost"] * 2.0, places=5)
+
+                # Deleting zst_ok must evict it cleanly from cache & query_report
+                zst_ok.unlink()
+                store._zst_cache._disc_key = None
+                rep_del = store.query_report(period="all")
+                self.assertEqual(rep_del["totals"]["requests"], 0)
+                self.assertEqual(rep_del["zst"]["indexed_files"], 0)
+
+                # Disabling include_zst must immediately drop _entries RAM and stay disabled
+                store.set_zst_enabled(False)
+                self.assertFalse(store._zst_cache._enabled)
+                self.assertEqual(len(store._zst_cache._entries), 0)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            # Verify --worker handles SIGTERM cleanly (exits 0 without leaving .tmp-*.json.gz)
+            zst_sig = sess_dir / "rollout-2026-10-15T11-00-00-sigterm.jsonl.zst"
+            subprocess.run([zstd_bin, "-q", "-f", "-o", str(zst_sig), str(plain_ref)], check=True)
+            sig_cache = root / "sig_cache"
+            env_sig = dict(os.environ)
+            env_sig["CODEX_HOME"] = str(codex_home)
+            env_sig["CODEX_USAGE_CACHE_DIR"] = str(sig_cache)
+            env_sig["CODEX_USAGE_SETTINGS_PATH"] = str(root / "sig_cfg" / "settings.json")
+            wproc = subprocess.Popen(
+                [sys.executable, str(SCRIPT), "--worker"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env_sig,
+                text=True,
+            )
+            try:
+                assert wproc.stdin is not None and wproc.stdout is not None
+                wproc.stdin.write(json.dumps({"id": 1, "cmd": "query", "period": "all"}) + "\n")
+                wproc.stdin.flush()
+                first_line = wproc.stdout.readline()
+                self.assertTrue(json.loads(first_line)["ok"])
+                time.sleep(0.25)
+                wproc.send_signal(signal.SIGTERM)
+                rc = wproc.wait(timeout=5)
+                self.assertEqual(rc, 0, f"Worker did not exit cleanly on SIGTERM (rc={rc})")
+                leftovers = list(sig_cache.rglob(".tmp-*")) if sig_cache.exists() else []
+                self.assertEqual(leftovers, [], f"Orphan temp files after SIGTERM: {leftovers}")
+            finally:
+                for s in (wproc.stdin, wproc.stdout, wproc.stderr):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+                if wproc.poll() is None:
+                    wproc.kill()
+                    wproc.wait(timeout=3)
 
 
 if __name__ == "__main__":

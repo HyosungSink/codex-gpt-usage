@@ -30,19 +30,21 @@ import math
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import quote as url_quote
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 SERIES_BUCKET_THRESHOLD = 4000
 SERIES_TARGET_TIME_SLOTS = 1200
 SQLITE_MAX_ROWS_PER_SCAN = 30000
@@ -52,9 +54,12 @@ SQLITE_SPAN_RETENTION_SEC = 14 * 86400
 SQLITE_MAX_SPANS = 30000
 MAX_WORKER_STDIN_BYTES = 65_536
 MAX_ROLLOUT_LINE_BYTES = 64 * 1024 * 1024
+MAX_SHARD_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 ZST_DISCOVERY_TTL_SEC = 30.0
-ZST_BG_FLUSH_FILES = 32
-ZST_BG_FLUSH_SEC = 2.5
+ZST_BG_FLUSH_FILES = 64
+ZST_BG_FLUSH_SEC = 4.0
+ZST_TRANSIENT_RETRY_SEC = 60.0
+ZST_MAX_TRANSIENT_RETRIES = 3
 MAX_DECODE_SPEED_TPS = 2000.0
 MIN_VALID_TS_SEC = 946_684_800  # 2000-01-01T00:00:00Z
 MAX_VALID_TS_SEC = 4_102_444_800  # 2100-01-01T00:00:00Z
@@ -143,6 +148,7 @@ _RE_TZ_COMPACT = re.compile(r"^([+-]\d{2})(\d{2})$")
 _RE_TZ_HOUR = re.compile(r"^([+-]\d{2})$")
 _RE_ABS_PATH = re.compile(r"(?:/(?:Users|home|private|var|tmp|opt|etc)/[^\s:'\",)]+|[A-Za-z]:\\[^\s:'\",)]+)")
 _RE_ROLLOUT_MONTH = re.compile(r"(20\d{2})[-/](\d{2})")
+_RE_VALID_SHARD_MONTH = re.compile(r"^(?:20\d{2}-(?:0[1-9]|1[0-2])|other)$")
 _RE_LINE_HEAD_B = re.compile(
     rb'^\{\s*"timestamp"\s*:\s*"([^"]{10,48})"(?:\s*,\s*"ordinal"\s*:\s*\d+)?\s*,\s*"type"\s*:\s*"([^"]{2,40})"'
 )
@@ -153,6 +159,7 @@ _RE_STARTED_MS_B = re.compile(rb'"started_at_ms"\s*:\s*(\d+)')
 _RE_COMPLETED_MS_B = re.compile(rb'"completed_at_ms"\s*:\s*(\d+)')
 _RE_ITEM_TYPE_B = re.compile(rb'"item"\s*:\s*\{[^{}]{0,256}"type"\s*:\s*"([^"]{1,48})"')
 _RE_ITEM_ID_B = re.compile(rb'"item"\s*:\s*\{[^{}]{0,256}"(?:id|call_id)"\s*:\s*"([^"]{1,96})"')
+_RE_NESTED_PAYLOAD_KEY_B = re.compile(rb'"(?:encrypted_content|content|summary|input|arguments|output|action)"\s*:')
 
 
 def _clean_str(val: Any, max_len: int = 256) -> str:
@@ -260,20 +267,32 @@ def _settings_path() -> Path:
     return Path.home() / ".config" / "codex-gpt-usage" / "settings.json"
 
 
-def _should_chmod_private_dir(parent: Path) -> bool:
-    """Only chmod 0700 directories dedicated to this app, never $HOME, /tmp, or root."""
+def _should_chmod_private_dir(parent: Path, *, created_new: bool = False) -> bool:
+    """Only chmod 0700 app-dedicated or newly created directories, never $HOME, /tmp, ~/.config, ~/.cache, or system roots."""
     try:
         resolved = parent.resolve()
         home_resolved = Path.home().resolve()
         tmp_resolved = Path(tempfile.gettempdir()).resolve()
-        if resolved in (resolved.parent, home_resolved, tmp_resolved, Path("/tmp").resolve()):
+        shared_blocked = {
+            resolved.parent,
+            home_resolved,
+            tmp_resolved,
+            Path("/tmp").resolve(),
+            (home_resolved / ".config").resolve(),
+            (home_resolved / ".cache").resolve(),
+            (home_resolved / ".local").resolve(),
+            (home_resolved / ".local" / "share").resolve(),
+            Path("/etc").resolve(),
+            Path("/var").resolve(),
+        }
+        if resolved in shared_blocked:
             return False
+        if created_new:
+            return True
         return (
-            resolved.name in ("codex-gpt-usage", "cache")
+            resolved.name == "codex-gpt-usage"
             or resolved.name.startswith("zst-cache-")
-            or resolved == _cache_dir().resolve()
-            or resolved.parent == _cache_dir().resolve()
-            or resolved == _settings_path().parent.resolve()
+            or resolved.parent.name == "codex-gpt-usage"
         )
     except OSError:
         return False
@@ -300,12 +319,11 @@ def _cleanup_stale_tmp_files(directory: Path, max_age_sec: float = 300.0) -> Non
 def _atomic_write_json(path: Path, data: Any) -> None:
     existed_before = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not existed_before or _should_chmod_private_dir(path.parent):
-        if _should_chmod_private_dir(path.parent):
-            try:
-                os.chmod(path.parent, 0o700)
-            except OSError:
-                pass
+    if _should_chmod_private_dir(path.parent, created_new=not existed_before):
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
     clean = _sanitize_json_obj(data)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(path.parent))
     fh = None
@@ -320,7 +338,7 @@ def _atomic_write_json(path: Path, data: Any) -> None:
         fh.close()
         fh = None
         os.replace(tmp_name, path)
-    except Exception:
+    except BaseException:
         if fh is not None:
             try:
                 fh.close()
@@ -338,17 +356,16 @@ def _atomic_write_json(path: Path, data: Any) -> None:
         raise
 
 
-def _atomic_write_json_gz(path: Path, data: Any) -> None:
-    """Atomically write compact gzipped JSON (level 1: ~30x smaller than verbose JSON, fast I/O, 0600)."""
+def _atomic_write_json_gz(path: Path, data: Any, *, pre_sanitized: bool = False) -> None:
+    """Atomically write compact gzipped JSON (level 1: ~15-25x smaller than verbose JSON, fast I/O, 0600)."""
     existed_before = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not existed_before or _should_chmod_private_dir(path.parent):
-        if _should_chmod_private_dir(path.parent):
-            try:
-                os.chmod(path.parent, 0o700)
-            except OSError:
-                pass
-    clean = _sanitize_json_obj(data)
+    if _should_chmod_private_dir(path.parent, created_new=not existed_before):
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    clean = data if pre_sanitized else _sanitize_json_obj(data)
     raw_bytes = json.dumps(clean, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
     gz_bytes = gzip.compress(raw_bytes, compresslevel=1)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json.gz", dir=str(path.parent))
@@ -364,7 +381,7 @@ def _atomic_write_json_gz(path: Path, data: Any) -> None:
         fh.close()
         fh = None
         os.replace(tmp_name, path)
-    except Exception:
+    except BaseException:
         if fh is not None:
             try:
                 fh.close()
@@ -380,6 +397,15 @@ def _atomic_write_json_gz(path: Path, data: Any) -> None:
         except OSError:
             pass
         raise
+
+
+def _read_bounded_gzip(path: Path, max_bytes: int = MAX_SHARD_DECOMPRESSED_BYTES) -> bytes:
+    """Decompress a gzip file with a hard byte ceiling to prevent OOM on corrupt/malformed archives."""
+    with gzip.open(path, "rb") as gfh:
+        data = gfh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("gzip shard exceeded maximum decompressed size")
+    return data
 
 
 def sanitize_settings(raw: dict[str, Any] | None, base: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1330,7 +1356,7 @@ def _detect_zstd_backend() -> dict[str, Any]:
                 lib.ZSTD_isError.restype = ctypes.c_uint
                 _ZSTD_BACKEND_INFO = {"name": "libzstd", "lib": lib}
                 return _ZSTD_BACKEND_INFO
-            except OSError:
+            except (OSError, AttributeError):
                 continue
         # 4. System zstd CLI streaming pipe
         for cli in (shutil.which("zstd"), "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"):
@@ -1345,10 +1371,19 @@ def _iter_bounded_chunks_to_lines(
     chunks_iter: Iterator[bytes],
     cancel_event: threading.Event | None = None,
 ) -> Iterator[bytes]:
-    """Split arbitrary byte chunks on '\\n' with strict memory cap per line (prevents OOM)."""
+    """Split arbitrary byte chunks on '\\n' with strict memory cap per line (prevents OOM).
+
+    Lines exceeding MAX_ROLLOUT_LINE_BYTES keep both their 2048B head and 1024B rolling tail
+    joined by a NUL marker so header/tail fast-paths still preserve turn boundaries & timing.
+    """
     carry = bytearray()
     overflowing = False
     overflow_head = b""
+    overflow_tail = bytearray()
+
+    def _emit_overflow() -> bytes:
+        return overflow_head + b"\x00" + bytes(overflow_tail)
+
     for data in chunks_iter:
         if cancel_event is not None and cancel_event.is_set():
             return
@@ -1361,10 +1396,17 @@ def _iter_bounded_chunks_to_lines(
             if nl == -1:
                 rem = data[start:]
                 if overflowing:
-                    pass
+                    if len(rem) >= 1024:
+                        overflow_tail[:] = rem[-1024:]
+                    else:
+                        overflow_tail.extend(rem)
+                        if len(overflow_tail) > 1024:
+                            del overflow_tail[:-1024]
                 elif len(carry) + len(rem) > MAX_ROLLOUT_LINE_BYTES:
-                    carry.extend(rem[: max(0, 2048 - len(carry))])
+                    if len(carry) < 2048:
+                        carry.extend(rem[: 2048 - len(carry)])
                     overflow_head = bytes(carry[:2048])
+                    overflow_tail[:] = rem[-1024:] if len(rem) >= 1024 else (bytes(carry[-1024:]) + rem)[-1024:]
                     carry.clear()
                     overflowing = True
                 else:
@@ -1373,22 +1415,39 @@ def _iter_bounded_chunks_to_lines(
             part = data[start:nl]
             start = nl + 1
             if overflowing:
+                if part:
+                    if len(part) >= 1024:
+                        overflow_tail[:] = part[-1024:]
+                    else:
+                        overflow_tail.extend(part)
+                        if len(overflow_tail) > 1024:
+                            del overflow_tail[:-1024]
                 if overflow_head:
-                    yield overflow_head
+                    yield _emit_overflow()
                 overflow_head = b""
+                overflow_tail.clear()
                 overflowing = False
             elif carry:
                 if len(carry) + len(part) > MAX_ROLLOUT_LINE_BYTES:
-                    carry.extend(part[: max(0, 2048 - len(carry))])
-                    yield bytes(carry[:2048])
+                    if len(carry) < 2048:
+                        carry.extend(part[: 2048 - len(carry)])
+                    overflow_head = bytes(carry[:2048])
+                    overflow_tail[:] = part[-1024:] if len(part) >= 1024 else (bytes(carry[-1024:]) + part)[-1024:]
+                    carry.clear()
+                    yield _emit_overflow()
+                    overflow_head = b""
+                    overflow_tail.clear()
                 else:
                     carry.extend(part)
                     yield bytes(carry)
-                carry.clear()
+                    carry.clear()
             elif part:
-                yield part
+                if len(part) > MAX_ROLLOUT_LINE_BYTES:
+                    yield part[:2048] + b"\x00" + part[-1024:]
+                else:
+                    yield part
     if overflowing and overflow_head:
-        yield overflow_head
+        yield _emit_overflow()
     elif carry:
         yield bytes(carry)
 
@@ -1404,6 +1463,8 @@ def _iter_zst_chunks_libzstd(
     out_size = 262_144
     out_buf = ctypes.create_string_buffer(out_size)
     out_addr = ctypes.addressof(out_buf)
+    saw_bytes = False
+    last_ret = 1
     try:
         init_ret = lib.ZSTD_initDStream(dstream)
         if lib.ZSTD_isError(init_ret):
@@ -1415,6 +1476,7 @@ def _iter_zst_chunks_libzstd(
                 chunk = fh.read(131_072)
                 if not chunk:
                     break
+                saw_bytes = True
                 in_c = ctypes.create_string_buffer(chunk, len(chunk))
                 in_b = _ZstdInBuffer(ctypes.addressof(in_c), len(chunk), 0)
                 while in_b.pos < in_b.size:
@@ -1424,8 +1486,13 @@ def _iter_zst_chunks_libzstd(
                     ret = lib.ZSTD_decompressStream(dstream, ctypes.byref(out_b), ctypes.byref(in_b))
                     if lib.ZSTD_isError(ret):
                         raise RuntimeError("zstd stream decode error")
+                    last_ret = int(ret)
                     if out_b.pos > 0:
                         yield out_buf.raw[: out_b.pos]
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if not saw_bytes or last_ret != 0:
+            raise RuntimeError("truncated or empty zstd frame")
     finally:
         lib.ZSTD_freeDStream(dstream)
 
@@ -1445,6 +1512,8 @@ def _iter_zst_lines(
 
     if name == "stdlib_zstd":
         def _std_chunks() -> Iterator[bytes]:
+            if path.stat().st_size == 0:
+                raise RuntimeError("empty zstd file")
             with info["mod"].open(path, "rb") as zfh:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
@@ -1458,8 +1527,12 @@ def _iter_zst_lines(
 
     if name == "zstandard":
         def _zpkg_chunks() -> Iterator[bytes]:
+            if path.stat().st_size == 0:
+                raise RuntimeError("empty zstd file")
             dctx = info["mod"].ZstdDecompressor()
-            with path.open("rb") as raw_fh, dctx.stream_reader(raw_fh, read_size=131_072) as rdr:
+            with path.open("rb") as raw_fh, dctx.stream_reader(
+                raw_fh, read_size=131_072, read_across_frames=True
+            ) as rdr:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         return
@@ -1470,7 +1543,7 @@ def _iter_zst_lines(
         yield from _iter_bounded_chunks_to_lines(_zpkg_chunks(), cancel_event)
         return
 
-    # Fallback: controlled zstd -dc pipe (strictly read-only, zero temp files)
+    # Fallback: controlled zstd -dc pipe (strictly read-only, zero temp files, guaranteed child reap)
     def _cli_chunks() -> Iterator[bytes]:
         proc = subprocess.Popen(
             [info["cli"], "-dc", "--", str(path)],
@@ -1494,10 +1567,11 @@ def _iter_zst_lines(
             if proc.poll() is None:
                 try:
                     proc.terminate()
-                    proc.wait(timeout=1.0)
+                    proc.wait(timeout=0.35)
                 except Exception:
                     try:
                         proc.kill()
+                        proc.wait(timeout=1.0)
                     except Exception:
                         pass
             if proc.stdout is not None:
@@ -1706,6 +1780,7 @@ def _parse_rollout_bytes_iter(
             continue
 
         # Byte-level prefilter & zero-parse fast-path for huge content/tool lines
+        is_overflow = b"\x00" in raw_line
         ln_len = len(raw_line)
         head = raw_line[:512]
         m_head = _RE_LINE_HEAD_B.match(head)
@@ -1713,38 +1788,82 @@ def _parse_rollout_bytes_iter(
             ev_b = m_head.group(2)
             if ev_b not in (b"token_usage_record", b"turn_context", b"session_meta", b"response_item", b"event_msg"):
                 continue
-            if ev_b == b"response_item" and ln_len > 4096:
+            if ev_b == b"response_item" and (ln_len > 4096 or is_overflow):
                 ts_fast = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
                 scan = raw_line[:1024]
                 mp = _RE_PTYPE_B.search(scan)
                 if mp is not None:
                     ptype_s = mp.group(1).decode("ascii", "ignore")
-                    mr = _RE_ROLE_B.search(scan) if ptype_s == "message" else None
-                    role_s = mr.group(1).decode("ascii", "ignore").lower() if mr else ""
-                    mi = _RE_ID_B.search(scan)
-                    iid_s = _clean_str(mi.group(1).decode("utf-8", "ignore"), 96).strip() if mi else ""
-                    _handle_response_item_fields(ts_fast, ptype_s, role_s, iid_s)
+                    if ptype_s.endswith("_call_output"):
+                        _handle_response_item_fields(ts_fast, ptype_s, "", "")
+                        continue
+                    if ptype_s == "message":
+                        mr = _RE_ROLE_B.search(scan)
+                        role_s = mr.group(1).decode("ascii", "ignore").lower() if mr else ""
+                        if role_s == "user":
+                            _handle_response_item_fields(ts_fast, ptype_s, role_s, "")
+                            continue
+                        if not role_s and not is_overflow:
+                            pass  # fall through to json.loads when role is beyond prefix
+                        else:
+                            # Only accept top-level payload id appearing before nested content/summary
+                            after_pt = scan[mp.end():]
+                            mn = _RE_NESTED_PAYLOAD_KEY_B.search(after_pt)
+                            top_slice = after_pt[: mn.start()] if mn else after_pt
+                            mi = _RE_ID_B.search(top_slice)
+                            if mi is not None or is_overflow or ln_len > 262_144:
+                                iid_s = _clean_str(mi.group(1).decode("utf-8", "ignore"), 96).strip() if mi else ""
+                                _handle_response_item_fields(ts_fast, ptype_s, role_s, iid_s)
+                                continue
+                    elif ptype_s == "reasoning" or ptype_s.endswith("_call"):
+                        after_pt = scan[mp.end():]
+                        mn = _RE_NESTED_PAYLOAD_KEY_B.search(after_pt)
+                        top_slice = after_pt[: mn.start()] if mn else after_pt
+                        mi = _RE_ID_B.search(top_slice)
+                        if mi is not None:
+                            iid_s = _clean_str(mi.group(1).decode("utf-8", "ignore"), 96).strip()
+                            _handle_response_item_fields(ts_fast, ptype_s, "", iid_s)
+                            continue
+                        if is_overflow or ln_len > 262_144:
+                            mi_tail = _RE_ID_B.search(raw_line[-2048:])
+                            iid_s = _clean_str(mi_tail.group(1).decode("utf-8", "ignore"), 96).strip() if mi_tail else ""
+                            _handle_response_item_fields(ts_fast, ptype_s, "", iid_s)
+                            continue
+                        # Medium-sized (4KB..256KB) encrypted_content/tool call: fall back to exact json.loads
+                    else:
+                        continue
+                if is_overflow:
                     continue
             elif ev_b == b"event_msg":
                 mp = _RE_PTYPE_B.search(head)
                 if mp is not None:
                     pt_b = mp.group(1)
-                    if pt_b not in (b"item_completed", b"token_count", b"task_started"):
+                    if pt_b not in (b"item_completed", b"token_count", b"task_started", b"thread_settings_applied"):
                         continue
-                    if pt_b == b"item_completed" and ln_len > 8192:
+                    if pt_b == b"item_completed" and (ln_len > 8192 or is_overflow):
                         ts_fast = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
-                        edge = raw_line[:1024] + b" " + raw_line[-1024:]
-                        mit = _RE_ITEM_TYPE_B.search(edge)
+                        head_ic = raw_line[:1024]
+                        tail_ic = raw_line[-1024:]
+                        mit = _RE_ITEM_TYPE_B.search(head_ic)
                         if mit is not None:
                             itype_s = mit.group(1).decode("ascii", "ignore")
-                            mid = _RE_ITEM_ID_B.search(edge)
+                            mid = _RE_ITEM_ID_B.search(head_ic)
                             iid_s = _clean_str(mid.group(1).decode("utf-8", "ignore"), 96).strip() if mid else ""
-                            ms_m = _RE_STARTED_MS_B.search(edge)
-                            mc_m = _RE_COMPLETED_MS_B.search(edge)
-                            s_i = int(ms_m.group(1)) if ms_m else None
-                            c_i = int(mc_m.group(1)) if mc_m else None
-                            _handle_item_completed_fields(ts_fast, itype_s, iid_s, s_i, c_i)
+                            ms_matches = _RE_STARTED_MS_B.findall(tail_ic)
+                            mc_matches = _RE_COMPLETED_MS_B.findall(tail_ic)
+                            s_i = int(ms_matches[-1]) if ms_matches else None
+                            c_i = int(mc_matches[-1]) if mc_matches else None
+                            need_id = itype_s in ("Reasoning", "AgentMessage", "Message")
+                            if (not need_id or iid_s) and (s_i is not None or c_i is not None or itype_s in ("UserMessage", "CommandExecution")):
+                                _handle_item_completed_fields(ts_fast, itype_s, iid_s, s_i, c_i)
+                                continue
+                            if is_overflow or ln_len > 262_144:
+                                _handle_item_completed_fields(ts_fast, itype_s, iid_s, s_i, c_i)
+                                continue
+                        elif is_overflow:
                             continue
+        if is_overflow:
+            continue
 
         try:
             obj = json.loads(raw_line.decode("utf-8", errors="replace"))
@@ -1780,6 +1899,20 @@ def _parse_rollout_bytes_iter(
                 cur_effort = _sanitize_effort(payload.get("effort"))
             if "service_tier" in payload:
                 cur_tier = _sanitize_tier(payload.get("service_tier"))
+            continue
+
+        if ev_type == "event_msg" and ptype == "thread_settings_applied":
+            ts_cfg = payload.get("thread_settings")
+            if isinstance(ts_cfg, dict):
+                if "model" in ts_cfg:
+                    m = _clean_str(ts_cfg.get("model") or "", 128).strip()
+                    if m:
+                        cur_model = m
+                if "reasoning_effort" in ts_cfg or "effort" in ts_cfg:
+                    raw_eff = ts_cfg.get("reasoning_effort") if "reasoning_effort" in ts_cfg else ts_cfg.get("effort")
+                    cur_effort = _sanitize_effort(raw_eff)
+                if "service_tier" in ts_cfg:
+                    cur_tier = _sanitize_tier(ts_cfg.get("service_tier"))
             continue
 
         if ev_type == "event_msg" and ptype == "task_started":
@@ -1848,6 +1981,14 @@ def _parse_rollout_bytes_iter(
                     reas_t = _safe_int(last_u.get("reasoning_output_tokens"), 0)
                     if tot_tok > 0:
                         tc_prev_total_tokens = tot_tok
+                    if isinstance(tot_u, dict):
+                        tc_prev_totals = {
+                            "in": _safe_int(tot_u.get("input_tokens"), 0),
+                            "cr": _safe_int(tot_u.get("cached_input_tokens"), 0),
+                            "cw": _safe_int(tot_u.get("cache_write_input_tokens"), 0),
+                            "out": _safe_int(tot_u.get("output_tokens"), 0),
+                            "reas": _safe_int(tot_u.get("reasoning_output_tokens"), 0),
+                        }
                     emit_tc = (inp > 0 or out_t > 0)
                 elif isinstance(tot_u, dict) and tot_tok > tc_prev_total_tokens:
                     cur_tots = {
@@ -2142,13 +2283,13 @@ def enrich_record(raw: dict[str, Any], sq_span: dict[str, Any] | None) -> dict[s
         if (raw.get("has_tool_call") and not raw.get("has_message"))
         else ("mixed" if raw.get("has_tool_call") else "message")
     )
-    model_name = _clean_str(raw.get("model") or "unknown", 128)
-    raw_model = _clean_str(raw.get("raw_model") or model_name, 128)
+    model_name = sys.intern(_clean_str(raw.get("model") or "unknown", 128))
+    raw_model = sys.intern(_clean_str(raw.get("raw_model") or model_name, 128))
     cost = estimate_cost(model_name, inp_total, cr, cw, out_t, service_tier=service_tier)
     cache_hit = round(cr / inp_total, 4) if inp_total > 0 else 0.0
 
     # Local thread ID preserved for session grouping inside this loopback-only plugin
-    tid = _clean_str(raw.get("thread_id") or "", 96)
+    tid = sys.intern(_clean_str(raw.get("thread_id") or "", 96))
     return {
         "session_id": tid,
         "step": _safe_int(raw.get("step"), 0),
@@ -2156,12 +2297,12 @@ def enrich_record(raw: dict[str, Any], sq_span: dict[str, Any] | None) -> dict[s
         "ts": round(ts_ms / 1000.0, 3),
         "ts_ms": ts_ms,
         "time": dt_local.isoformat(timespec="seconds"),
-        "day": dt_local.strftime("%Y-%m-%d"),
+        "day": sys.intern(dt_local.strftime("%Y-%m-%d")),
         "model": model_name,
         "raw_model": raw_model,
-        "effort": effort,
-        "service_tier": service_tier,
-        "originator": _clean_str(raw.get("originator") or "Codex", 64),
+        "effort": sys.intern(effort),
+        "service_tier": sys.intern(service_tier),
+        "originator": sys.intern(_clean_str(raw.get("originator") or "Codex", 64)),
         "input_total": inp_total,
         "input_uncached": uncached_in,
         "cache_read": cr,
@@ -2178,110 +2319,162 @@ def enrich_record(raw: dict[str, Any], sq_span: dict[str, Any] | None) -> dict[s
         "duration_ms": duration_ms,
         "decode_ms": decode_ms,
         "speed": speed,
-        "speed_kind": speed_kind,
-        "timing_source": timing_source,
-        "first_item_type": first_item_type,
-        "call_kind": call_kind,
+        "speed_kind": sys.intern(speed_kind),
+        "timing_source": sys.intern(timing_source),
+        "first_item_type": sys.intern(first_item_type),
+        "call_kind": sys.intern(call_kind),
     }
 
 
-def _relative_cache_key(path: Path, codex_home: Path) -> str:
-    """Key rollout cache without storing $HOME or OS usernames on disk."""
+def _relative_cache_key(path: Path, codex_home: Path, *, codex_home_resolved: Path | None = None) -> str:
+    """Key rollout cache without storing $HOME or OS usernames on disk (avoiding repeated realpath syscalls)."""
     try:
-        rel = path.resolve().relative_to(codex_home.resolve())
-        return rel.as_posix()
+        return path.relative_to(codex_home).as_posix()
+    except ValueError:
+        pass
+    try:
+        base = codex_home_resolved if codex_home_resolved is not None else codex_home.resolve()
+        return path.resolve().relative_to(base).as_posix()
     except (OSError, ValueError):
         return "ext:" + hashlib.sha256(str(path).encode("utf-8", "replace")).hexdigest()[:24]
 
 
+def _is_strict_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 def _is_valid_cached_raw_record(rec: Any) -> bool:
-    return (
+    if not (
         isinstance(rec, dict)
-        and isinstance(rec.get("ts_ms"), int)
+        and _is_strict_int(rec.get("ts_ms"))
         and isinstance(rec.get("model"), str)
-        and isinstance(rec.get("output"), int)
-        and isinstance(rec.get("input_total"), int)
-    )
+        and _is_strict_int(rec.get("output"))
+        and _is_strict_int(rec.get("input_total"))
+    ):
+        return False
+    iids = rec.get("item_ids")
+    if iids is not None and (not isinstance(iids, list) or not all(isinstance(x, str) for x in iids)):
+        return False
+    return True
 
 
 def _zst_shard_month(rel_key: str) -> str:
     m = _RE_ROLLOUT_MONTH.search(rel_key)
-    return f"{m.group(1)}-{m.group(2)}" if m else "other"
+    cand = f"{m.group(1)}-{m.group(2)}" if m else "other"
+    return cand if _RE_VALID_SHARD_MONTH.match(cand) else "other"
 
 
-def _pack_raw_records(recs: list[dict[str, Any]]) -> list[list[Any]]:
-    """Pack raw rollout record dicts into compact lossless positional rows (no repeated keys)."""
+def _pack_raw_records(recs: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+    """Pack raw rollout record dicts into compact lossless positional tuples (~7x lower RAM, no repeated keys)."""
     return [
-        [
-            r.get("thread_id", ""),
-            r.get("step", 0),
-            r.get("ts_ms", 0),
-            r.get("response_id", ""),
-            r.get("raw_model", ""),
-            r.get("model", "unknown"),
-            r.get("effort", ""),
-            r.get("service_tier", ""),
-            r.get("originator", "Codex"),
-            r.get("input_total", 0),
-            r.get("cache_read", 0),
-            r.get("cache_write", 0),
-            r.get("output", 0),
-            r.get("reasoning_tokens", 0),
-            r.get("prev_boundary_ms"),
-            r.get("prev_boundary_kind", ""),
-            r.get("rollout_first_item_ms"),
-            r.get("rollout_first_item_type", ""),
-            r.get("rollout_first_msg_ms"),
-            r.get("rollout_reasoning_ms", 0),
-            r.get("rollout_last_item_done_ms"),
+        (
+            sys.intern(_clean_str(r.get("thread_id", ""), 96)),
+            _safe_int(r.get("step"), 0),
+            _safe_int(r.get("ts_ms"), 0),
+            _clean_str(r.get("response_id", ""), 96),
+            sys.intern(_clean_str(r.get("raw_model", ""), 128)),
+            sys.intern(_clean_str(r.get("model", "unknown"), 128)),
+            sys.intern(_clean_str(r.get("effort", ""), 32)),
+            sys.intern(_clean_str(r.get("service_tier", ""), 32)),
+            sys.intern(_clean_str(r.get("originator", "Codex"), 64)),
+            _safe_int(r.get("input_total"), 0),
+            _safe_int(r.get("cache_read"), 0),
+            _safe_int(r.get("cache_write"), 0),
+            _safe_int(r.get("output"), 0),
+            _safe_int(r.get("reasoning_tokens"), 0),
+            _safe_finite_int(r.get("prev_boundary_ms")),
+            sys.intern(_clean_str(r.get("prev_boundary_kind", ""), 48)),
+            _safe_finite_int(r.get("rollout_first_item_ms")),
+            sys.intern(_clean_str(r.get("rollout_first_item_type", ""), 32)),
+            _safe_finite_int(r.get("rollout_first_msg_ms")),
+            _safe_int(r.get("rollout_reasoning_ms"), 0),
+            _safe_finite_int(r.get("rollout_last_item_done_ms")),
             (1 if r.get("has_tool_call") else 0) | (2 if r.get("has_message") else 0),
-            r.get("item_ids") or [],
-        ]
+            tuple(x for x in (r.get("item_ids") or ()) if isinstance(x, str) and x)[:24],
+        )
         for r in recs
     ]
 
 
-def _unpack_raw_records(rows: Any) -> list[dict[str, Any]] | None:
+def _validate_packed_rows(rows: Any) -> list[tuple[Any, ...]] | None:
+    """Validate and intern compact packed rows directly into low-RAM tuples."""
     if not isinstance(rows, list):
         return None
-    out: list[dict[str, Any]] = []
+    out: list[tuple[Any, ...]] = []
     for row in rows:
-        if not isinstance(row, list) or len(row) != 23:
+        if not isinstance(row, (list, tuple)) or len(row) != 23:
             return None
         ts_ms, model, inp, out_t = row[2], row[5], row[9], row[12]
-        if not (isinstance(ts_ms, int) and isinstance(model, str) and isinstance(inp, int) and isinstance(out_t, int)):
+        if not (_is_strict_int(ts_ms) and isinstance(model, str) and _is_strict_int(inp) and _is_strict_int(out_t)):
             return None
-        flags = row[21] if isinstance(row[21], int) else 0
-        iids = row[22] if isinstance(row[22], list) else []
+        flags = row[21] if _is_strict_int(row[21]) else 0
+        raw_iids = row[22] if isinstance(row[22], (list, tuple)) else ()
+        iids = tuple(x for x in raw_iids if isinstance(x, str) and x)[:24]
         out.append(
-            {
-                "thread_id": row[0],
-                "step": row[1],
-                "ts_ms": ts_ms,
-                "response_id": row[3],
-                "raw_model": row[4],
-                "model": model,
-                "effort": row[6],
-                "service_tier": row[7],
-                "originator": row[8],
-                "input_total": inp,
-                "cache_read": row[10],
-                "cache_write": row[11],
-                "output": out_t,
-                "reasoning_tokens": row[13],
-                "prev_boundary_ms": row[14],
-                "prev_boundary_kind": row[15],
-                "rollout_first_item_ms": row[16],
-                "rollout_first_item_type": row[17],
-                "rollout_first_msg_ms": row[18],
-                "rollout_reasoning_ms": row[19],
-                "rollout_last_item_done_ms": row[20],
-                "has_tool_call": bool(flags & 1),
-                "has_message": bool(flags & 2),
-                "item_ids": iids,
-            }
+            (
+                sys.intern(_clean_str(row[0], 96)),
+                _safe_int(row[1], 0),
+                ts_ms,
+                _clean_str(row[3], 96),
+                sys.intern(_clean_str(row[4], 128)),
+                sys.intern(_clean_str(model, 128)),
+                sys.intern(_clean_str(row[6], 32)),
+                sys.intern(_clean_str(row[7], 32)),
+                sys.intern(_clean_str(row[8], 64)),
+                inp,
+                _safe_int(row[10], 0),
+                _safe_int(row[11], 0),
+                out_t,
+                _safe_int(row[13], 0),
+                _safe_finite_int(row[14]),
+                sys.intern(_clean_str(row[15], 48)),
+                _safe_finite_int(row[16]),
+                sys.intern(_clean_str(row[17], 32)),
+                _safe_finite_int(row[18]),
+                _safe_int(row[19], 0),
+                _safe_finite_int(row[20]),
+                flags,
+                iids,
+            )
         )
     return out
+
+
+def _unpack_raw_record_one(row: tuple[Any, ...] | list[Any]) -> dict[str, Any]:
+    flags = row[21] if _is_strict_int(row[21]) else 0
+    return {
+        "thread_id": row[0],
+        "step": row[1],
+        "ts_ms": row[2],
+        "response_id": row[3],
+        "raw_model": row[4],
+        "model": row[5],
+        "effort": row[6],
+        "service_tier": row[7],
+        "originator": row[8],
+        "input_total": row[9],
+        "cache_read": row[10],
+        "cache_write": row[11],
+        "output": row[12],
+        "reasoning_tokens": row[13],
+        "prev_boundary_ms": row[14],
+        "prev_boundary_kind": row[15],
+        "rollout_first_item_ms": row[16],
+        "rollout_first_item_type": row[17],
+        "rollout_first_msg_ms": row[18],
+        "rollout_reasoning_ms": row[19],
+        "rollout_last_item_done_ms": row[20],
+        "has_tool_call": bool(flags & 1),
+        "has_message": bool(flags & 2),
+        "item_ids": list(row[22]) if row[22] else [],
+    }
+
+
+def _unpack_raw_records(rows: Any) -> list[dict[str, Any]] | None:
+    validated = _validate_packed_rows(rows)
+    if validated is None:
+        return None
+    return [_unpack_raw_record_one(r) for r in validated]
 
 
 class ZstRolloutCache:
@@ -2291,21 +2484,29 @@ class ZstRolloutCache:
     - Strictly read-only on ~/.codex/; never creates or modifies files inside ~/.codex/.
     - Never blocks foreground queries; returns already-indexed shards immediately while a single
       cooperatively-paced daemon thread incrementally indexes uncached .jsonl.zst newest-first.
-    - Persists only dirty YYYY-MM shards atomically (0600), so each historical .zst is decoded once.
+    - Stores compact packed tuples in RAM (~7x lower footprint than raw dicts) and persists only
+      dirty YYYY-MM shards atomically (0600, gzip level 1), self-healing corrupt shards.
     """
 
     def __init__(self, *, allow_background: bool = False) -> None:
         self._shard_dir = _cache_dir() / f"zst-cache-v{CACHE_VERSION}"
         self._allow_bg = allow_background
         self._lock = threading.RLock()
+        self._init_lock = threading.Lock()
         self._loaded_disk = False
-        self._entries: dict[str, dict[str, Any]] = {}  # rel_key -> {"sig", "month", "max_ts", "records", "quotas"}
+        self._home_sig = ""
+        # rel_key -> {"sig", "month", "max_ts", "rows": list[tuple], "quotas": dict}
+        self._entries: dict[str, dict[str, Any]] = {}
+        # Permanent corrupt/decode failures persisted per shard: rel_key -> sig
         self._failed_sigs: dict[str, str] = {}
+        # Transient OSError retries (in-memory backoff): rel_key -> (sig, count, next_retry_mono)
+        self._transient_fails: dict[str, tuple[str, int, float]] = {}
         self._zst_gen = 0
         self._disc_key: tuple[str, bool] | None = None
         self._disc_ts = 0.0
         self._disc_files: list[tuple[str, Path, str]] = []  # (rel_key, path, sig)
         self._stop_event = threading.Event()
+        self._cancel_event = threading.Event()
         self._wake_event = threading.Event()
         self._bg_thread: threading.Thread | None = None
         self._bg_running = False
@@ -2313,89 +2514,152 @@ class ZstRolloutCache:
         self._bg_target: tuple[Path, bool] | None = None
         self._enabled = True
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
         self._stop_event.set()
+        self._cancel_event.set()
         self._wake_event.set()
+
+    def stop(self) -> None:
+        self.request_stop()
         t = self._bg_thread
         if t is not None and t.is_alive():
-            t.join(timeout=0.8)
+            t.join(timeout=1.2)
+
+    def set_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            if not enabled:
+                self._enabled = False
+                self._cancel_event.set()
+                # Release historical RAM immediately when user turns off .jsonl.zst indexing
+                if self._entries:
+                    self._entries.clear()
+                    self._loaded_disk = False
+                    self._zst_gen += 1
+            else:
+                self._enabled = True
+                if not self._stop_event.is_set():
+                    self._cancel_event.clear()
+
+    def _reset_if_home_changed(self, codex_home: Path) -> None:
+        hsig = str(codex_home)
+        with self._lock:
+            if self._home_sig and self._home_sig != hsig:
+                self._entries.clear()
+                self._failed_sigs.clear()
+                self._transient_fails.clear()
+                self._disc_key = None
+                self._disc_files = []
+                self._loaded_disk = False
+                self._zst_gen += 1
+            self._home_sig = hsig
 
     def _load_disk_shards(self) -> None:
-        with self._lock:
+        if self._loaded_disk:
+            return
+        with self._init_lock:
             if self._loaded_disk:
                 return
-            self._loaded_disk = True
-        _cleanup_stale_tmp_files(self._shard_dir)
-        loaded: dict[str, dict[str, Any]] = {}
-        if self._shard_dir.is_dir():
-            try:
-                shard_paths = sorted(
-                    p
-                    for p in self._shard_dir.iterdir()
-                    if p.is_file()
-                    and not p.name.startswith(".tmp-")
-                    and p.name.endswith(".json.gz")
-                )
-            except OSError:
-                shard_paths = []
-            for sp in shard_paths:
+            _cleanup_stale_tmp_files(self._shard_dir)
+            loaded: dict[str, dict[str, Any]] = {}
+            loaded_failed: dict[str, str] = {}
+            if self._shard_dir.is_dir():
                 try:
-                    raw = json.loads(gzip.decompress(sp.read_bytes()).decode("utf-8"))
-                    if not isinstance(raw, dict) or raw.get("version") != CACHE_VERSION or not isinstance(raw.get("files"), dict):
+                    shard_paths = sorted(
+                        p
+                        for p in self._shard_dir.iterdir()
+                        if p.is_file()
+                        and not p.name.startswith(".tmp-")
+                        and p.name.endswith(".json.gz")
+                    )
+                except OSError:
+                    shard_paths = []
+                for sp in shard_paths:
+                    try:
+                        raw = json.loads(_read_bounded_gzip(sp).decode("utf-8"))
+                        if not isinstance(raw, dict) or raw.get("version") != CACHE_VERSION or not isinstance(raw.get("files"), dict):
+                            continue
+                        raw_month = _clean_str(raw.get("month") or sp.name[:-8], 16)
+                        if not _RE_VALID_SHARD_MONTH.match(raw_month):
+                            raw_month = _zst_shard_month(sp.name)
+                        for k, ent in raw["files"].items():
+                            if not isinstance(k, str) or not isinstance(ent, dict):
+                                continue
+                            sig = ent.get("sig")
+                            if not isinstance(sig, str):
+                                continue
+                            if "r" in ent:
+                                rows = _validate_packed_rows(ent.get("r"))
+                                if rows is None:
+                                    continue
+                            else:
+                                recs = ent.get("records")
+                                if not isinstance(recs, list) or not all(_is_valid_cached_raw_record(r) for r in recs):
+                                    continue
+                                rows = _pack_raw_records(recs)
+                            quotas = ent.get("quotas")
+                            if not isinstance(quotas, dict):
+                                quotas = {}
+                            max_ts = max((r[2] for r in rows), default=0)
+                            loaded[k] = {
+                                "sig": sig,
+                                "month": raw_month,
+                                "max_ts": max_ts,
+                                "rows": rows,
+                                "quotas": quotas,
+                            }
+                        fmap = raw.get("failed")
+                        if isinstance(fmap, dict):
+                            for fk, fsig in fmap.items():
+                                if isinstance(fk, str) and isinstance(fsig, str):
+                                    loaded_failed[fk] = fsig
+                    except (OSError, EOFError, zlib.error, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError):
+                        # Self-heal corrupt shard so it never crashes subsequent queries or restarts
+                        try:
+                            sp.unlink()
+                        except OSError:
+                            pass
                         continue
-                    month = _clean_str(raw.get("month") or sp.name[:-8], 16)
-                    for k, ent in raw["files"].items():
-                        if not isinstance(k, str) or not isinstance(ent, dict):
-                            continue
-                        sig = ent.get("sig")
-                        if not isinstance(sig, str):
-                            continue
-                        if "r" in ent:
-                            recs = _unpack_raw_records(ent.get("r"))
-                            if recs is None:
-                                continue
-                        else:
-                            recs = ent.get("records")
-                            if not isinstance(recs, list) or not all(_is_valid_cached_raw_record(r) for r in recs):
-                                continue
-                        quotas = ent.get("quotas")
-                        if not isinstance(quotas, dict):
-                            quotas = {}
-                        max_ts = max((_safe_int(r.get("ts_ms"), 0) for r in recs), default=0)
-                        loaded[k] = {
-                            "sig": sig,
-                            "month": month or _zst_shard_month(k),
-                            "max_ts": max_ts,
-                            "records": recs,
-                            "quotas": quotas,
-                        }
-                except (OSError, EOFError, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError):
-                    continue
-        with self._lock:
-            if loaded:
-                self._entries.update(loaded)
-                self._zst_gen += 1
+            with self._lock:
+                changed = False
+                for k, v in loaded.items():
+                    if k not in self._entries:
+                        self._entries[k] = v
+                        changed = True
+                for fk, fsig in loaded_failed.items():
+                    if fk not in self._entries and fk not in self._failed_sigs:
+                        self._failed_sigs[fk] = fsig
+                if changed:
+                    self._zst_gen += 1
+                self._loaded_disk = True
 
     def _save_dirty_months(self, months: set[str]) -> None:
         if not months:
             return
         for month in sorted(months):
+            if not _RE_VALID_SHARD_MONTH.match(month):
+                continue
+            # Copy lightweight references under _lock, serialize & gzip OUTSIDE _lock (zero foreground stall)
             with self._lock:
                 shard_files = {
-                    k: {"sig": ent["sig"], "r": _pack_raw_records(ent["records"]), "quotas": ent["quotas"]}
+                    k: {"sig": ent["sig"], "r": ent["rows"], "quotas": ent["quotas"]}
                     for k, ent in self._entries.items()
                     if ent.get("month") == month
                 }
+                shard_failed = {
+                    fk: fsig
+                    for fk, fsig in self._failed_sigs.items()
+                    if _zst_shard_month(fk) == month
+                }
             shard_path = self._shard_dir / f"{month}.json.gz"
-            legacy_path = self._shard_dir / f"{month}.json"
             try:
-                if shard_files:
-                    _atomic_write_json_gz(shard_path, {"version": CACHE_VERSION, "month": month, "files": shard_files})
-                    if legacy_path.is_file():
-                        try:
-                            legacy_path.unlink()
-                        except OSError:
-                            pass
+                if shard_files or shard_failed:
+                    payload = {
+                        "version": CACHE_VERSION,
+                        "month": month,
+                        "files": shard_files,
+                        "failed": shard_failed,
+                    }
+                    _atomic_write_json_gz(shard_path, payload, pre_sanitized=True)
                 elif shard_path.is_file():
                     shard_path.unlink()
             except (OSError, ValueError, TypeError):
@@ -2407,6 +2671,10 @@ class ZstRolloutCache:
         with self._lock:
             if not force and self._disc_key == dkey and (now - self._disc_ts) < ZST_DISCOVERY_TTL_SEC:
                 return list(self._disc_files)
+        try:
+            home_resolved = codex_home.resolve()
+        except OSError:
+            home_resolved = codex_home
         ordered_roots = [codex_home / "sessions"]
         if include_archived:
             ordered_roots.append(codex_home / "archived_sessions")
@@ -2421,7 +2689,7 @@ class ZstRolloutCache:
                         bucket.append(p)
             except OSError:
                 continue
-            # Newest-first by path/filename so recent months (Dec -> Nov -> Oct -> Sep) index first!
+            # Newest-first by filename so recent months (Dec -> Nov -> Oct -> Sep) index first!
             bucket.sort(key=lambda p: p.name, reverse=True)
             for p in bucket:
                 try:
@@ -2429,17 +2697,54 @@ class ZstRolloutCache:
                     sig = f"{st.st_size}:{st.st_mtime_ns}"
                 except OSError:
                     continue
-                discovered.append((_relative_cache_key(p, codex_home), p, sig))
+                discovered.append((_relative_cache_key(p, codex_home, codex_home_resolved=home_resolved), p, sig))
         with self._lock:
             self._disc_key = dkey
             self._disc_ts = now
             self._disc_files = discovered
         return list(discovered)
 
+    def _evict_deleted_keys(self, codex_home: Path, include_archived: bool, active_keys: set[str]) -> set[str]:
+        """Evict cached entries whose underlying .jsonl.zst files disappeared from disk (keep archived warm when toggled off)."""
+        dirty_months: set[str] = set()
+        with self._lock:
+            dead_entries = [k for k in self._entries.keys() if k not in active_keys]
+            dead_failed = [k for k in self._failed_sigs.keys() if k not in active_keys]
+        to_drop_entries: list[str] = []
+        for k in dead_entries:
+            if not include_archived and k.startswith("archived_sessions/"):
+                if (codex_home / k).is_file():
+                    continue
+            to_drop_entries.append(k)
+        to_drop_failed: list[str] = []
+        for k in dead_failed:
+            if not include_archived and k.startswith("archived_sessions/"):
+                if (codex_home / k).is_file():
+                    continue
+            to_drop_failed.append(k)
+        if not to_drop_entries and not to_drop_failed:
+            return dirty_months
+        with self._lock:
+            changed = False
+            for k in to_drop_entries:
+                ent = self._entries.pop(k, None)
+                if ent is not None:
+                    dirty_months.add(ent.get("month") or _zst_shard_month(k))
+                    changed = True
+            for k in to_drop_failed:
+                if self._failed_sigs.pop(k, None) is not None:
+                    dirty_months.add(_zst_shard_month(k))
+                self._transient_fails.pop(k, None)
+            if changed:
+                self._zst_gen += 1
+        return dirty_months
+
     def _ensure_bg_thread(self, codex_home: Path, include_archived: bool) -> None:
         if not self._allow_bg or self._stop_event.is_set():
             return
         with self._lock:
+            if not self._enabled:
+                return
             self._bg_target = (codex_home, include_archived)
             if self._bg_thread is None or not self._bg_thread.is_alive():
                 t = threading.Thread(target=self._bg_loop, name="codex-zst-indexer", daemon=True)
@@ -2449,11 +2754,14 @@ class ZstRolloutCache:
 
     def _bg_loop(self) -> None:
         while not self._stop_event.is_set():
-            self._wake_event.wait(timeout=15.0)
+            # Sleep indefinitely until foreground nudges us (zero idle wakeups / zero disk polling!)
+            self._wake_event.wait()
             self._wake_event.clear()
             if self._stop_event.is_set():
                 return
             with self._lock:
+                if not self._enabled:
+                    continue
                 target = self._bg_target
             if target is None:
                 continue
@@ -2469,30 +2777,43 @@ class ZstRolloutCache:
         cooperative: bool = False,
     ) -> dict[str, Any]:
         """Incrementally decode uncached .jsonl.zst files newest-first and flush dirty monthly shards."""
+        self._reset_if_home_changed(codex_home)
         self._load_disk_shards()
         backend = _detect_zstd_backend()["name"]
         if backend == "unavailable":
-            return self.get_status(codex_home, include_archived, enabled=True)
+            return {} if cooperative else self.get_status(codex_home, include_archived, enabled=True)
 
-        discovered = self._discover_zst(codex_home, include_archived, force=not cooperative)
+        discovered = self._discover_zst(codex_home, include_archived, force=True)
+        active_keys = {k for (k, _p, _s) in discovered}
+        evicted_months = self._evict_deleted_keys(codex_home, include_archived, active_keys)
+
+        now_mono = time.monotonic()
         with self._lock:
-            pending = [
-                (k, p, sig)
-                for (k, p, sig) in discovered
-                if (k not in self._entries or self._entries[k].get("sig") != sig)
-                and self._failed_sigs.get(k) != sig
-            ]
+            pending: list[tuple[str, Path, str]] = []
+            for k, p, sig in discovered:
+                ent = self._entries.get(k)
+                if ent is not None and ent.get("sig") == sig:
+                    continue
+                if self._failed_sigs.get(k) == sig:
+                    continue
+                tf = self._transient_fails.get(k)
+                if tf is not None and tf[0] == sig and (tf[1] >= ZST_MAX_TRANSIENT_RETRIES or now_mono < tf[2]):
+                    continue
+                pending.append((k, p, sig))
             self._bg_running = bool(pending)
             self._bg_pending_count = len(pending)
 
         if not pending:
-            return self.get_status(codex_home, include_archived, enabled=True)
+            if evicted_months:
+                self._save_dirty_months(evicted_months)
+            return {} if cooperative else self.get_status(codex_home, include_archived, enabled=True)
 
         t_start = time.monotonic()
-        dirty_months: set[str] = set()
+        dirty_months: set[str] = set(evicted_months)
         batch_count = 0
         last_flush = t_start
         remaining = len(pending)
+        cancel_ev = self._cancel_event if cooperative else None
 
         try:
             for rel_key, path, sig in pending:
@@ -2502,36 +2823,63 @@ class ZstRolloutCache:
                     with self._lock:
                         if not self._enabled:
                             break
+                        if self._bg_target is not None and self._bg_target != (codex_home, include_archived):
+                            # Target changed mid-scan (e.g. include_archived toggled) -> re-discover promptly
+                            self._wake_event.set()
+                            break
                 if budget_sec is not None and (time.monotonic() - t_start) >= budget_sec:
                     break
                 ft0 = time.monotonic()
                 try:
                     recs, qmap = parse_rollout_file(
                         path,
-                        cancel_event=self._stop_event if cooperative else None,
+                        cancel_event=cancel_ev,
                         strip_old_item_ids=True,
                     )
-                except Exception:
+                except OSError:
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        break
                     with self._lock:
-                        self._failed_sigs[rel_key] = sig
-                    remaining = max(0, remaining - 1)
-                    with self._lock:
+                        prev_tf = self._transient_fails.get(rel_key)
+                        cnt = (prev_tf[1] + 1) if (prev_tf and prev_tf[0] == sig) else 1
+                        self._transient_fails[rel_key] = (sig, cnt, time.monotonic() + ZST_TRANSIENT_RETRY_SEC)
+                        remaining = max(0, remaining - 1)
                         self._bg_pending_count = remaining
                     continue
-                if self._stop_event.is_set():
+                except Exception:
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        break
+                    month = _zst_shard_month(rel_key)
+                    with self._lock:
+                        self._failed_sigs[rel_key] = sig
+                        self._transient_fails.pop(rel_key, None)
+                        remaining = max(0, remaining - 1)
+                        self._bg_pending_count = remaining
+                    dirty_months.add(month)
+                    continue
+
+                if cancel_ev is not None and cancel_ev.is_set():
                     break
+                if cooperative:
+                    with self._lock:
+                        if not self._enabled:
+                            break
 
                 month = _zst_shard_month(rel_key)
-                max_ts = max((_safe_int(r.get("ts_ms"), 0) for r in recs), default=0)
+                rows = _pack_raw_records(recs)
+                max_ts = max((r[2] for r in rows), default=0)
                 with self._lock:
+                    if cooperative and not self._enabled:
+                        break
                     self._entries[rel_key] = {
                         "sig": sig,
                         "month": month,
                         "max_ts": max_ts,
-                        "records": recs,
+                        "rows": rows,
                         "quotas": qmap,
                     }
                     self._failed_sigs.pop(rel_key, None)
+                    self._transient_fails.pop(rel_key, None)
                     self._zst_gen += 1
                     remaining = max(0, remaining - 1)
                     self._bg_pending_count = remaining
@@ -2546,10 +2894,10 @@ class ZstRolloutCache:
                     last_flush = now
 
                 if cooperative:
-                    # Gentle cooperative pacing (~15-20% yield) so Codex & UI stay zero-lag
+                    # Gentle cooperative pacing (~20% yield) so Codex & UI stay zero-lag
                     file_dt = max(0.0, time.monotonic() - ft0)
                     pause = min(0.08, max(0.005, file_dt * 0.20))
-                    if self._stop_event.wait(timeout=pause):
+                    if self._cancel_event.wait(timeout=pause):
                         break
         finally:
             if dirty_months:
@@ -2558,6 +2906,9 @@ class ZstRolloutCache:
                 self._bg_running = False
                 self._bg_pending_count = 0
 
+        # Never call get_status(enabled=True) from background cooperative runs (would re-enable & re-wake!)
+        if cooperative:
+            return {}
         return self.get_status(codex_home, include_archived, enabled=True)
 
     def get_snapshot(
@@ -2568,9 +2919,9 @@ class ZstRolloutCache:
         enabled: bool,
     ) -> tuple[list[tuple[str, dict[str, Any]]], int, dict[str, Any]]:
         """Non-blocking snapshot of all currently cached .zst entries + status (nudges bg thread if needed)."""
+        self._reset_if_home_changed(codex_home)
         if not enabled:
-            with self._lock:
-                self._enabled = False
+            self.set_enabled(False)
             return [], 0, {
                 "enabled": False,
                 "backend": "disabled",
@@ -2580,13 +2931,16 @@ class ZstRolloutCache:
                 "indexing": False,
                 "failed_files": 0,
             }
-        with self._lock:
-            self._enabled = True
+        self.set_enabled(True)
         self._load_disk_shards()
         backend = _detect_zstd_backend()["name"]
         discovered = self._discover_zst(codex_home, include_archived)
         active_keys = {k for (k, _p, _s) in discovered}
+        evicted_months = self._evict_deleted_keys(codex_home, include_archived, active_keys)
+        if evicted_months:
+            self._save_dirty_months(evicted_months)
 
+        now_mono = time.monotonic()
         indexed_entries: list[tuple[str, dict[str, Any]]] = []
         pending_cnt = 0
         failed_cnt = 0
@@ -2598,11 +2952,17 @@ class ZstRolloutCache:
                 elif self._failed_sigs.get(k) == sig:
                     failed_cnt += 1
                 else:
-                    pending_cnt += 1
+                    tf = self._transient_fails.get(k)
+                    if tf is not None and tf[0] == sig and tf[1] >= ZST_MAX_TRANSIENT_RETRIES:
+                        failed_cnt += 1
+                    elif tf is not None and tf[0] == sig and now_mono < tf[2]:
+                        pending_cnt += 1
+                    else:
+                        pending_cnt += 1
             zgen = self._zst_gen
             is_running = self._bg_running
 
-        if pending_cnt > 0 and backend != "unavailable" and self._allow_bg:
+        if pending_cnt > 0 and backend != "unavailable" and self._allow_bg and not self._stop_event.is_set():
             self._ensure_bg_thread(codex_home, include_archived)
             is_running = True
 
@@ -2612,7 +2972,7 @@ class ZstRolloutCache:
             "total_files": len(discovered),
             "indexed_files": len(indexed_entries),
             "pending_files": pending_cnt,
-            "indexing": bool(is_running and pending_cnt > 0 and backend != "unavailable"),
+            "indexing": bool(is_running and pending_cnt > 0 and backend != "unavailable" and not self._stop_event.is_set()),
             "failed_files": failed_cnt,
         }
         return indexed_entries, zgen, status
@@ -2629,18 +2989,37 @@ class CodexUsageStore:
         self._file_cache_path = _cache_dir() / f"rollout-cache-v{CACHE_VERSION}.json"
         self._file_entries: dict[str, dict[str, Any]] = {}
         self._loaded_disk = False
+        self._home_sig = ""
         self._cache_gen = 0
         self._hist_key: tuple[Any, ...] | None = None
+        self._hist_cutoff_ms: int = 0
         self._hist_enriched: list[dict[str, Any]] = []
         self._hist_file_cache: dict[str, tuple[str, list[dict[str, Any]]]] = {}
-        self._hist_file_tz: str = ""
+        self._hist_file_tz: tuple[Any, ...] = ()
         self._enriched_key: tuple[Any, ...] | None = None
         self._enriched_cache: tuple[list[dict[str, Any]], list[int], dict[str, dict[str, Any]], dict[str, Any]] | None = None
+        self._report_cache: dict[tuple[Any, ...], tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]] = {}
+        self._heatmap_cache_key: tuple[Any, ...] | None = None
+        self._heatmap_cache_val: dict[str, Any] | None = None
         self._sqlite_store = SqliteTimingStore()
         self._zst_cache = ZstRolloutCache(allow_background=allow_bg_zst)
 
+    def request_stop(self) -> None:
+        self._zst_cache.request_stop()
+
     def stop(self) -> None:
         self._zst_cache.stop()
+
+    def set_zst_enabled(self, enabled: bool) -> None:
+        self._zst_cache.set_enabled(enabled)
+        if not enabled:
+            self._hist_key = None
+            self._hist_enriched = []
+            self._hist_file_cache.clear()
+            self._enriched_key = None
+            self._enriched_cache = None
+            self._report_cache.clear()
+            self._heatmap_cache_key = None
 
     def index_zst_now(self, *, include_archived: bool = False, budget_sec: float | None = None) -> dict[str, Any]:
         return self._zst_cache.index_pending_sync(_codex_home(), include_archived, budget_sec=budget_sec, cooperative=False)
@@ -2702,12 +3081,30 @@ class CodexUsageStore:
         return found
 
     def load(self, settings: dict[str, Any]) -> tuple[list[dict[str, Any]], list[int], dict[str, Any] | None, dict[str, Any]]:
-        self._load_disk_cache()
         codex_home = _codex_home()
+        hsig = str(codex_home)
+        if self._home_sig and self._home_sig != hsig:
+            self._file_entries.clear()
+            self._loaded_disk = False
+            self._hist_key = None
+            self._hist_enriched = []
+            self._hist_file_cache.clear()
+            self._enriched_key = None
+            self._enriched_cache = None
+            self._report_cache.clear()
+            self._heatmap_cache_key = None
+            self._cache_gen += 1
+        self._home_sig = hsig
+        self._load_disk_cache()
         use_sqlite = bool(settings.get("use_logs_sqlite", True))
         include_zst = bool(settings.get("include_zst", True))
         include_archived = bool(settings.get("include_archived", False))
         tz_sig = _current_tz_sig()
+        codex_home_exists = codex_home.is_dir()
+        try:
+            home_resolved = codex_home.resolve()
+        except OSError:
+            home_resolved = codex_home
 
         files = self._discover_rollout_files(codex_home, include_archived)
         active_keys: set[str] = set()
@@ -2716,7 +3113,7 @@ class CodexUsageStore:
         merged_quotas: dict[str, dict[str, Any]] = {}
 
         for p in files:
-            key = _relative_cache_key(p, codex_home)
+            key = _relative_cache_key(p, codex_home, codex_home_resolved=home_resolved)
             active_keys.add(key)
             try:
                 st = p.stat()
@@ -2758,6 +3155,10 @@ class CodexUsageStore:
         zst_entries, zst_gen, zst_status = self._zst_cache.get_snapshot(
             codex_home, include_archived, enabled=include_zst
         )
+        if not include_zst and self._hist_file_cache:
+            self._hist_file_cache.clear()
+            self._hist_enriched = []
+            self._hist_key = None
         for _zk, ent in zst_entries:
             qmap = ent.get("quotas")
             if isinstance(qmap, dict):
@@ -2779,14 +3180,18 @@ class CodexUsageStore:
         if latest_quota is None and merged_quotas:
             latest_quota = max(merged_quotas.values(), key=lambda x: _safe_int(x.get("ts_ms"), 0))
 
+        # Quantize SQLite historical cutoff to UTC day boundary so entries never vanish across time drift!
+        sq_cutoff_ms = (int(time.time() // 86400) * 86400 - (SQLITE_SPAN_RETENTION_SEC + 86400)) * 1000
         total_files_count = len(files) + zst_status["indexed_files"]
         memo_key = (
             self._cache_gen,
             zst_gen,
             str(codex_home),
+            codex_home_exists,
             include_zst,
             include_archived,
             total_files_count,
+            sq_cutoff_ms,
             use_sqlite,
             sqlite_status.get("mode"),
             sqlite_status.get("last_id"),
@@ -2795,27 +3200,29 @@ class CodexUsageStore:
         )
         if self._enriched_key == memo_key and self._enriched_cache is not None:
             cached_recs, cached_ts, _cached_qmap, cached_meta = self._enriched_cache
-            return cached_recs, cached_ts, latest_quota, {**cached_meta, "sqlite": sqlite_status, "zst": zst_status}
+            return cached_recs, cached_ts, latest_quota, {**cached_meta, "sqlite": sqlite_status, "zst": zst_status, "memo_key": memo_key}
 
         # Split + per-file incremental enrichment: immutable historical .zst files (>15d) are enriched ONCE per file!
         if self._hist_file_tz != tz_sig:
             self._hist_file_cache.clear()
             self._hist_file_tz = tz_sig
-        sq_cutoff_ms = int((time.time() - (SQLITE_SPAN_RETENTION_SEC + 86400)) * 1000)
-        hist_key = (zst_gen, str(codex_home), include_zst, include_archived, tz_sig)
+        hist_key = (zst_gen, len(zst_entries), str(codex_home), include_zst, include_archived, sq_cutoff_ms, tz_sig)
         recent_zst_raws: list[dict[str, Any]] = []
         if self._hist_key != hist_key:
+            live_hist_keys: set[str] = set()
             hist_rids: set[str] = set()
             hist_fps: set[tuple[str, int, int, int]] = set()
             hist_list: list[dict[str, Any]] = []
             for zk, ent in zst_entries:
+                rows = ent.get("rows") or ()
                 if _safe_int(ent.get("max_ts"), 0) < sq_cutoff_ms:
+                    live_hist_keys.add(zk)
                     zsig = str(ent.get("sig") or "")
                     cached_hf = self._hist_file_cache.get(zk)
                     if cached_hf is not None and cached_hf[0] == zsig:
                         file_enriched = cached_hf[1]
                     else:
-                        file_enriched = [enrich_record(raw, None) for raw in (ent.get("records") or [])]
+                        file_enriched = [enrich_record(_unpack_raw_record_one(row), None) for row in rows]
                         self._hist_file_cache[zk] = (zsig, file_enriched)
                     for rec in file_enriched:
                         rid = rec["response_id"]
@@ -2830,14 +3237,20 @@ class CodexUsageStore:
                             hist_fps.add(fp)
                         hist_list.append(rec)
                 else:
-                    recent_zst_raws.extend(ent.get("records") or [])
+                    recent_zst_raws.extend(_unpack_raw_record_one(row) for row in rows)
+            # Prune deleted/evicted historical files from _hist_file_cache
+            for dead_zk in list(self._hist_file_cache.keys()):
+                if dead_zk not in live_hist_keys:
+                    self._hist_file_cache.pop(dead_zk, None)
             hist_list.sort(key=lambda r: (r["ts_ms"], r["step"]))
             self._hist_key = hist_key
+            self._hist_cutoff_ms = sq_cutoff_ms
             self._hist_enriched = hist_list
         else:
+            part_cutoff = self._hist_cutoff_ms
             for _zk, ent in zst_entries:
-                if _safe_int(ent.get("max_ts"), 0) >= sq_cutoff_ms:
-                    recent_zst_raws.extend(ent.get("records") or [])
+                if _safe_int(ent.get("max_ts"), 0) >= part_cutoff:
+                    recent_zst_raws.extend(_unpack_raw_record_one(row) for row in (ent.get("rows") or ()))
 
         # Deduplicate recent/active records (active .jsonl prioritized ahead of recent .zst)
         unique_recent: list[dict[str, Any]] = []
@@ -2917,12 +3330,15 @@ class CodexUsageStore:
         meta = {
             "files": total_files_count,
             "plain_files": len(files),
-            "codex_home_exists": codex_home.is_dir(),
+            "codex_home_exists": codex_home_exists,
             "sqlite": sqlite_status,
             "zst": zst_status,
+            "memo_key": memo_key,
         }
         self._enriched_key = memo_key
         self._enriched_cache = (deduped, ts_list, merged_quotas, meta)
+        self._report_cache.clear()
+        self._heatmap_cache_key = None
         return deduped, ts_list, latest_quota, meta
 
     def query_report(
@@ -2994,22 +3410,44 @@ class CodexUsageStore:
         hi_idx = bisect.bisect_left(ts_list, end_ms_excl) if end_ms_excl is not None else len(records)
         selected = records[lo_idx:hi_idx]
 
-        totals, models_out = _aggregate_records(selected)
-        model_order = [m["model"] for m in models_out]
-        series = _build_series(selected, model_order)
-        heatmap = _build_heatmap(records, now_local, ts_list=ts_list)
+        # Memoize (totals, models_out, series) & heatmap across pagination/filter/poll on identical data slice
+        data_memo = meta.get("memo_key")
+        rep_key = (data_memo, eff_period, start_date, end_date, lo_idx, hi_idx)
+        cached_rep = self._report_cache.get(rep_key)
+        if cached_rep is not None:
+            totals, models_out, series = cached_rep
+        else:
+            totals, models_out = _aggregate_records(selected)
+            model_order = [m["model"] for m in models_out]
+            series = _build_series(selected, model_order)
+            if len(self._report_cache) >= 8:
+                self._report_cache.clear()
+            self._report_cache[rep_key] = (totals, models_out, series)
+
+        hm_key = (data_memo, today_str)
+        if self._heatmap_cache_key == hm_key and self._heatmap_cache_val is not None:
+            heatmap = self._heatmap_cache_val
+        else:
+            heatmap = _build_heatmap(records, now_local, ts_list=ts_list)
+            self._heatmap_cache_key = hm_key
+            self._heatmap_cache_val = heatmap
+
         bounds = {
             "min_day": records[0]["day"] if records else "",
             "max_day": records[-1]["day"] if records else "",
         }
 
-        # Filter requests table (newest first)
-        req_desc = list(reversed(selected))
+        # Filter/paginate requests table (newest first) in O(limit) when unfiltered (no 200k list copy!)
+        safe_limit = max(1, min(2000, _safe_int(limit, 250)))
+        safe_offset = max(0, _safe_int(offset, 0))
         m_filter = model.strip().lower()
         q_filter = q.strip().lower()
+        n_sel = len(selected)
         if m_filter or q_filter:
-            filtered = []
-            for r in req_desc:
+            matched_cnt = 0
+            page_slice = []
+            slice_end = safe_offset + safe_limit
+            for r in reversed(selected):
                 if m_filter and r["model"].lower() != m_filter:
                     continue
                 if q_filter:
@@ -3019,13 +3457,17 @@ class CodexUsageStore:
                     ).lower()
                     if q_filter not in hay:
                         continue
-                filtered.append(r)
+                if safe_offset <= matched_cnt < slice_end:
+                    page_slice.append(r)
+                matched_cnt += 1
         else:
-            filtered = req_desc
-
-        safe_limit = max(1, min(2000, _safe_int(limit, 250)))
-        safe_offset = max(0, _safe_int(offset, 0))
-        page_slice = filtered[safe_offset : safe_offset + safe_limit]
+            matched_cnt = n_sel
+            if safe_offset >= n_sel:
+                page_slice = []
+            else:
+                hi_r = n_sel - safe_offset
+                lo_r = max(0, hi_r - safe_limit)
+                page_slice = selected[lo_r:hi_r][::-1]
 
         quota_out = None
         if settings.get("show_quota", True) and latest_quota:
@@ -3047,8 +3489,8 @@ class CodexUsageStore:
             "models": models_out,
             "series": series,
             "heatmap": heatmap,
-            "requests_total": len(selected),
-            "requests_matched": len(filtered),
+            "requests_total": n_sel,
+            "requests_matched": matched_cnt,
             "requests_offset": safe_offset,
             "requests_limit": safe_limit,
             "requests_filter": {"model": model.strip(), "q": q.strip()},
@@ -3085,9 +3527,12 @@ def _aggregate_records(records: list[dict[str, Any]]) -> tuple[dict[str, Any], l
             "cost_known": 0,
             "cost_unknown": 0,
             "ttft_vals": [],
-            "tt_ans_vals": [],
-            "think_vals": [],
-            "dur_vals": [],
+            "tt_ans_sum": 0,
+            "tt_ans_cnt": 0,
+            "think_sum": 0,
+            "think_cnt": 0,
+            "dur_sum": 0,
+            "dur_cnt": 0,
             "decode_tok": 0,
             "decode_ms": 0,
             "decode_count": 0,
@@ -3123,11 +3568,14 @@ def _aggregate_records(records: list[dict[str, Any]]) -> tuple[dict[str, Any], l
                 elif r["timing_source"] == "rollout":
                     b["rollout_ttft_count"] += 1
             if r["tt_answer_ms"] > 0:
-                b["tt_ans_vals"].append(float(r["tt_answer_ms"]))
+                b["tt_ans_sum"] += r["tt_answer_ms"]
+                b["tt_ans_cnt"] += 1
             if r["thinking_ms"] > 0:
-                b["think_vals"].append(float(r["thinking_ms"]))
+                b["think_sum"] += r["thinking_ms"]
+                b["think_cnt"] += 1
             if r["duration_ms"] > 0:
-                b["dur_vals"].append(float(r["duration_ms"]))
+                b["dur_sum"] += r["duration_ms"]
+                b["dur_cnt"] += 1
             if r["speed_kind"] == "decode" and r["decode_ms"] > 0:
                 b["decode_tok"] += r["output"]
                 b["decode_ms"] += r["decode_ms"]
@@ -3137,15 +3585,12 @@ def _aggregate_records(records: list[dict[str, Any]]) -> tuple[dict[str, Any], l
 
     def finalize(b: dict[str, Any], name: str | None = None) -> dict[str, Any]:
         ttfts = sorted(b["ttft_vals"])
-        tt_ans = b["tt_ans_vals"]
-        thinks = b["think_vals"]
-        durs = b["dur_vals"]
         avg_ttft = round(sum(ttfts) / len(ttfts)) if ttfts else 0
         p50_ttft = round(_percentile(ttfts, 0.50)) if ttfts else 0
         p95_ttft = round(_percentile(ttfts, 0.95)) if ttfts else 0
-        avg_tt_ans = round(sum(tt_ans) / len(tt_ans)) if tt_ans else 0
-        avg_think = round(sum(thinks) / len(thinks)) if thinks else 0
-        avg_dur = round(sum(durs) / len(durs)) if durs else 0
+        avg_tt_ans = round(b["tt_ans_sum"] / b["tt_ans_cnt"]) if b["tt_ans_cnt"] else 0
+        avg_think = round(b["think_sum"] / b["think_cnt"]) if b["think_cnt"] else 0
+        avg_dur = round(b["dur_sum"] / b["dur_cnt"]) if b["dur_cnt"] else 0
         avg_speed = round(b["decode_tok"] / (b["decode_ms"] / 1000.0), 1) if b["decode_ms"] > 0 else 0.0
         cache_hit = round(b["cache_read"] / b["input_total"], 4) if b["input_total"] > 0 else 0.0
         out = {
@@ -3441,19 +3886,34 @@ def _write_ipc_line(obj: Any) -> bool:
 def run_worker() -> None:
     store = CodexUsageStore(allow_bg_zst=True)
     stdin_buf = sys.stdin.buffer
+    stop_requested = False
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        store.request_stop()
+        raise SystemExit(0)
+
     try:
-        while True:
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+    except (ValueError, OSError):
+        pass
+
+    try:
+        while not stop_requested:
             try:
                 raw_line = stdin_buf.readline(MAX_WORKER_STDIN_BYTES + 1)
-            except OSError:
+            except (OSError, SystemExit):
                 return
             if not raw_line:
                 return
-            if len(raw_line) > MAX_WORKER_STDIN_BYTES and not raw_line.endswith(b"\n"):
-                while True:
-                    chunk = stdin_buf.readline(MAX_WORKER_STDIN_BYTES)
-                    if not chunk or chunk.endswith(b"\n"):
-                        break
+            if len(raw_line) > MAX_WORKER_STDIN_BYTES:
+                if not raw_line.endswith(b"\n"):
+                    while True:
+                        chunk = stdin_buf.readline(MAX_WORKER_STDIN_BYTES)
+                        if not chunk or chunk.endswith(b"\n"):
+                            break
                 if not _write_ipc_line({"id": None, "ok": False, "error": "request line too large"}):
                     return
                 continue
@@ -3486,10 +3946,13 @@ def run_worker() -> None:
                     if raw_patch is not None and not isinstance(raw_patch, dict):
                         raise ValueError("invalid settings object")
                     saved = save_ui_settings(raw_patch, reset=(req.get("reset") is True))
+                    store.set_zst_enabled(bool(saved.get("include_zst", True)))
                     out = {"id": req_id, "ok": True, "data": saved}
                 else:
                     safe_cmd = _clean_str(cmd, 32)
                     out = {"id": req_id, "ok": False, "error": f"unknown command: {safe_cmd}"}
+            except SystemExit:
+                return
             except Exception as exc:
                 out = {"id": req_id, "ok": False, "error": _safe_error_text(exc)}
             if not _write_ipc_line(out):

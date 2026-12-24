@@ -1,16 +1,30 @@
 # Changelog
 
+## [1.3.1] - 2026-12-24
+
+### Fixed (Round 2 Full-Stack Audit — 45 Findings Resolved)
+- **后端 `.jsonl.zst` 引擎与并发/内存加固（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：
+  - **数据准确性与边界修复**：按 UTC 日界量化 15 天 SQLite 保留截断并纳入 `_hist_key`，杜绝跨日 `.zst` 会话静默消失；字节快筛放行 `event_msg:thread_settings_applied` 并升级缓存至 `v3`，完整还原历史 `.zst` 与纯文本模式下的 `service_tier`（`priority` 2.0×–2.5× 倍率）；修复 `response_item >4 KB` 在 `encrypted_content` 靠前时丢失 `item_ids` 及 `item_completed >8 KB` 误扫正文时间戳；修复旧版 `token_count` `last_token_usage` 分支遗漏 `tc_prev_totals` 更新；
+  - **流式解压完整性与容错**：`libzstd` 解码器严格检查 EOF `ret == 0` 且拒绝 0 字节文件（拦截截断/残缺帧）；`zstandard` 补齐 `read_across_frames=True` 支持多帧归档；`_detect_zstd_backend` 捕获 `AttributeError`；`zstd_cli` `kill()` 后补齐 `wait()` 回收子进程；超 64 MiB 行同时保留首部 2 KB 与滚动尾部 1 KB，确保快筛不丢边界；
+  - **后台索引控制、低内存与高性能**：彻底修复关闭 `include_zst` 关不停与 15s 空转唤醒缺陷（改用事件驱动空闲零唤醒、`save_settings` 立即同步暂停并中断在途大文件、释放内存）；内存态直接存储紧凑 23 元组 + `sys.intern()` 显著压缩 20 万条记录 RSS；补齐 `zlib.error` 捕获自动删除损坏分片、64 MiB 解压上限、严格 `month` 白名单、`bool` 类型排除、`item_ids` 类型校验与已删除 `.zst` 淘汰；持久化损坏签名并对瞬时 `OSError` 采用退避重试；`_save_dirty_months` 移出锁外执行并跳过冗余清洗；新增同数据切片 `(totals, models, series)` 与 `heatmap` 记忆化及 `O(limit)` 无拷贝翻页；注册 `SIGTERM` 平滑落盘，原子写以 `BaseException` 清理 `.tmp` 且绝不 `chmod` `~/.config`/`~/.cache` 等通用父目录。
+- **Magpie 服务、安全边界与引导页（[`service.mjs`](service.mjs) / [`page/boot.js`](page/boot.js)）**：
+  - 支持 `magpie web` 同源反代（`X-Page-Token` + `Sec-Fetch-Site: same-origin` 与严格校验后的回环 `X-Forwarded-Proto/Host` 注入 CSP）；`terminateProc` 改为先 `stdin.end()` 等待 700ms 再 `SIGTERM`、`stop()` 等待 1500ms 保证脏分片落盘；冷启动查询超时扩至 45s 且禁用超时盲重试；修复 SSR 回退丢 `__PAGE_TOKEN__`、拦截 `/\evil`、`limit=0.5` 裂分缓存与 `offset` 无上限；收紧 `/icon.svg` CSP 为严格 `default-src 'none'`；优化 worker 崩溃保留真实 `stderr` 与 `ENOENT` 快速失败；`page/boot.js` 收紧 `startsWith("/_magpie/service/")`、推断 HTTPS 反代回退并在超时/出错时隐藏 spinner 展示重试按钮。
+- **前端图表引擎与 `.zst` 交互（[`ui/app.js`](ui/app.js) / [`ui/style.css`](ui/style.css)）**：
+  - **修复请求明细服务端分页 250 条边界永久丢行（P0）**；
+  - **无打断 `.zst` 实时进度体验**：拆分数据指纹与进度指纹，仅索引进度变化时就地局部更新顶栏徽章、页脚与设置页状态胶囊（不再每 3 秒重建整页打断悬浮/选区/滚动，设置页与 `auto_refresh_sec=0` 期间亦可实时看到索引完成）；修复 `deferredSilentRender` 失焦丢失、概览页切周期已选模型陷死「暂无记录」、设置队列部分失败丢重载与回滚漏 `xScale`/`additiveMode`；完善 `zstStatus`/`footerNote` 全失败与乐观切换态文案；
+  - **Canvas 图表精修**：双轴瞬时曲线在连续缺失（`NaN` 纯工具回合）处正确断段防虚假跨屏斜线；修复多模型分组柱溢出与堆叠极小值穿透基线；补齐双轴柱状图顶部 P95 裁顶三角；改用 `measureText` 精确防撞 X 轴刻度标签；分桶数据按 `ptRc` 加权均化并修正提示文案；补齐 `onpointercancel` 与滚动清空 `overCanvas`、消除冗余抽稀与双次重绘、补齐 ARIA 无障碍与焦点保持并释放水合后 `window.__BOOT_DATA__`。
+
 ## [1.3.0] - 2026-12-24
 
 ### Added & Performance
 - **高性能、无损伤 `.jsonl.zst` 历史压缩会话索引引擎（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：
   - **多后端零依赖流式解压**：自动探测并优先选择 `Python 3.14+ compression.zstd` → `zstandard` → **进程内 `ctypes` `libzstd` 流式解压（128 KB 输入 / 256 KB 输出定长缓冲区，200–330 MB/s 且零子进程开销）** → `zstd -dc --` 只读管道回退；单行严格限制 `64 MiB` 防超长行 OOM；
-  - **字节级头部快筛与零大对象解析**：在字节流阶段即用预编译正则识别事件 `type`（兼容可选 `"ordinal"` 字段），直接跳过无关事件，并对 `>4 KB` 的 `response_item` 与 `>8 KB` 的 `item_completed` 仅从首尾边界提取时间戳/类型/ID，绝不反序列化数 MB 工具输出或 base64 图片；
+  - **字节级头部快筛与零大对象解析**：在字节流阶段即用预编译正则识别事件 `type`（兼容可选 `"ordinal"` 字段），直接跳过无关事件，并对 `>4 KB` 的 `response_item`（头部）与 `>8 KB` 的 `item_completed`（首尾边界）提取时间戳/类型/ID，绝不反序列化数 MB 工具输出或 base64 图片；
   - **按月分片紧凑压缩缓存与零阻塞后台节流索引（`ZstRolloutCache`）**：缓存采用无损位置数组 + `gzip` 按 `YYYY-MM` 分片原子写入 `~/.cache/codex-gpt-usage/zst-cache-v2/<YYYY-MM>.json.gz`（`0600` 权限，相比冗长 JSON 体积缩小 ~15–25×、仅刷脏分片无写放大）；前台查询 0ms 阻塞、立即返回已缓存历史；`--worker` 模式下单后台守护线程按**由新到旧**顺序以温和协作式节流（每文件让出 ~20% CPU，不调用进程级 `nice`）增量完成历史补全，对损坏归档记录失败签名自动跳过；
   - **分层关联与 `O(log N)` 窗口切片**：将超出 SQLite 保留期的不可变历史 `.zst` 记录与近期活跃会话拆分富化并独立缓存（日常 `today`/`7d` 轮询无需重扫数万条历史），查询与 12 周热力图改用 `bisect.bisect_left` 二分切片；CLI 新增 `--index-zst` 与 `--index-zst-budget` 离线预热参数；
 - **前端设置开关与实时索引反馈（[`ui/app.js`](ui/app.js) / [`ui/style.css`](ui/style.css)）**：
   - 设置页「数据源与 WAL 只读安全」新增 **「解析历史压缩归档（`*.jsonl.zst`）」** 开关（默认开启）及后端/进度实时状态胶囊；
-  - 后台增量索引期间顶栏展示轻量脉冲进度徽章，自动静默刷新临时平滑加速至 `≤3s`，索引完成后自动恢复默认间隔并在页脚展示已纳入的 `.zst` 归档数。
+  - 后台增量索引期间顶栏展示轻量脉冲进度徽章，自动静默刷新临时平滑加速至 `≤3s`（自动刷新开启且非设置页时），索引完成后自动恢复默认间隔并在页脚展示已纳入的 `.zst` 归档数。
 
 ## [1.2.0] - 2026-12-24
 
