@@ -2373,6 +2373,56 @@ try {
   assert.equal(bigStatus.status, 413, `Expected 413 for >128KB body, got ${bigStatus.status}`);
   const parsed413 = JSON.parse(bigStatus.body);
   assert.match(parsed413.error, /too large/i);
+
+  // [v1.3.5] Stale 48-hex X-Page-Token recovery: 401 reload_required for Origin: null & valid forwardedOrigin,
+  // while evil Origin and non-48-hex junk tokens remain strictly blocked (no ACAO / 403).
+  const staleTok = token.startsWith("0") ? ("f" + token.slice(1)) : ("0" + token.slice(1));
+  const rStaleNullGet = await fetch(`${srv.url}api/data?period=today`, {
+    headers: { Origin: "null", "Sec-Fetch-Site": "cross-site", "X-Page-Token": staleTok },
+  });
+  assert.equal(rStaleNullGet.status, 401);
+  assert.equal(rStaleNullGet.headers.get("access-control-allow-origin"), "null");
+  assert.equal((await rStaleNullGet.json()).reload_required, true);
+
+  const rStaleNullPost = await fetch(`${srv.url}api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "null", "X-Page-Token": staleTok },
+    body: JSON.stringify({ rows_per_page: 99 }),
+  });
+  assert.equal(rStaleNullPost.status, 401);
+  assert.equal(rStaleNullPost.headers.get("access-control-allow-origin"), "null");
+  assert.equal((await rStaleNullPost.json()).reload_required, true);
+
+  const rStaleFwd = await fetch(`${srv.url}api/data?period=today`, {
+    headers: {
+      "X-Forwarded-Proto": "https",
+      "X-Forwarded-Host": "magpie.local",
+      Origin: "https://magpie.local",
+      "Sec-Fetch-Site": "same-origin",
+      "X-Page-Token": staleTok,
+    },
+  });
+  assert.equal(rStaleFwd.status, 401);
+  assert.equal(rStaleFwd.headers.get("access-control-allow-origin"), "https://magpie.local");
+  assert.equal((await rStaleFwd.json()).reload_required, true);
+
+  // Evil Origin with stale 48-hex token MUST still get 403 / no ACAO
+  const rEvilStalePost = await fetch(`${srv.url}api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://evil.example", "X-Page-Token": staleTok },
+    body: JSON.stringify({ rows_per_page: 99 }),
+  });
+  assert.equal(rEvilStalePost.status, 403);
+  assert.equal(rEvilStalePost.headers.get("access-control-allow-origin"), null);
+
+  // Non-48-hex junk token from Origin: null MUST still get 403 / no ACAO
+  const rJunkNullPost = await fetch(`${srv.url}api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "null", "X-Page-Token": "not-a-valid-hex-token" },
+    body: JSON.stringify({ rows_per_page: 99 }),
+  });
+  assert.equal(rJunkNullPost.status, 403);
+  assert.equal(rJunkNullPost.headers.get("access-control-allow-origin"), null);
 } finally {
   await srv.stop();
 }
@@ -2438,6 +2488,50 @@ const spdAxis = feCtx.__T5__.computeNiceYAxis(1.5, { integerOnly: true });
 assert.ok(Number.isInteger(spdAxis.yMax) && spdAxis.yTicks >= 1 && spdAxis.yMax / spdAxis.yTicks >= 1);
 const spdLabels = Array.from({ length: spdAxis.yTicks + 1 }, (_, i) => String(Math.round((spdAxis.yMax / spdAxis.yTicks) * i)));
 assert.equal(new Set(spdLabels).size, spdLabels.length, `Speed integer ticks must be distinct: ${JSON.stringify(spdLabels)}`);
+
+// [v1.3.5] Frontend stale-token auto-reload preserves tab/period/model and respects 8s _rt anti-loop guard
+const reloadSrc = fs.readFileSync("./ui/app.js", "utf8").replace(
+  '      try { delete window.__BOOT_MS__; } catch {}',
+  '      globalThis.__RELOAD_TEST__ = { triggerStaleTokenReload, state };\n      try { delete window.__BOOT_MS__; } catch {}'
+);
+async function runReloadCase(searchStr) {
+  let replaced = null;
+  const fakeMount = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [], addEventListener: () => {} };
+  const rCtx = vm.createContext({
+    URL, URLSearchParams, setTimeout: () => 1, clearTimeout: () => {},
+    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+    performance: { now: () => 1 },
+    navigator: { language: "zh-CN" },
+    location: { href: `http://127.0.0.1:3499/${searchStr}`, search: searchStr, replace: (u) => { replaced = u; }, reload: () => { replaced = "RELOAD"; } },
+    document: {
+      readyState: "complete",
+      hidden: false,
+      documentElement: { lang: "zh-CN", setAttribute: () => {} },
+      body: { appendChild: () => {} },
+      getElementById: (id) => (id === "app" ? fakeMount : null),
+      addEventListener: () => {},
+    },
+    window: {
+      __PAGE_TOKEN__: "a".repeat(48),
+      __BOOT_DATA__: { period: "30d", totals: {}, models: [], requests: [], sqlite: {}, zst: {} },
+      __BOOT_MS__: 5,
+      addEventListener: () => {},
+      scrollTo: () => {},
+      devicePixelRatio: 1,
+    },
+  });
+  rCtx.window.location = rCtx.location;
+  vm.runInContext(reloadSrc, rCtx);
+  const ok = rCtx.__RELOAD_TEST__.triggerStaleTokenReload();
+  return { ok, replaced, tab: rCtx.__RELOAD_TEST__.state.activeTab };
+}
+const rFirst = await runReloadCase("?lang=zh&tab=requests&period=30d&model=gpt-6.3-astra");
+assert.equal(rFirst.ok, true);
+assert.equal(rFirst.tab, "requests");
+assert.ok(rFirst.replaced && rFirst.replaced.includes("tab=requests") && rFirst.replaced.includes("period=30d") && rFirst.replaced.includes("_rt="));
+const rLoop = await runReloadCase(`?lang=zh&period=30d&_rt=${Date.now() - 1000}`);
+assert.equal(rLoop.ok, false, "Reload within 8s _rt window must be blocked by anti-loop guard");
+assert.equal(rLoop.replaced, null);
 
 console.log("R5_ALL_OK");
 """

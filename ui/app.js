@@ -18,6 +18,7 @@
       refresh: "刷新",
       retry: "重试",
       dismiss: "关闭",
+      staleTokenError: "本地服务已重启，请点击窗口右上角刷新按钮重载页面",
       themeToggle: "切换浅色/深色主题",
       reqUnit: "次请求",
       ptsUnit: "个样本",
@@ -288,6 +289,7 @@
       refresh: "Refresh",
       retry: "Retry",
       dismiss: "Dismiss",
+      staleTokenError: "Local service restarted; please reload the page to reconnect",
       themeToggle: "Toggle light/dark theme",
       reqUnit: "req",
       ptsUnit: "pts",
@@ -954,6 +956,8 @@
     const hostLang = (params.get("lang") || navigator.language || "zh").toLowerCase().startsWith("zh") ? "zh" : "en";
     const initialTheme = params.get("theme") === "dark" || params.get("theme") === "light" ? params.get("theme") : null;
     if (initialTheme) document.documentElement.setAttribute("data-theme", initialTheme);
+    const initTabRaw = params.get("tab");
+    const initTab = initTabRaw === "overview" || initTabRaw === "requests" || initTabRaw === "settings" ? initTabRaw : "overview";
 
     const defaultSettings = {
       lang: "auto",
@@ -972,11 +976,11 @@
     const state = {
       lang: hostLang,
       themeOverride: initialTheme,
-      activeTab: "overview",
+      activeTab: initTab,
       period: params.get("period") || "default",
       customStart: params.get("start") || "",
       customEnd: params.get("end") || "",
-      rangeOpen: params.get("period") === "custom",
+      rangeOpen: params.get("period") === "custom" && !params.get("start"),
       metric: "ttft",
       chartType: "area",
       ttftMode: "dual",
@@ -1029,8 +1033,41 @@
     let settingsSaveId = 0;
     let settingsEpoch = 0;
     let lastWindowFetchKey = "";
+    let reloadingForToken = false;
 
     const t = () => I18N[state.lang] || I18N.zh;
+
+    function triggerStaleTokenReload() {
+      if (reloadingForToken) return true;
+      const lastRt = Number(params.get("_rt") || 0);
+      if (Number.isFinite(lastRt) && lastRt > 0 && Date.now() - lastRt < 8000) {
+        return false;
+      }
+      reloadingForToken = true;
+      clearTimeout(autoRefreshTimer);
+      autoRefreshTimer = null;
+      try {
+        const nextUrl = new URL(location.href);
+        nextUrl.searchParams.set("lang", state.lang);
+        if (state.themeOverride) nextUrl.searchParams.set("theme", state.themeOverride);
+        if (state.activeTab && state.activeTab !== "overview") nextUrl.searchParams.set("tab", state.activeTab);
+        else nextUrl.searchParams.delete("tab");
+        if (state.period) nextUrl.searchParams.set("period", state.period);
+        if (state.period === "custom" && state.customStart) nextUrl.searchParams.set("start", state.customStart);
+        else nextUrl.searchParams.delete("start");
+        if (state.period === "custom" && state.customEnd) nextUrl.searchParams.set("end", state.customEnd);
+        else nextUrl.searchParams.delete("end");
+        if (state.selectedModel) nextUrl.searchParams.set("model", state.selectedModel);
+        else nextUrl.searchParams.delete("model");
+        if (state.search.trim()) nextUrl.searchParams.set("q", state.search.trim());
+        else nextUrl.searchParams.delete("q");
+        nextUrl.searchParams.set("_rt", String(Date.now()));
+        location.replace(nextUrl.href);
+      } catch {
+        try { location.reload(); } catch {}
+      }
+      return true;
+    }
 
     function isDark() {
       if (state.themeOverride === "dark") return true;
@@ -1391,20 +1428,34 @@
         const reqUrl = `api/data?${qs.toString()}`;
         const reqInit = { cache: "no-store", headers: authHeaders() };
         let resp;
-        try {
-          resp = await fetch(reqUrl, reqInit);
-        } catch (netErr) {
-          if (seq !== fetchSeq) return;
-          const msg = String(netErr && netErr.message ? netErr.message : netErr);
-          if (/load failed|failed to fetch|networkerror|fetch failed/i.test(msg)) {
-            await new Promise((r) => setTimeout(r, 600));
-            if (seq !== fetchSeq) return;
+        const retryDelays = [600, 1200];
+        for (let attempt = 0; ; attempt++) {
+          try {
             resp = await fetch(reqUrl, reqInit);
-          } else {
+            break;
+          } catch (netErr) {
+            if (seq !== fetchSeq) return;
+            const msg = String(netErr && netErr.message ? netErr.message : netErr);
+            if (attempt < retryDelays.length && /load failed|failed to fetch|networkerror|fetch failed/i.test(msg)) {
+              await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+              if (seq !== fetchSeq) return;
+              continue;
+            }
             throw netErr;
           }
         }
         const payload = await resp.json().catch(() => ({}));
+        if (resp.status === 401 && payload?.reload_required) {
+          if (seq !== fetchSeq) return;
+          if (silent && (state.activeTab === "settings" || isEditableFocused() || searchComposing || isChartHovered || pointerDownInMount)) {
+            silentInFlight = false;
+            inFlightKind = "";
+            scheduleAutoRefresh();
+            return;
+          }
+          if (triggerStaleTokenReload()) return;
+          throw new Error(t().staleTokenError);
+        }
         if (!resp.ok) throw new Error(payload.error || `HTTP ${resp.status}`);
         if (seq !== fetchSeq) return;
         const nextDataFp = computeDataFingerprint(payload);
@@ -1606,12 +1657,28 @@
           queuedNeedsReload = false;
 
           const body = isReset ? { reset: true } : patchToSend;
-          const resp = await fetch("api/settings", {
+          const postInit = {
             method: "POST",
             headers: authHeaders({ "Content-Type": "application/json; charset=utf-8" }),
             body: JSON.stringify(body),
-          });
+          };
+          let resp;
+          try {
+            resp = await fetch("api/settings", postInit);
+          } catch (netErr) {
+            const msg = String(netErr && netErr.message ? netErr.message : netErr);
+            if (/load failed|failed to fetch|networkerror|fetch failed/i.test(msg)) {
+              await new Promise((r) => setTimeout(r, 600));
+              resp = await fetch("api/settings", postInit);
+            } else {
+              throw netErr;
+            }
+          }
           const saved = await resp.json().catch(() => ({}));
+          if (resp.status === 401 && saved?.reload_required) {
+            if (triggerStaleTokenReload()) return;
+            throw new Error(t().staleTokenError);
+          }
           if (!resp.ok) throw new Error(saved.error || `HTTP ${resp.status}`);
 
           if (stepNeedsReload) confirmedNeedsReload = true;

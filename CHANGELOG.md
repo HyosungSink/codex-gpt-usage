@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.5] - 2026-12-24
+
+### Improved
+- **热重载 / 插件宿主重启自动无感恢复（[`service.mjs`](service.mjs) / [`ui/app.js`](ui/app.js)）**：
+  - 当 Magpie 热重载插件或重启插件宿主导致本地服务生成新 `pageToken` 时，[service.mjs](service.mjs) 对携带过期 48 位十六进制 `X-Page-Token` 的合法来源请求（沙箱 `Origin: null`、同源反代或回环同源）立即短路返回 `401 {"error":"stale_page_token","reload_required":true}`（不查询数据、不降级安全边界、不放行跨站或非法 Token）；
+  - [ui/app.js](ui/app.js) 收到 `reload_required` 后自动保留当前标签页（`tab`）、周期、自定义日期、模型与搜索词并执行 `location.replace()` 无感重载获取新 Token，同时内置基于 URL `_rt` 参数的 8 秒防循环守卫（兼容无 `sessionStorage` 的 `sandbox="allow-scripts"` iframe）并将瞬时网络重试窗口扩展至覆盖完整热重载周期。
+
 ## [1.3.4] - 2026-12-24
 
 ### Fixed (Round 5 Full-Stack Audit — 32 Findings Resolved)

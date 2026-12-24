@@ -974,6 +974,7 @@ export async function startServer({ port = 3499 } = {}) {
     const cand = Buffer.from(raw, "utf8");
     return cand.length === pageTokenBuf.length && timingSafeEqual(cand, pageTokenBuf);
   };
+  const STALE_TOKEN_RE = /^[0-9a-f]{48}$/;
   const isAllowedOrigin = (origin) => {
     if (typeof origin !== "string" || !origin) return false;
     if (
@@ -1028,8 +1029,10 @@ export async function startServer({ port = 3499 } = {}) {
       const isLoopbackOrigin = isAllowedOrigin(rawOrigin);
       const isForwardedOrigin = Boolean(forwardedOrigin && rawOrigin === forwardedOrigin);
       const isNullOrigin = rawOrigin === "null";
+      const rawPageToken = typeof req.headers["x-page-token"] === "string" ? req.headers["x-page-token"] : "";
       const tokenOk = hasValidPageToken(req);
       const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+      const disallowedFetchSite = Boolean(fetchSite && fetchSite !== "same-origin" && fetchSite !== "none");
       // Magpie desktop & web mount plugin pages in <iframe sandbox="allow-scripts"> (opaque Origin: null)
       // or via same-origin reverse proxy (X-Forwarded-Proto/Host + X-Page-Token).
       const reqOrigin = isLoopbackOrigin
@@ -1070,6 +1073,21 @@ export async function startServer({ port = 3499 } = {}) {
         return;
       }
 
+      // If an already-open plugin iframe/tab sends an expired 48-hex pageToken after a hot-reload or plugin-host restart,
+      // short-circuit with 401 reload_required (no data exposed, no settings mutated) so the UI can cleanly auto-reload.
+      if (
+        (url.pathname === "/api/data" || url.pathname === "/api/settings") &&
+        !tokenOk &&
+        STALE_TOKEN_RE.test(rawPageToken) &&
+        (isNullOrigin || (!disallowedFetchSite && (!rawOrigin || isLoopbackOrigin || isForwardedOrigin)))
+      ) {
+        const staleCorsOrigin = isNullOrigin
+          ? "null"
+          : (isLoopbackOrigin || isForwardedOrigin ? rawOrigin : "");
+        sendJson(res, 401, { error: "stale_page_token", reload_required: true }, staleCorsOrigin, headOnly);
+        return;
+      }
+
       if (url.pathname === "/api/settings") {
         if (method === "GET" || method === "HEAD") {
           try {
@@ -1081,7 +1099,6 @@ export async function startServer({ port = 3499 } = {}) {
           return;
         }
         if (method === "POST") {
-          const disallowedFetchSite = Boolean(fetchSite && fetchSite !== "same-origin" && fetchSite !== "none");
           // Plain-HTTP LAN `magpie web` omits Sec-Fetch-Site (non-secure context); enforce 192-bit X-Page-Token,
           // reject cross-site/same-site fetch metadata, and fail closed whenever forwarded headers were present (valid or malformed).
           const sameOriginTokenAuth = Boolean(tokenOk && !disallowedFetchSite && !forwardedInfo.hasForwardedHeaders);
