@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.2] - 2026-12-24
+
+### Fixed
+- **修复概览图表因 `decoded` 变量名笔误抛 `ReferenceError` 导致画布一片空白（[`ui/app.js`](ui/app.js)）**：
+  - 将 `drawChart()` 中 `idleThresholdMs` 计算处误写的 `decoded.bucketed` 修正为局部变量 `dec.bucketed`，修复图表面板渲染中断与右上角样本数徽章未更新的问题；
+  - 在 [`tests/test_codex_usage.py`](tests/test_codex_usage.py) 补充 `drawChart()` 端到端 VM 渲染回归测试（覆盖分桶 `bucketed: true`、单模型筛选、`active/time` 双横轴及 `area/bar` 双形态），防止同类运行时未定义变量漏测。
+
 ## [1.4.1] - 2026-12-24
 
 ### Performance

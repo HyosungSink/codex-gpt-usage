@@ -2805,7 +2805,7 @@ console.log("R5_ALL_OK");
                 self._restore_env(old_env)
         # Verify bucket-aware idleThresholdMs in ui/app.js (v1.3.11) and 32-week heatmap (v1.3.12)
         app_src = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("decoded.bucketed", app_src)
+        self.assertIn("dec.bucketed", app_src)
         self.assertIn("(rawSpanMs / 1200) * 3.0", app_src)
         self.assertIn("近 32 周活跃", app_src)
         self.assertIn("32W Activity", app_src)
@@ -3065,6 +3065,191 @@ console.log("R5_ALL_OK");
             r_tot, r_models = module._aggregate_records(expected_recs)
             self.assertEqual(s_tot, r_tot)
             self.assertEqual(s_models, r_models)
+
+    def test_v142_draw_chart_e2e_vm_smoke_all_modes(self) -> None:
+        """Regression for v1.4.2: execute real drawChart() end-to-end in Node vm across bucketed/selectedModel/modes."""
+        draw_js = r"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const src = fs.readFileSync("./ui/app.js", "utf8");
+const hook = '      globalThis.__DRAW_TEST__ = { state, drawChart };\n';
+assert.ok(src.includes('    function drawChart() {'), "drawChart marker missing");
+const instrumented = src.replace(
+  '    function drawChart() {',
+  hook + '    function drawChart() {'
+);
+
+let canvasDrawOps = 0;
+function makeCanvasCtx() {
+  const grad = { addColorStop() {} };
+  return {
+    setTransform() {}, clearRect() {}, save() {}, restore() {},
+    beginPath() {}, closePath() {}, clip() {}, rect() {},
+    moveTo() { canvasDrawOps++; }, lineTo() { canvasDrawOps++; },
+    bezierCurveTo() { canvasDrawOps++; }, arc() { canvasDrawOps++; },
+    fill() { canvasDrawOps++; }, stroke() { canvasDrawOps++; },
+    fillRect() { canvasDrawOps++; }, strokeRect() { canvasDrawOps++; },
+    setLineDash() {}, fillText() { canvasDrawOps++; },
+    measureText(s) { return { width: String(s || "").length * 6 }; },
+    createLinearGradient() { return grad; },
+    font: "", fillStyle: "", strokeStyle: "", lineWidth: 1,
+    textAlign: "left", textBaseline: "top", lineJoin: "round", lineCap: "round",
+  };
+}
+function makeEl(tag = "div") {
+  const el = {
+    tagName: tag.toUpperCase(),
+    id: "", className: "", style: {}, innerHTML: "", textContent: "",
+    width: 0, height: 0, dataset: {}, children: [],
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+    appendChild(c) { this.children.push(c); return c; },
+    addEventListener() {}, removeEventListener() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 720, height: 320 }; },
+    getContext() { return makeCanvasCtx(); },
+    querySelector(sel) {
+      if (sel === "#chart-stage") return stageEl;
+      if (sel === "#chart-meta-pill") return pillEl;
+      if (sel === "#c-base") return baseCanvasEl;
+      if (sel === "#c-over") return overCanvasEl;
+      if (sel === "canvas") return baseCanvasEl;
+      return null;
+    },
+    querySelectorAll() { return []; },
+    contains() { return false; },
+  };
+  return el;
+}
+const baseCanvasEl = makeEl("canvas");
+const overCanvasEl = makeEl("canvas");
+const stageEl = makeEl("div");
+const pillEl = makeEl("span");
+const mountEl = makeEl("div");
+mountEl.id = "app";
+
+const doc = {
+  readyState: "complete",
+  hidden: false,
+  title: "",
+  activeElement: null,
+  documentElement: {
+    dataset: {},
+    setAttribute() {},
+    removeAttribute() {},
+    style: {},
+  },
+  body: makeEl("body"),
+  getElementById(id) { return id === "app" ? mountEl : null; },
+  createElement(tag) { return makeEl(tag); },
+  addEventListener() {},
+  removeEventListener() {},
+  getSelection() { return null; },
+};
+
+const win = {
+  devicePixelRatio: 2,
+  scrollY: 0,
+  scrollTo() {},
+  addEventListener() {},
+  removeEventListener() {},
+  getComputedStyle() { return { getPropertyValue() { return ""; } }; },
+  matchMedia() { return { matches: false, addEventListener() {}, removeEventListener() {} }; },
+  history: { replaceState() {} },
+};
+
+const ctx = vm.createContext({
+  document: doc,
+  window: win,
+  getComputedStyle: win.getComputedStyle,
+  navigator: { language: "zh-CN" },
+  location: { search: "", href: "http://127.0.0.1:3499/", pathname: "/" },
+  URL,
+  URLSearchParams,
+  Float64Array,
+  Int32Array,
+  Uint32Array,
+  Map,
+  Set,
+  Math,
+  Date,
+  Number,
+  String,
+  Array,
+  Object,
+  JSON,
+  Promise,
+  setTimeout: () => 1,
+  clearTimeout() {},
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame() {},
+  performance: { now: () => 0 },
+  fetch: () => new Promise(() => {}),
+  ResizeObserver: class { observe() {} disconnect() {} },
+});
+
+vm.runInContext(instrumented, ctx);
+const { state, drawChart } = ctx.__DRAW_TEST__;
+assert.ok(typeof drawChart === "function", "drawChart not exposed");
+
+state.data = {
+  period: "all",
+  totals: { requests: 6737, tokens: 736321025, cost: 332.85, avg_ttft_ms: 1200, avg_speed: 48 },
+  models: [
+    { model: "gpt-5-codex", requests: 6737, tokens: 736321025, cost: 332.85, avg_ttft_ms: 1200, avg_speed: 48 },
+    { model: "gpt-6.3-astra", requests: 120, tokens: 9000000, cost: 12.5, avg_ttft_ms: 900, avg_speed: 55 },
+  ],
+  series: {
+    mode: "per_request",
+    bucketed: true,
+    raw_count: 6857,
+    models: ["gpt-5-codex", "gpt-6.3-astra"],
+    t0: 1777800000000,
+    count: 4,
+    dt: [0, 3600000, 86400000, 14400000],
+    m: [0, 1, 0, 1],
+    tok: [705834054, 4500000, 30486971, 4500000],
+    cost: [32240290, 625000, 1044677, 625000],
+    tf: [1200, 900, 1100, 850],
+    ta: [1800, 1200, 1600, 1100],
+    th: [500, 300, 400, 250],
+    dur: [6000, 4000, 5200, 3800],
+    sp: [48, 55, 51, 56],
+    ch: [9500, 9800, 9400, 9900],
+    rc: [6097, 60, 640, 60],
+  },
+};
+
+const combos = [
+  { metric: "cost", additiveMode: "cumulative", xScale: "active", chartType: "area", selectedModel: "gpt-5-codex" },
+  { metric: "cost", additiveMode: "per_call", xScale: "time", chartType: "bar", selectedModel: null },
+  { metric: "tokens", additiveMode: "cumulative", xScale: "active", chartType: "area", selectedModel: null },
+  { metric: "ttft", ttftMode: "dual", xScale: "active", chartType: "area", selectedModel: "gpt-5-codex" },
+  { metric: "speed", xScale: "active", chartType: "area", selectedModel: null },
+  { metric: "cache_hit", xScale: "time", chartType: "area", selectedModel: null },
+  { metric: "requests", xScale: "active", chartType: "bar", selectedModel: null },
+];
+for (const c of combos) {
+  canvasDrawOps = 0;
+  stageEl.children = [];
+  pillEl.innerHTML = "";
+  Object.assign(state, c);
+  drawChart();
+  assert.ok(canvasDrawOps > 10, `Expected canvas drawing ops for ${JSON.stringify(c)}, got ${canvasDrawOps}`);
+  assert.ok(pillEl.innerHTML.includes("个样本"), `Expected updated sample pill for ${JSON.stringify(c)}, got ${pillEl.innerHTML}`);
+}
+console.log("DRAW_CHART_E2E_OK");
+"""
+        res = subprocess.run(
+            ["node", "--input-type=module", "-e", draw_js],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, f"drawChart VM test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        self.assertIn("DRAW_CHART_E2E_OK", res.stdout)
 
 
 if __name__ == "__main__":
