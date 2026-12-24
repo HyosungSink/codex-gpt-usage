@@ -2662,6 +2662,148 @@ console.log("R5_ALL_OK");
             recs3, _q3, _tail3 = module._parse_rollout_file_incremental(p, tail2)
             self.assertEqual([r["response_id"] for r in recs3], ["r_alt_only"])
 
+    def test_v1310_fork_resumed_abort_and_cross_session_dedup(self) -> None:
+        """Verify forked/resumed inherited token_count skipping, mid-reasoning abort rollback, cross-session no-rid dedup, and selective PARSER_REV migration."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            old_env, codex_home = self._env_sandbox(tmp)
+            try:
+                sess_dir = codex_home / "sessions" / "2026" / "12" / "24"
+                sess_dir.mkdir(parents=True, exist_ok=True)
+                now_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - 60_000
+
+                # 1) Blank aborted fork (forked_from_id + inherited token_count, zero assistant output) -> 0 records
+                f_blank_fork = sess_dir / "rollout-2026-12-24T10-00-00-fork-blank.jsonl"
+                f_blank_fork.write_text("\n".join(json.dumps(x) for x in [
+                    {"timestamp": _iso_ms(now_ms), "type": "session_meta", "payload": {"id": "fork-blank", "forked_from_id": "parent-001"}},
+                    {"timestamp": _iso_ms(now_ms + 100), "type": "event_msg", "payload": {"type": "task_started"}},
+                    {"timestamp": _iso_ms(now_ms + 200), "type": "turn_context", "payload": {"model": "gpt-6.2-sol"}},
+                    {"timestamp": _iso_ms(now_ms + 300), "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "id": "u1"}}},
+                    {"timestamp": _iso_ms(now_ms + 900), "type": "event_msg", "payload": {"type": "token_count", "info": {
+                        "total_token_usage": {"input_tokens": 12000000, "cached_input_tokens": 11500000, "output_tokens": 288510, "reasoning_output_tokens": 120000, "total_tokens": 12288510},
+                        "last_token_usage": {"input_tokens": 232692, "cached_input_tokens": 230978, "output_tokens": 1176, "reasoning_output_tokens": 669, "total_tokens": 233868},
+                    }}},
+                    {"timestamp": _iso_ms(now_ms + 905), "type": "event_msg", "payload": {"type": "turn_aborted"}},
+                ]) + "\n", encoding="utf-8")
+                recs_bf, _ = module.parse_rollout_file(f_blank_fork)
+                self.assertEqual(recs_bf, [], "Blank aborted fork must emit 0 records")
+
+                # 2) Fork from 1-turn parent (tot == last, zero assistant activity) followed by a genuine new legacy turn -> ONLY the 1 new turn
+                f_fork_cont = sess_dir / "rollout-2026-12-24T10-01-00-fork-cont.jsonl"
+                f_fork_cont.write_text("\n".join(json.dumps(x) for x in [
+                    {"timestamp": _iso_ms(now_ms + 1000), "type": "session_meta", "payload": {"id": "fork-cont", "forked_from_id": "parent-1turn"}},
+                    {"timestamp": _iso_ms(now_ms + 1100), "type": "turn_context", "payload": {"model": "gpt-6.2-sol"}},
+                    # Inherited snapshot from 1-turn parent (tot == last, no assistant activity)
+                    {"timestamp": _iso_ms(now_ms + 1200), "type": "event_msg", "payload": {"type": "token_count", "info": {
+                        "total_token_usage": {"input_tokens": 50000, "cached_input_tokens": 40000, "output_tokens": 500, "reasoning_output_tokens": 100, "total_tokens": 50500},
+                        "last_token_usage": {"input_tokens": 50000, "cached_input_tokens": 40000, "output_tokens": 500, "reasoning_output_tokens": 100, "total_tokens": 50500},
+                    }}},
+                    # Real new turn in the fork
+                    {"timestamp": _iso_ms(now_ms + 2000), "type": "event_msg", "payload": {"type": "task_started"}},
+                    {"timestamp": _iso_ms(now_ms + 3000), "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "m_new"}},
+                    {"timestamp": _iso_ms(now_ms + 3500), "type": "event_msg", "payload": {"type": "token_count", "info": {
+                        "total_token_usage": {"input_tokens": 102000, "cached_input_tokens": 90000, "output_tokens": 1100, "reasoning_output_tokens": 300, "total_tokens": 103100},
+                        "last_token_usage": {"input_tokens": 52000, "cached_input_tokens": 50000, "output_tokens": 600, "reasoning_output_tokens": 200, "total_tokens": 52600},
+                    }}},
+                ]) + "\n", encoding="utf-8")
+                recs_fc, _ = module.parse_rollout_file(f_fork_cont)
+                self.assertEqual(len(recs_fc), 1)
+                self.assertEqual(recs_fc[0]["input_total"], 52000)
+                self.assertEqual(recs_fc[0]["output"], 600)
+
+                # 3) Resumed/rotated segment (no forked_from_id, tot > last) aborted mid-Reasoning -> 0 records,
+                #    including incremental tail resume split between token_count and turn_aborted!
+                f_resumed = sess_dir / "rollout-2026-12-24T10-02-00-orig_seg2.jsonl"
+                resumed_part1 = [
+                    {"timestamp": _iso_ms(now_ms + 4000), "type": "session_meta", "payload": {"id": "orig-sess"}},
+                    {"timestamp": _iso_ms(now_ms + 4100), "type": "turn_context", "payload": {"model": "gpt-6-sol"}},
+                    {"timestamp": _iso_ms(now_ms + 4200), "type": "event_msg", "payload": {"type": "task_started"}},
+                    {"timestamp": _iso_ms(now_ms + 5000), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": now_ms + 4500, "completed_at_ms": now_ms + 5000, "item": {"type": "Reasoning", "id": "rs_mid"}}},
+                    {"timestamp": _iso_ms(now_ms + 5100), "type": "response_item", "payload": {"type": "reasoning", "id": "rs_mid"}},
+                    {"timestamp": _iso_ms(now_ms + 5200), "type": "event_msg", "payload": {"type": "token_count", "info": {
+                        "total_token_usage": {"input_tokens": 3500000, "cached_input_tokens": 3400000, "output_tokens": 88088, "reasoning_output_tokens": 40000, "total_tokens": 3588088},
+                        "last_token_usage": {"input_tokens": 147259, "cached_input_tokens": 141568, "output_tokens": 1861, "reasoning_output_tokens": 1287, "total_tokens": 149120},
+                    }}},
+                    # Codex sometimes injects a role=user interruption message 3ms before turn_aborted
+                    {"timestamp": _iso_ms(now_ms + 5203), "type": "response_item", "payload": {"type": "message", "role": "user"}},
+                ]
+                resumed_part2 = [
+                    {"timestamp": _iso_ms(now_ms + 5206), "type": "event_msg", "payload": {"type": "turn_aborted"}},
+                ]
+                f_resumed.write_text("\n".join(json.dumps(x) for x in resumed_part1) + "\n", encoding="utf-8")
+                recs_r1, _, tail_r1 = module._parse_rollout_file_incremental(f_resumed, None)
+                self.assertEqual(len(recs_r1), 1, "Before turn_aborted arrives, reasoning-only turn is tentatively preserved")
+                with f_resumed.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(resumed_part2[0]) + "\n")
+                recs_r2, _, _ = module._parse_rollout_file_incremental(f_resumed, tail_r1)
+                self.assertEqual(recs_r2, [], "turn_aborted within 5s must roll back inherited mid-reasoning snapshot")
+                recs_r_full, _ = module.parse_rollout_file(f_resumed)
+                self.assertEqual(recs_r_full, [])
+
+                # 4) Genuine first legacy turn in a forked session (assistant message before token_count) MUST be kept!
+                f_fork_real = sess_dir / "rollout-2026-12-24T10-03-00-fork-real.jsonl"
+                f_fork_real.write_text("\n".join(json.dumps(x) for x in [
+                    {"timestamp": _iso_ms(now_ms + 6000), "type": "session_meta", "payload": {"id": "fork-real", "forked_from_id": "parent-002"}},
+                    {"timestamp": _iso_ms(now_ms + 6100), "type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                    {"timestamp": _iso_ms(now_ms + 6200), "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "m_real"}},
+                    {"timestamp": _iso_ms(now_ms + 6500), "type": "event_msg", "payload": {"type": "token_count", "info": {
+                        "total_token_usage": {"input_tokens": 500000, "cached_input_tokens": 450000, "output_tokens": 2000, "reasoning_output_tokens": 500, "total_tokens": 502000},
+                        "last_token_usage": {"input_tokens": 60000, "cached_input_tokens": 55000, "output_tokens": 400, "reasoning_output_tokens": 100, "total_tokens": 60400},
+                    }}},
+                ]) + "\n", encoding="utf-8")
+                recs_fr, _ = module.parse_rollout_file(f_fork_real)
+                self.assertEqual(len(recs_fr), 1)
+                self.assertEqual(recs_fr[0]["input_total"], 60000)
+
+                # 5) Cross-session deduplication for copied legacy token_count records (different session_ids, empty response_id)
+                f_copy = sess_dir / "rollout-2026-12-24T10-03-01-fork-real-copy.jsonl"
+                f_copy.write_text("\n".join(json.dumps(x) for x in [
+                    {"timestamp": _iso_ms(now_ms + 6000), "type": "session_meta", "payload": {"id": "fork-real-different-sid"}},
+                    {"timestamp": _iso_ms(now_ms + 6100), "type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                    {"timestamp": _iso_ms(now_ms + 6200), "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "m_real"}},
+                    {"timestamp": _iso_ms(now_ms + 6500), "type": "event_msg", "payload": {"type": "token_count", "info": {
+                        "total_token_usage": {"input_tokens": 60000, "cached_input_tokens": 55000, "output_tokens": 400, "reasoning_output_tokens": 100, "total_tokens": 60400},
+                        "last_token_usage": {"input_tokens": 60000, "cached_input_tokens": 55000, "output_tokens": 400, "reasoning_output_tokens": 100, "total_tokens": 60400},
+                    }}},
+                ]) + "\n", encoding="utf-8")
+
+                # 6) Selective PARSER_REV migration: pre-v1.3.10 cache holding a stale blank-fork entry MUST re-parse it
+                #    while preserving modern response_id entries untouched
+                cache_dir = tmp / "cache"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                st_bf = f_blank_fork.stat()
+                stale_rec = module._make_raw_record(
+                    thread_id="fork-blank", step=1, ts_ms=now_ms + 900, response_id="",
+                    model="gpt-6.2-sol", effort="", service_tier="", originator="Codex",
+                    inp=232692, cr=230978, cw=0, out_t=1176, reas_t=669,
+                    prev_boundary_ms=None, prev_boundary_kind="", first_item_ms=None, first_item_type="",
+                    first_msg_ms=None, reasoning_ms=0, last_item_done_ms=None,
+                    has_tool_call=False, has_message=False, item_ids=[],
+                )
+                (cache_dir / f"rollout-cache-v{module.CACHE_VERSION}.json").write_text(json.dumps({
+                    "version": module.CACHE_VERSION,
+                    "files": {
+                        "sessions/2026/12/24/rollout-2026-12-24T10-00-00-fork-blank.jsonl": {
+                            "sig": f"{st_bf.st_size}:{st_bf.st_mtime_ns}",
+                            "records": [stale_rec],
+                            "quotas": {},
+                        },
+                    },
+                }), encoding="utf-8")
+
+                store = module.CodexUsageStore()
+                rep = store.query_report(period="all", limit=50)
+                # Expected unique records: 1 from fork-cont (52000) + 1 deduped from fork-real / fork-real-copy (60000) = 2!
+                self.assertEqual(rep["totals"]["requests"], 2)
+                inputs = sorted(r["input_total"] for r in rep["requests"])
+                self.assertEqual(inputs, [52000, 60000])
+                # Persisted cache should now carry parser_rev == PARSER_REV
+                store.stop()
+                saved_cache = json.loads((cache_dir / f"rollout-cache-v{module.CACHE_VERSION}.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved_cache.get("parser_rev"), module.PARSER_REV)
+            finally:
+                self._restore_env(old_env)
+
 
 if __name__ == "__main__":
     unittest.main()

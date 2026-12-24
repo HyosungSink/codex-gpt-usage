@@ -45,6 +45,7 @@ from typing import Any, Iterator
 from urllib.parse import quote as url_quote
 
 CACHE_VERSION = 3
+PARSER_REV = 2
 SERIES_BUCKET_THRESHOLD = 4000
 SERIES_TARGET_TIME_SLOTS = 1200
 SQLITE_MAX_ROWS_PER_SCAN = 30000
@@ -2062,6 +2063,7 @@ def _parse_rollout_bytes_iter(
             "seen_reasoning_iids": set(),
             "has_tool_call": False,
             "has_message": False,
+            "has_reasoning": False,
             "last_item_done_ms": None,
         }
 
@@ -2081,6 +2083,8 @@ def _parse_rollout_bytes_iter(
         tc_step_seq: int = resume_state["tc_step_seq"]
         tc_prev_total_tokens: int = resume_state["tc_prev_total_tokens"]
         tc_prev_totals: dict[str, int] | None = resume_state["tc_prev_totals"]
+        is_forked: bool = bool(resume_state.get("is_forked", False))
+        tc_first_abort_candidate_ts: int | None = resume_state.get("tc_first_abort_candidate_ts")
     else:
         tur_records = []
         tc_records = []
@@ -2097,6 +2101,8 @@ def _parse_rollout_bytes_iter(
         tc_step_seq = 0
         tc_prev_total_tokens = 0
         tc_prev_totals = None
+        is_forked = False
+        tc_first_abort_candidate_ts = None
 
     def _reset_turn_items(acc: dict[str, Any]) -> None:
         acc["item_ids"] = []
@@ -2107,6 +2113,7 @@ def _parse_rollout_bytes_iter(
         acc["seen_reasoning_iids"] = set()
         acc["has_tool_call"] = False
         acc["has_message"] = False
+        acc["has_reasoning"] = False
         acc["last_item_done_ms"] = None
 
     def _set_boundary(ms: int | None, kind: str, *, clear_items: bool = True) -> None:
@@ -2143,10 +2150,12 @@ def _parse_rollout_bytes_iter(
         _reset_turn_items(acc)
 
     def _handle_response_item_fields(ts_ms: int | None, ptype_s: str, role: str, iid: str) -> None:
+        nonlocal tc_first_abort_candidate_ts
         if ptype_s == "message":
             if role == "user":
                 _set_boundary(ts_ms, "user_msg", clear_items=True)
             elif role == "assistant":
+                tc_first_abort_candidate_ts = None
                 for acc in (tur_acc, tc_acc):
                     acc["has_message"] = True
                     if iid:
@@ -2155,11 +2164,13 @@ def _parse_rollout_bytes_iter(
                         acc["last_item_done_ms"] = ts_ms
         elif ptype_s == "reasoning":
             for acc in (tur_acc, tc_acc):
+                acc["has_reasoning"] = True
                 if iid:
                     acc["item_ids"].append(iid)
                 if ts_ms is not None:
                     acc["last_item_done_ms"] = ts_ms
         elif ptype_s.endswith("_call"):
+            tc_first_abort_candidate_ts = None
             for acc in (tur_acc, tc_acc):
                 acc["has_tool_call"] = True
                 if iid:
@@ -2176,16 +2187,22 @@ def _parse_rollout_bytes_iter(
         s_i: int | None,
         c_i: int | None,
     ) -> None:
+        nonlocal tc_first_abort_candidate_ts
         if itype == "UserMessage":
+            tc_first_abort_candidate_ts = None
             b_ms = c_i if (c_i is not None and c_i > 0) else ts_ms
             _set_boundary(b_ms, "user_msg", clear_items=True)
         elif itype in ("Reasoning", "AgentMessage", "Message"):
             norm_it = "reasoning" if itype == "Reasoning" else "message"
+            if norm_it == "message":
+                tc_first_abort_candidate_ts = None
             for acc in (tur_acc, tc_acc):
                 if iid:
                     acc["item_ids"].append(iid)
                 if norm_it == "message":
                     acc["has_message"] = True
+                else:
+                    acc["has_reasoning"] = True
                 if s_i is not None and s_i > 0:
                     if acc["first_item_ms"] is None or s_i < acc["first_item_ms"]:
                         acc["first_item_ms"] = s_i
@@ -2284,7 +2301,7 @@ def _parse_rollout_bytes_iter(
                 mp = _RE_PTYPE_B.search(head)
                 if mp is not None:
                     pt_b = mp.group(1)
-                    if pt_b not in (b"item_completed", b"token_count", b"task_started", b"thread_settings_applied"):
+                    if pt_b not in (b"item_completed", b"token_count", b"task_started", b"thread_settings_applied", b"turn_aborted"):
                         continue
                     if pt_b == b"item_completed" and (ln_len > 8192 or is_overflow):
                         ts_fast = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
@@ -2338,6 +2355,8 @@ def _parse_rollout_bytes_iter(
             sid = _clean_str(payload.get("id") or payload.get("session_id") or "", 96).strip()
             if sid:
                 thread_id = sid
+            if _clean_str(payload.get("forked_from_id") or "", 96).strip():
+                is_forked = True
             orig = _clean_str(payload.get("originator") or "", 64).strip()
             if orig:
                 originator = orig
@@ -2371,6 +2390,7 @@ def _parse_rollout_bytes_iter(
             continue
 
         if ev_type == "event_msg" and ptype == "task_started":
+            tc_first_abort_candidate_ts = None
             sa = _safe_float(payload.get("started_at"), -1.0)
             if sa > 1e12:
                 b_ms = int(round(sa))
@@ -2379,6 +2399,21 @@ def _parse_rollout_bytes_iter(
             else:
                 b_ms = ts_ms
             _set_boundary(b_ms, "task_started", clear_items=True)
+            continue
+
+        if ev_type == "event_msg" and ptype == "turn_aborted":
+            # On abort during turn 1 of a forked/resumed rollout (e.g. mid-reasoning), Codex flushes
+            # the inherited parent/prior-segment token_count right before turn_aborted. Pop that stale
+            # first record while keeping tc_prev_total_tokens/tc_prev_totals baselined for later turns.
+            if (
+                tc_first_abort_candidate_ts is not None
+                and len(tc_records) == 1
+                and ts_ms is not None
+                and 0 <= (ts_ms - tc_first_abort_candidate_ts) <= 5_000
+            ):
+                tc_records.pop()
+                tc_step_seq = max(0, tc_step_seq - 1)
+            tc_first_abort_candidate_ts = None
             continue
 
         if ev_type == "response_item":
@@ -2422,9 +2457,34 @@ def _parse_rollout_bytes_iter(
                 tot_u = info.get("total_token_usage")
                 last_u = info.get("last_token_usage")
                 tot_tok = _safe_int(tot_u.get("total_tokens"), 0) if isinstance(tot_u, dict) else 0
+                last_tok = 0
+                if isinstance(last_u, dict):
+                    last_tok = _safe_int(last_u.get("total_tokens"), 0)
+                    if last_tok <= 0:
+                        last_tok = _safe_int(last_u.get("input_tokens"), 0) + _safe_int(last_u.get("output_tokens"), 0)
                 if tot_tok > 0 and tot_tok < tc_prev_total_tokens:
                     tc_prev_total_tokens = 0
                     tc_prev_totals = None
+
+                is_first_tc = (tc_prev_total_tokens == 0 and not tc_records)
+                is_inherited_tc = is_forked or (tot_tok > last_tok > 0)
+                has_any_asst = bool(tc_acc["has_message"] or tc_acc["has_tool_call"] or tc_acc["has_reasoning"])
+                has_completed_asst = bool(tc_acc["has_message"] or tc_acc["has_tool_call"])
+
+                # Forked or resumed/rotated rollouts inherit the parent/prior segment's cumulative
+                # token_count. If the very first token_count arrives with zero assistant activity in
+                # this file, baseline cumulative totals without emitting a duplicate turn record.
+                if is_first_tc and is_inherited_tc and tot_tok > 0 and not has_any_asst:
+                    tc_prev_total_tokens = tot_tok
+                    if isinstance(tot_u, dict):
+                        tc_prev_totals = {
+                            "in": _safe_int(tot_u.get("input_tokens"), 0),
+                            "cr": _safe_int(tot_u.get("cached_input_tokens"), 0),
+                            "cw": _safe_int(tot_u.get("cache_write_input_tokens"), 0),
+                            "out": _safe_int(tot_u.get("output_tokens"), 0),
+                            "reas": _safe_int(tot_u.get("reasoning_output_tokens"), 0),
+                        }
+                    continue
 
                 inp = cr = cw = out_t = reas_t = 0
                 emit_tc = False
@@ -2492,6 +2552,10 @@ def _parse_rollout_bytes_iter(
                             item_ids=list(dict.fromkeys(tc_acc["item_ids"])),
                         )
                     )
+                    if is_first_tc and is_inherited_tc and not has_completed_asst:
+                        tc_first_abort_candidate_ts = ts_ms
+                    else:
+                        tc_first_abort_candidate_ts = None
                     _consume_turn_end(tc_acc, ts_ms)
             continue
 
@@ -2563,6 +2627,8 @@ def _parse_rollout_bytes_iter(
         resume_state["tc_step_seq"] = tc_step_seq
         resume_state["tc_prev_total_tokens"] = tc_prev_total_tokens
         resume_state["tc_prev_totals"] = tc_prev_totals
+        resume_state["is_forked"] = is_forked
+        resume_state["tc_first_abort_candidate_ts"] = tc_first_abort_candidate_ts
     return (tur_records if tur_records else tc_records), quotas_by_id
 
 
@@ -3245,6 +3311,7 @@ class ZstRolloutCache:
         loaded_failed: dict[str, str] = {}
         if not isinstance(raw, dict) or raw.get("version") != CACHE_VERSION or not isinstance(raw.get("files"), dict):
             return loaded, loaded_failed
+        shard_rev = _safe_int(raw.get("parser_rev"), 1)
         raw_month = _clean_str(raw.get("month") or sp.name[:-8], 16)
         if not _RE_VALID_SHARD_MONTH.match(raw_month):
             raw_month = _zst_shard_month(sp.name)
@@ -3263,6 +3330,10 @@ class ZstRolloutCache:
                 if not isinstance(recs, list) or not all(_is_valid_cached_raw_record(r) for r in recs):
                     continue
                 rows = _pack_raw_records(recs)
+            # Selective migration (v1.3.10): re-parse only older cached legacy token_count files
+            # (empty response_id) without invalidating modern token_usage_record .zst shards.
+            if shard_rev < PARSER_REV and rows and not rows[0][3]:
+                continue
             quotas = ent.get("quotas")
             if not isinstance(quotas, dict):
                 quotas = {}
@@ -3398,6 +3469,7 @@ class ZstRolloutCache:
                     if shard_files or shard_failed:
                         payload = {
                             "version": CACHE_VERSION,
+                            "parser_rev": PARSER_REV,
                             "month": month,
                             "files": shard_files,
                             "failed": shard_failed,
@@ -3785,6 +3857,27 @@ class ZstRolloutCache:
         return status
 
 
+def _no_rid_fp_enriched(rec: dict[str, Any]) -> tuple[int, str, int, int, int, int]:
+    """Session-agnostic deduplication fingerprint for legacy token_count records without response_id."""
+    return (
+        rec["ts_ms"],
+        rec["model"],
+        rec["input_total"],
+        rec["cache_read"],
+        rec["output"],
+        rec["reasoning_tokens"],
+    )
+
+
+def _no_rid_fp_raw(raw: dict[str, Any]) -> tuple[int, str, int, int, int, int]:
+    inp = max(0, _safe_int(raw.get("input_total"), 0))
+    cr = max(0, min(inp, _safe_int(raw.get("cache_read"), 0)))
+    out_t = max(0, _safe_int(raw.get("output"), 0))
+    reas_t = max(0, min(out_t, _safe_int(raw.get("reasoning_tokens"), 0)))
+    model = _clean_str(raw.get("model") or "unknown", 128)
+    return (_safe_int(raw.get("ts_ms"), 0), model, inp, cr, out_t, reas_t)
+
+
 class CodexUsageStore:
     """Incremental file-cached read-only store for Codex sessions (.jsonl + .jsonl.zst) + WAL-safe logs_<N>.sqlite."""
 
@@ -3802,7 +3895,7 @@ class CodexUsageStore:
         self._hist_enriched: list[dict[str, Any]] = []
         self._hist_ts_list: list[int] = []
         self._hist_rid_set: set[str] = set()
-        self._hist_fp_set: set[tuple[str, int, int, int]] = set()
+        self._hist_fp_set: set[tuple[int, str, int, int, int, int]] = set()
         self._hist_agg: tuple[dict[str, _AggBucket], list[int], int] | None = None
         self._hist_by_day: dict[str, list[Any]] | None = None
         self._hist_series_cache: dict[int, dict[tuple[int, str], list[Any]]] = {}
@@ -3858,6 +3951,7 @@ class CodexUsageStore:
             if self._file_cache_path.is_file():
                 raw = json.loads(self._file_cache_path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict) and raw.get("version") == CACHE_VERSION and isinstance(raw.get("files"), dict):
+                    cache_rev = _safe_int(raw.get("parser_rev"), 1)
                     valid_files: dict[str, dict[str, Any]] = {}
                     for k, ent in raw["files"].items():
                         if not isinstance(k, str) or not isinstance(ent, dict):
@@ -3867,6 +3961,8 @@ class CodexUsageStore:
                         if not isinstance(sig, str) or not isinstance(recs, list):
                             continue
                         if not all(_is_valid_cached_raw_record(r) for r in recs):
+                            continue
+                        if cache_rev < PARSER_REV and recs and not recs[0].get("response_id"):
                             continue
                         quotas = ent.get("quotas")
                         if not isinstance(quotas, dict):
@@ -3880,7 +3976,7 @@ class CodexUsageStore:
         try:
             _atomic_write_json(
                 self._file_cache_path,
-                {"version": CACHE_VERSION, "files": self._file_entries},
+                {"version": CACHE_VERSION, "parser_rev": PARSER_REV, "files": self._file_entries},
             )
         except (OSError, ValueError, TypeError):
             pass
@@ -4053,7 +4149,7 @@ class CodexUsageStore:
         if self._hist_key != hist_key:
             live_hist_keys: set[str] = set()
             hist_rids: set[str] = set()
-            hist_fps: set[tuple[str, int, int, int]] = set()
+            hist_fps: set[tuple[int, str, int, int, int, int]] = set()
             hist_list: list[dict[str, Any]] = []
             for zk, ent in zst_entries:
                 rows = ent.get("rows") or ()
@@ -4073,7 +4169,7 @@ class CodexUsageStore:
                                 continue
                             hist_rids.add(rid)
                         else:
-                            fp = (rec["session_id"], rec["ts_ms"], rec["input_total"], rec["output"])
+                            fp = _no_rid_fp_enriched(rec)
                             if fp in hist_fps:
                                 continue
                             hist_fps.add(fp)
@@ -4109,7 +4205,7 @@ class CodexUsageStore:
         # Deduplicate recent/active records (active .jsonl prioritized ahead of recent .zst)
         unique_recent: list[dict[str, Any]] = []
         seen_rids: set[str] = set()
-        seen_fps: set[tuple[str, int, int, int]] = set()
+        seen_fps: set[tuple[int, str, int, int, int, int]] = set()
         for raw in (*plain_raws, *recent_zst_raws):
             rid = str(raw.get("response_id") or "")
             if rid:
@@ -4117,12 +4213,7 @@ class CodexUsageStore:
                     continue
                 seen_rids.add(rid)
             else:
-                fp = (
-                    str(raw.get("thread_id") or ""),
-                    _safe_int(raw.get("ts_ms"), 0),
-                    _safe_int(raw.get("input_total"), 0),
-                    _safe_int(raw.get("output"), 0),
-                )
+                fp = _no_rid_fp_raw(raw)
                 if fp in seen_fps:
                     continue
                 seen_fps.add(fp)
@@ -4176,7 +4267,7 @@ class CodexUsageStore:
                     r for r in self._hist_enriched
                     if not (
                         (r["response_id"] and r["response_id"] in seen_rids)
-                        or (not r["response_id"] and (r["session_id"], r["ts_ms"], r["input_total"], r["output"]) in seen_fps)
+                        or (not r["response_id"] and _no_rid_fp_enriched(r) in seen_fps)
                     )
                 ]
                 hist_ts = [r["ts_ms"] for r in hist_part]

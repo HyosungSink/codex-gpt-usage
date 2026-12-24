@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.10] - 2026-12-24
+
+### Fixed
+- **Fork / 续写中断会话重复计数加固（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：
+  - 修复 Fork 会话（含 `session_meta.forked_from_id`）及分段续写会话在首轮尚未产出助手结果即中断（`turn_aborted`）时，Codex 刷新继承自父会话/前序分段的旧 `token_count` 快照被误计为新请求的问题：在首条继承态 `token_count` 无助手输出时仅建立累计基线不发出重复记录，并在首轮仅输出思考片段后即刻 `turn_aborted` 时回滚该条继承快照同时保留基线；
+  - 将无 `response_id` 的旧版 `token_count` 跨文件兜底去重指纹从 `(session_id, ts_ms, input_total, output)` 升级为跨会话无关的 6 元组 `(ts_ms, model, input_total, cache_read, output, reasoning_tokens)`，防止跨会话拷贝的历史记录重复累计；
+  - 引入局部 `PARSER_REV` 缓存迁移机制：升级后仅自动重扫含旧版无 `response_id` 记录的少量缓存条目（零成本保留 99%+ 现代 `.jsonl.zst` 归档分片缓存）。
+
 ## [1.3.9] - 2026-12-24
 
 ### Fixed
