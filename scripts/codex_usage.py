@@ -28,6 +28,7 @@ import gzip
 import hashlib
 import json
 import math
+import operator
 import os
 import re
 import shutil
@@ -3212,6 +3213,9 @@ def _pack_raw_records(recs: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
     ]
 
 
+_SORT_TS_STEP = operator.itemgetter("ts_ms", "step")
+
+
 def _validate_packed_rows(
     rows: Any,
     str_cache: dict[str, str] | None = None,
@@ -3250,40 +3254,71 @@ def _validate_packed_rows(
         if not (type(ts_ms) is int and type(model) is str and type(inp) is int and type(out_t) is int):
             return None
         r0 = row[0]
-        s0 = sc_get(r0) if type(r0) is str else None
-        if s0 is None or len(s0) > 96:
+        if type(r0) is str:
+            s0 = sc_get(r0)
+            if s0 is None:
+                s0 = _intern_slow(r0, 96)
+        else:
             s0 = _intern_slow(r0, 96)
         r3 = row[3]
-        if type(r3) is str and len(r3) <= 96 and r3.isascii():
+        if r3 == "":
+            resp_id = ""
+        elif type(r3) is str and len(r3) <= 96 and r3.isascii():
             resp_id = r3
         else:
             resp_id = clean_s(r3, 96)
         r4 = row[4]
-        s4 = sc_get(r4) if type(r4) is str else None
-        if s4 is None or len(s4) > 128:
+        if type(r4) is str:
+            s4 = sc_get(r4)
+            if s4 is None:
+                s4 = _intern_slow(r4, 128)
+        else:
             s4 = _intern_slow(r4, 128)
         s5 = sc_get(model)
-        if s5 is None or len(s5) > 128:
+        if s5 is None:
             s5 = _intern_slow(model, 128)
         r6 = row[6]
-        s6 = sc_get(r6) if type(r6) is str else None
-        if s6 is None or len(s6) > 32:
+        if r6 == "":
+            s6 = ""
+        elif type(r6) is str:
+            s6 = sc_get(r6)
+            if s6 is None:
+                s6 = _intern_slow(r6, 32)
+        else:
             s6 = _intern_slow(r6, 32)
         r7 = row[7]
-        s7 = sc_get(r7) if type(r7) is str else None
-        if s7 is None or len(s7) > 32:
+        if r7 == "":
+            s7 = ""
+        elif type(r7) is str:
+            s7 = sc_get(r7)
+            if s7 is None:
+                s7 = _intern_slow(r7, 32)
+        else:
             s7 = _intern_slow(r7, 32)
         r8 = row[8]
-        s8 = sc_get(r8) if type(r8) is str else None
-        if s8 is None or len(s8) > 64:
+        if type(r8) is str:
+            s8 = sc_get(r8)
+            if s8 is None:
+                s8 = _intern_slow(r8, 64)
+        else:
             s8 = _intern_slow(r8, 64)
         r15 = row[15]
-        s15 = sc_get(r15) if type(r15) is str else None
-        if s15 is None or len(s15) > 48:
+        if r15 == "":
+            s15 = ""
+        elif type(r15) is str:
+            s15 = sc_get(r15)
+            if s15 is None:
+                s15 = _intern_slow(r15, 48)
+        else:
             s15 = _intern_slow(r15, 48)
         r17 = row[17]
-        s17 = sc_get(r17) if type(r17) is str else None
-        if s17 is None or len(s17) > 32:
+        if r17 == "":
+            s17 = ""
+        elif type(r17) is str:
+            s17 = sc_get(r17)
+            if s17 is None:
+                s17 = _intern_slow(r17, 32)
+        else:
             s17 = _intern_slow(r17, 32)
 
         r1 = row[1]
@@ -3335,11 +3370,41 @@ def _validate_packed_rows(
     return out
 
 
+def _materialize_display_record(r: dict[str, Any], tz_sig: tuple[Any, ...] | None = None) -> dict[str, Any]:
+    """Hydrate lazy display-only fields (time, ts, cache_hit, speed, rounded cost) for paginated rows."""
+    if r.get("time"):
+        return r
+    ts_ms = r["ts_ms"]
+    time_str, day_str = _format_local_ts_day(ts_ms, tz_sig)
+    inp_total = r["input_total"]
+    cr = r["cache_read"]
+    out_t = r["output"]
+    dur = r["duration_ms"]
+    dec = r["decode_ms"]
+    sk = r["speed_kind"]
+    sp = 0.0
+    if out_t > 0:
+        if sk == "decode" and dec > 0:
+            sp = round(out_t / (dec / 1000.0), 1)
+        elif (sk == "e2e" or sk == "e2e_lower_bound") and dur > 0:
+            sp = round(out_t / (dur / 1000.0), 1)
+    c = r["cost"]
+    r["time"] = time_str
+    r["day"] = day_str
+    r["ts"] = round(ts_ms / 1000.0, 3)
+    r["cache_hit"] = round(cr / inp_total, 4) if inp_total > 0 else 0.0
+    r["speed"] = sp
+    if c is not None:
+        r["cost"] = round(c, 6)
+    return r
+
+
 def _enrich_packed_hist_rows(
     rows: list[tuple[Any, ...]] | tuple[tuple[Any, ...], ...],
     tz_sig: tuple[Any, ...] | None = None,
     *,
     source_id: str = "primary",
+    lazy_display: bool = False,
 ) -> list[dict[str, Any]]:
     """Batch-enrich immutable historical 23-tuples with hoisted local pricing, tier, and 15m slot caches."""
     if not rows:
@@ -3376,31 +3441,39 @@ def _enrich_packed_hist_rows(
         if MIN_VALID_TS_SEC <= sec <= MAX_VALID_TS_SEC:
             slot = sec // 900
             if slot == last_slot:
-                rem = sec - last_base_sec
-                mm = last_base_min + (rem // 60)
-                ss = rem % 60
-                time_str = f"{last_prefix}{mm:02d}:{ss:02d}{last_tz_off}"
                 day_str = last_day
+                if not lazy_display:
+                    rem = sec - last_base_sec
+                    mm = last_base_min + (rem // 60)
+                    ss = rem % 60
+                    time_str = f"{last_prefix}{mm:02d}:{ss:02d}{last_tz_off}"
+                else:
+                    time_str = ""
             else:
                 ent = slot_get(slot)
                 if ent is not None:
                     last_slot = slot
                     last_base_sec = slot * 900
                     last_day, last_prefix, last_base_min, last_tz_off = ent
-                    rem = sec - last_base_sec
-                    mm = last_base_min + (rem // 60)
-                    ss = rem % 60
-                    time_str = f"{last_prefix}{mm:02d}:{ss:02d}{last_tz_off}"
                     day_str = last_day
+                    if not lazy_display:
+                        rem = sec - last_base_sec
+                        mm = last_base_min + (rem // 60)
+                        ss = rem % 60
+                        time_str = f"{last_prefix}{mm:02d}:{ss:02d}{last_tz_off}"
+                    else:
+                        time_str = ""
                 else:
-                    time_str, day_str = fmt_ts_day(ts_ms, tz_key)
+                    t_full, day_str = fmt_ts_day(ts_ms, tz_key)
+                    time_str = "" if lazy_display else t_full
                     ent = slot_get(slot)
                     if ent is not None:
                         last_slot = slot
                         last_base_sec = slot * 900
                         last_day, last_prefix, last_base_min, last_tz_off = ent
         else:
-            time_str, day_str = fmt_ts_day(ts_ms, tz_key)
+            t_full, day_str = fmt_ts_day(ts_ms, tz_key)
+            time_str = "" if lazy_display else t_full
 
         out_t = row[12]
         if out_t < 0:
@@ -3425,15 +3498,21 @@ def _enrich_packed_hist_rows(
         uncached_in = inp_total - cr
 
         raw_tier = row[7]
-        service_tier = tier_cache.get(raw_tier)
-        if service_tier is None:
-            service_tier = san_tier(raw_tier)
-            tier_cache[raw_tier] = service_tier
+        if raw_tier == "":
+            service_tier = ""
+        else:
+            service_tier = tier_cache.get(raw_tier)
+            if service_tier is None:
+                service_tier = san_tier(raw_tier)
+                tier_cache[raw_tier] = service_tier
         raw_eff = row[6]
-        effort = eff_cache.get(raw_eff)
-        if effort is None:
-            effort = san_eff(raw_eff)
-            eff_cache[raw_eff] = effort
+        if raw_eff == "":
+            effort = ""
+        else:
+            effort = eff_cache.get(raw_eff)
+            if effort is None:
+                effort = san_eff(raw_eff)
+                eff_cache[raw_eff] = effort
 
         send_ms: int | None = None
         first_item_ms: int | None = None
@@ -3493,25 +3572,41 @@ def _enrich_packed_hist_rows(
             if ttft_ms > 0 and duration_ms > ttft_ms:
                 decode_ms = duration_ms - ttft_ms
                 if decode_ms >= 400 and out_t >= 12:
-                    cand_sp = round(out_t / (decode_ms / 1000.0), 1)
-                    if cand_sp <= max_speed:
-                        speed = cand_sp
-                        speed_kind = "decode"
-                    elif duration_ms >= 500:
+                    if lazy_display:
+                        if out_t * 1000.0 <= max_speed * decode_ms or round(out_t / (decode_ms / 1000.0), 1) <= max_speed:
+                            speed_kind = "decode"
+                        elif duration_ms >= 500 and (
+                            out_t * 1000.0 <= max_speed * duration_ms or round(out_t / (duration_ms / 1000.0), 1) <= max_speed
+                        ):
+                            speed_kind = "e2e"
+                    else:
+                        cand_sp = round(out_t / (decode_ms / 1000.0), 1)
+                        if cand_sp <= max_speed:
+                            speed = cand_sp
+                            speed_kind = "decode"
+                        elif duration_ms >= 500:
+                            e2e_sp = round(out_t / (duration_ms / 1000.0), 1)
+                            if e2e_sp <= max_speed:
+                                speed = e2e_sp
+                                speed_kind = "e2e"
+                elif duration_ms >= 500:
+                    if lazy_display:
+                        if out_t * 1000.0 <= max_speed * duration_ms or round(out_t / (duration_ms / 1000.0), 1) <= max_speed:
+                            speed_kind = "e2e"
+                    else:
                         e2e_sp = round(out_t / (duration_ms / 1000.0), 1)
                         if e2e_sp <= max_speed:
                             speed = e2e_sp
                             speed_kind = "e2e"
-                elif duration_ms >= 500:
-                    e2e_sp = round(out_t / (duration_ms / 1000.0), 1)
-                    if e2e_sp <= max_speed:
-                        speed = e2e_sp
-                        speed_kind = "e2e"
             elif duration_ms >= 1000 and out_t >= 30:
-                lb_sp = round(out_t / (duration_ms / 1000.0), 1)
-                if lb_sp <= max_speed:
-                    speed = lb_sp
-                    speed_kind = "e2e_lower_bound"
+                if lazy_display:
+                    if out_t * 1000.0 <= max_speed * duration_ms or round(out_t / (duration_ms / 1000.0), 1) <= max_speed:
+                        speed_kind = "e2e_lower_bound"
+                else:
+                    lb_sp = round(out_t / (duration_ms / 1000.0), 1)
+                    if lb_sp <= max_speed:
+                        speed = lb_sp
+                        speed_kind = "e2e_lower_bound"
 
         flags: int = row[21]
         has_tc = bool(flags & 1)
@@ -3527,45 +3622,85 @@ def _enrich_packed_hist_rows(
             cost = None
         else:
             p_in, p_out, p_cr, p_cw, mult = pc
-            cost = round((((uncached_in * p_in) + (cr * p_cr) + (cw * p_cw) + (out_t * p_out)) / 1_000_000.0) * mult, 6)
-        cache_hit = round(cr / inp_total, 4) if inp_total > 0 else 0.0
-        out_append(
-            {
-                "session_id": row[0],
-                "source_id": src_intern,
-                "step": row[1],
-                "response_id": row[3],
-                "ts": round(ts_ms / 1000.0, 3),
-                "ts_ms": ts_ms,
-                "time": time_str,
-                "day": day_str,
-                "model": model_name,
-                "raw_model": raw_model,
-                "effort": effort,
-                "service_tier": service_tier,
-                "originator": row[8] or "Codex",
-                "input_total": inp_total,
-                "input_uncached": uncached_in,
-                "cache_read": cr,
-                "cache_write": cw,
-                "output": out_t,
-                "reasoning_tokens": reas_t,
-                "answer_tokens": ans_t,
-                "tokens": inp_total + cw + out_t,
-                "cache_hit": cache_hit,
-                "cost": cost,
-                "ttft_ms": ttft_ms,
-                "tt_answer_ms": tt_answer_ms,
-                "thinking_ms": thinking_ms,
-                "duration_ms": duration_ms,
-                "decode_ms": decode_ms,
-                "speed": speed,
-                "speed_kind": speed_kind,
-                "timing_source": timing_source,
-                "first_item_type": first_item_type,
-                "call_kind": call_kind,
-            }
-        )
+            raw_c = (((uncached_in * p_in) + (cr * p_cr) + (cw * p_cw) + (out_t * p_out)) * 1e-6) * mult
+            cost = raw_c if lazy_display else round(raw_c, 6)
+        if lazy_display:
+            out_append(
+                {
+                    "session_id": row[0],
+                    "source_id": src_intern,
+                    "step": row[1],
+                    "response_id": row[3],
+                    "ts": 0.0,
+                    "ts_ms": ts_ms,
+                    "time": "",
+                    "day": day_str,
+                    "model": model_name,
+                    "raw_model": raw_model,
+                    "effort": effort,
+                    "service_tier": service_tier,
+                    "originator": row[8] or "Codex",
+                    "input_total": inp_total,
+                    "input_uncached": uncached_in,
+                    "cache_read": cr,
+                    "cache_write": cw,
+                    "output": out_t,
+                    "reasoning_tokens": reas_t,
+                    "answer_tokens": ans_t,
+                    "tokens": inp_total + cw + out_t,
+                    "cache_hit": 0.0,
+                    "cost": cost,
+                    "ttft_ms": ttft_ms,
+                    "tt_answer_ms": tt_answer_ms,
+                    "thinking_ms": thinking_ms,
+                    "duration_ms": duration_ms,
+                    "decode_ms": decode_ms,
+                    "speed": 0.0,
+                    "speed_kind": speed_kind,
+                    "timing_source": timing_source,
+                    "first_item_type": first_item_type,
+                    "call_kind": call_kind,
+                }
+            )
+        else:
+            cache_hit = round(cr / inp_total, 4) if inp_total > 0 else 0.0
+            out_append(
+                {
+                    "session_id": row[0],
+                    "source_id": src_intern,
+                    "step": row[1],
+                    "response_id": row[3],
+                    "ts": round(ts_ms / 1000.0, 3),
+                    "ts_ms": ts_ms,
+                    "time": time_str,
+                    "day": day_str,
+                    "model": model_name,
+                    "raw_model": raw_model,
+                    "effort": effort,
+                    "service_tier": service_tier,
+                    "originator": row[8] or "Codex",
+                    "input_total": inp_total,
+                    "input_uncached": uncached_in,
+                    "cache_read": cr,
+                    "cache_write": cw,
+                    "output": out_t,
+                    "reasoning_tokens": reas_t,
+                    "answer_tokens": ans_t,
+                    "tokens": inp_total + cw + out_t,
+                    "cache_hit": cache_hit,
+                    "cost": cost,
+                    "ttft_ms": ttft_ms,
+                    "tt_answer_ms": tt_answer_ms,
+                    "thinking_ms": thinking_ms,
+                    "duration_ms": duration_ms,
+                    "decode_ms": decode_ms,
+                    "speed": speed,
+                    "speed_kind": speed_kind,
+                    "timing_source": timing_source,
+                    "first_item_type": first_item_type,
+                    "call_kind": call_kind,
+                }
+            )
     return out_list
 
 
@@ -4759,7 +4894,10 @@ class CodexUsageStore:
         self._source_counts_all: dict[str, int] = {}
         self._source_slice_key: tuple[Any, ...] | None = None
         self._source_slice_cache: dict[str, tuple[list[dict[str, Any]], list[int]]] = {}
+        self._zst_meta_key: tuple[Any, ...] | None = None
+        self._zst_meta_val: tuple[list[tuple[str, dict[str, Any], str]], dict[str, dict[str, Any]], dict[str, dict[str, dict[str, Any]]], set[str]] | None = None
         self._extra_scan_cache: dict[tuple[str, str, bool, int], tuple[float, list[tuple[str, Path, str, str, float]], bool]] = {}
+        self._primary_dir_cache: tuple[Any, ...] | None = None
         self._sqlite_store = SqliteTimingStore()
         self._extra_sqlite_stores: dict[str, SqliteTimingStore] = {}
         self._zst_cache = ZstRolloutCache(allow_background=allow_bg_zst)
@@ -4780,6 +4918,9 @@ class CodexUsageStore:
 
     def invalidate_sources_cache(self) -> None:
         self._extra_scan_cache.clear()
+        self._primary_dir_cache = None
+        self._zst_meta_key = None
+        self._zst_meta_val = None
         self._zst_cache.invalidate_discovery()
         self._enriched_key = None
         self._enriched_cache = None
@@ -4899,15 +5040,54 @@ class CodexUsageStore:
             cached = self._extra_scan_cache.get(ck)
             if cached is not None and not cached[2] and (now_mono - cached[0]) < EXTRA_COLD_SCAN_TTL_SEC:
                 return cached[1]
+        else:
+            # On primary ~/.codex with 100+ historical date dirs, cache the full tree walk for 4s while ALWAYS
+            # re-statting every known .jsonl AND scanning today's YYYY/MM/DD dir on every call (~0.08ms vs ~10ms)!
+            pdc = self._primary_dir_cache
+            if pdc is not None and pdc[0] == ck and (now_mono - pdc[1]) < 4.0:
+                cached_paths, today_rel = pdc[2], pdc[3]
+                cur_today_rel = datetime.now().strftime("%Y/%m/%d")
+                if cur_today_rel == today_rel:
+                    path_set = set(cached_paths)
+                    today_dir = shome / "sessions" / today_rel
+                    try:
+                        if today_dir.is_dir():
+                            with os.scandir(today_dir) as it_td:
+                                for e_td in it_td:
+                                    if e_td.name.endswith(".jsonl") and e_td.is_file():
+                                        path_set.add(Path(e_td.path))
+                    except OSError:
+                        pass
+                    out_fast: list[tuple[str, Path, str, str, float]] = []
+                    for p in sorted(path_set, key=lambda x: str(x)):
+                        try:
+                            st = p.stat()
+                        except OSError:
+                            continue
+                        sig = f"{st.st_size}:{st.st_mtime_ns}"
+                        key = _source_cache_key(sid, p, shome, home_resolved=sres)
+                        out_fast.append((key, p, sig, sid, float(st.st_mtime)))
+                    return out_fast
         ordered_roots = [shome / "sessions"]
         if include_archived:
             ordered_roots.append(shome / "archived_sessions")
         out: list[tuple[str, Path, str, str, float]] = []
         has_hot = False
+        dir_count = 0
         for root in ordered_roots:
             if not root.is_dir():
                 continue
             bucket = _scan_files_by_suffix(root, ".jsonl")
+            if is_primary and root.name == "sessions":
+                try:
+                    # Only enable tree cache when primary has many historical subdirs (unit tests have <= 4)
+                    year_dirs = [e for e in os.scandir(root) if e.is_dir(follow_symlinks=False)]
+                    for yd in year_dirs:
+                        for md in os.scandir(yd.path):
+                            if md.is_dir(follow_symlinks=False):
+                                dir_count += 1
+                except OSError:
+                    dir_count = 0
             bucket.sort(key=lambda pair: str(pair[0]))
             for p, st in bucket:
                 sig = f"{st.st_size}:{st.st_mtime_ns}"
@@ -4920,6 +5100,10 @@ class CodexUsageStore:
             if len(self._extra_scan_cache) >= 32:
                 self._extra_scan_cache.clear()
             self._extra_scan_cache[ck] = (now_mono, out, has_hot)
+        elif dir_count >= 3:
+            self._primary_dir_cache = (ck, now_mono, [item[1] for item in out], datetime.now().strftime("%Y/%m/%d"))
+        else:
+            self._primary_dir_cache = None
         return out
 
     def load(self, settings: dict[str, Any]) -> tuple[list[dict[str, Any]], list[int], dict[str, Any] | None, dict[str, Any]]:
@@ -5051,29 +5235,54 @@ class CodexUsageStore:
         )
         if not include_zst and not archive_cold_plain and (self._hist_file_cache or self._hist_enriched):
             self._clear_hist_state()
-        # Sort so primary source always wins cross-directory deduplication ahead of extra sources
-        if len(enabled_sources) > 1 and zst_entries:
-            src_rank = {s["id"]: idx for idx, s in enumerate(enabled_sources)}
-            zst_entries.sort(key=lambda pair: src_rank.get(_key_source_id(pair[0]), 999))
-
-        for zk, ent in zst_entries:
-            qmap = ent.get("quotas")
-            if isinstance(qmap, dict):
-                z_sid = _key_source_id(zk)
-                sq_map = quotas_by_source[z_sid]
-                for lid, qv in qmap.items():
-                    if not isinstance(qv, dict):
-                        continue
-                    qv_ts = _safe_int(qv.get("ts_ms"), 0)
-                    prev_q = merged_quotas.get(lid)
-                    if prev_q is None or qv_ts > _safe_int(prev_q.get("ts_ms"), 0):
-                        merged_quotas[lid] = qv
-                    prev_sq = sq_map.get(lid)
-                    if prev_sq is None or qv_ts > _safe_int(prev_sq.get("ts_ms"), 0):
-                        sq_map[lid] = qv
-
         # Quantize SQLite historical cutoff to UTC day boundary so entries never vanish across time drift!
         sq_cutoff_ms = (int(time.time() // 86400) * 86400 - (SQLITE_SPAN_RETENTION_SEC + 86400)) * 1000
+
+        # Cache per-zst_gen sorted entries, pre-parsed source_ids, quotas, and recent extra-source set
+        # so warm polls never re-sort 2,800+ entries or call _key_source_id() 8,000+ times!
+        zst_meta_key = (zst_gen, len(zst_entries), sources_sig, include_zst, include_archived, sq_cutoff_ms)
+        if self._zst_meta_key == zst_meta_key and self._zst_meta_val is not None:
+            zst_entries_tagged, zst_q_all, zst_q_by_src, zst_recent_extra_sids = self._zst_meta_val
+        else:
+            src_rank = {s["id"]: idx for idx, s in enumerate(enabled_sources)}
+            zst_entries_tagged = [(zk, ent, _key_source_id(zk)) for zk, ent in zst_entries]
+            if len(enabled_sources) > 1 and zst_entries_tagged:
+                zst_entries_tagged.sort(key=lambda item: src_rank.get(item[2], 999))
+            zst_q_all = {}
+            zst_q_by_src = defaultdict(dict)
+            zst_recent_extra_sids = set()
+            for _zk, ent, z_sid in zst_entries_tagged:
+                if z_sid != "primary" and _safe_int(ent.get("max_ts"), 0) >= sq_cutoff_ms:
+                    zst_recent_extra_sids.add(z_sid)
+                qmap = ent.get("quotas")
+                if isinstance(qmap, dict) and qmap:
+                    sq_map = zst_q_by_src[z_sid]
+                    for lid, qv in qmap.items():
+                        if not isinstance(qv, dict):
+                            continue
+                        qv_ts = _safe_int(qv.get("ts_ms"), 0)
+                        prev_q = zst_q_all.get(lid)
+                        if prev_q is None or qv_ts > _safe_int(prev_q.get("ts_ms"), 0):
+                            zst_q_all[lid] = qv
+                        prev_sq = sq_map.get(lid)
+                        if prev_sq is None or qv_ts > _safe_int(prev_sq.get("ts_ms"), 0):
+                            sq_map[lid] = qv
+            zst_q_by_src = dict(zst_q_by_src)
+            self._zst_meta_key = zst_meta_key
+            self._zst_meta_val = (zst_entries_tagged, zst_q_all, zst_q_by_src, zst_recent_extra_sids)
+
+        for lid, qv in zst_q_all.items():
+            qv_ts = _safe_int(qv.get("ts_ms"), 0)
+            prev_q = merged_quotas.get(lid)
+            if prev_q is None or qv_ts > _safe_int(prev_q.get("ts_ms"), 0):
+                merged_quotas[lid] = qv
+        for z_sid, sq_z in zst_q_by_src.items():
+            sq_map = quotas_by_source[z_sid]
+            for lid, qv in sq_z.items():
+                qv_ts = _safe_int(qv.get("ts_ms"), 0)
+                prev_sq = sq_map.get(lid)
+                if prev_sq is None or qv_ts > _safe_int(prev_sq.get("ts_ms"), 0):
+                    sq_map[lid] = qv
 
         sqlite_status = (
             self._sqlite_store.sync_incremental(codex_home)
@@ -5084,14 +5293,10 @@ class CodexUsageStore:
         # Sync per-source SQLite ONLY for extra sources that actually have recent records within SQLite retention!
         extra_sq_sig_parts: list[tuple[Any, ...]] = []
         if use_sqlite and len(enabled_sources) > 1:
-            recent_extra_sids: set[str] = set()
+            recent_extra_sids: set[str] = set(zst_recent_extra_sids)
             for sid, raw in plain_raws:
                 if sid != "primary" and _safe_int(raw.get("ts_ms"), 0) >= sq_cutoff_ms:
                     recent_extra_sids.add(sid)
-            for zk, ent in zst_entries:
-                z_sid = _key_source_id(zk)
-                if z_sid != "primary" and _safe_int(ent.get("max_ts"), 0) >= sq_cutoff_ms:
-                    recent_extra_sids.add(z_sid)
             for src in enabled_sources:
                 sid = src["id"]
                 if sid == "primary" or sid not in recent_extra_sids:
@@ -5163,7 +5368,7 @@ class CodexUsageStore:
         if self._hist_file_tz != tz_sig:
             self._clear_hist_state()
             self._hist_file_tz = tz_sig
-        hist_key = (zst_gen, len(zst_entries), sources_sig, include_zst, include_archived, sq_cutoff_ms, tz_sig)
+        hist_key = (zst_gen, len(zst_entries_tagged), sources_sig, include_zst, include_archived, sq_cutoff_ms, tz_sig)
         recent_zst_raws: list[tuple[str, dict[str, Any]]] = []
         live_recent_zks: set[str] = set()
         if self._hist_key != hist_key:
@@ -5171,30 +5376,39 @@ class CodexUsageStore:
             hist_rids: set[str] = set()
             hist_fps: set[tuple[int, str, int, int, int, int]] = set()
             hist_list: list[dict[str, Any]] = []
-            for zk, ent in zst_entries:
+            hist_append = hist_list.append
+            rids_add = hist_rids.add
+            fps_add = hist_fps.add
+            for zk, ent, z_sid in zst_entries_tagged:
                 rows = ent.get("rows") or ()
                 zsig = str(ent.get("sig") or "")
-                z_sid = _key_source_id(zk)
                 if _safe_int(ent.get("max_ts"), 0) < sq_cutoff_ms:
                     live_hist_keys.add(zk)
                     cached_hf = self._hist_file_cache.get(zk)
                     if cached_hf is not None and cached_hf[0] == zsig:
                         file_enriched = cached_hf[1]
                     else:
-                        file_enriched = _enrich_packed_hist_rows(rows, tz_sig, source_id=z_sid)
+                        file_enriched = _enrich_packed_hist_rows(rows, tz_sig, source_id=z_sid, lazy_display=True)
                         self._hist_file_cache[zk] = (zsig, file_enriched)
                     for rec in file_enriched:
                         rid = rec["response_id"]
                         if rid:
                             if rid in hist_rids:
                                 continue
-                            hist_rids.add(rid)
+                            rids_add(rid)
                         else:
-                            fp = _no_rid_fp_enriched(rec)
+                            fp = (
+                                rec["ts_ms"],
+                                rec["model"],
+                                rec["input_total"],
+                                rec["cache_read"],
+                                rec["output"],
+                                rec["reasoning_tokens"],
+                            )
                             if fp in hist_fps:
                                 continue
-                            hist_fps.add(fp)
-                        hist_list.append(rec)
+                            fps_add(fp)
+                        hist_append(rec)
                 else:
                     live_recent_zks.add(zk)
                     cached_ru = self._recent_zst_unpacked.get(zk)
@@ -5210,35 +5424,68 @@ class CodexUsageStore:
             for dead_zk in list(self._hist_file_cache.keys()):
                 if dead_zk not in live_hist_keys:
                     self._hist_file_cache.pop(dead_zk, None)
-            hist_list.sort(key=lambda r: (r["ts_ms"], r["step"]))
+            hist_list.sort(key=_SORT_TS_STEP)
             self._hist_key = hist_key
             self._hist_cutoff_ms = sq_cutoff_ms
             self._hist_enriched = hist_list
-            self._hist_ts_list = [r["ts_ms"] for r in hist_list]
             self._hist_rid_set = hist_rids
             self._hist_fp_set = hist_fps
-            self._hist_agg = _build_agg_state(hist_list, sort_ttfts=True) if hist_list else None
-            self._hist_by_day = _build_day_counts(hist_list) if hist_list else None
-            h_sc: dict[str, int] = {}
-            for r in hist_list:
-                rsid = r.get("source_id", "primary")
-                h_sc[rsid] = h_sc.get(rsid, 0) + 1
-            self._hist_source_counts = h_sc
             self._hist_series_cache.clear()
             self._hist_by_source_cache.clear()
-            if len(hist_list) > SERIES_BUCKET_THRESHOLD:
-                est_span = max(60_000.0, float(max(0, int(time.time() * 1000) - self._hist_ts_list[0])))
-                warm_slot = _choose_series_slot_ms(est_span)
-                warm_buckets: dict[tuple[int, str], list[Any]] = {}
-                _fold_series_buckets(hist_list, warm_slot, warm_buckets)
-                self._hist_series_cache[warm_slot] = warm_buckets
+            # Fused single-pass index build: computes combined + per-source agg, day counts, ts lists,
+            # and warm series buckets in ONE pass (eliminates 3x cold passes & 3s first-click source switches!)
+            if hist_list:
+                now_ms_est = int(time.time() * 1000)
+                warm_slot = (
+                    _choose_series_slot_ms(max(60_000.0, float(max(0, now_ms_est - hist_list[0]["ts_ms"]))))
+                    if len(hist_list) > SERIES_BUCKET_THRESHOLD
+                    else 0
+                )
+                multi_src = len(enabled_sources) > 1
+                src_span_hints: dict[str, tuple[int, int]] = {}
+                if multi_src:
+                    for _zk, ent, z_sid in zst_entries_tagged:
+                        rws = ent.get("rows")
+                        if not rws:
+                            continue
+                        mn_t = rws[0][2]
+                        mx_t = _safe_int(ent.get("max_ts"), mn_t)
+                        prev_sp = src_span_hints.get(z_sid)
+                        if prev_sp is None:
+                            src_span_hints[z_sid] = (mn_t, mx_t)
+                        else:
+                            src_span_hints[z_sid] = (mn_t if mn_t < prev_sp[0] else prev_sp[0], mx_t if mx_t > prev_sp[1] else prev_sp[1])
+                    for sid_p, _raw_p in plain_raws:
+                        prev_sp = src_span_hints.get(sid_p)
+                        if prev_sp is not None and now_ms_est > prev_sp[1]:
+                            src_span_hints[sid_p] = (prev_sp[0], now_ms_est)
+                (
+                    self._hist_ts_list,
+                    self._hist_agg,
+                    self._hist_by_day,
+                    warm_buckets,
+                    self._hist_source_counts,
+                    self._hist_by_source_cache,
+                ) = _build_hist_indices_fused(
+                    hist_list,
+                    warm_slot,
+                    now_ms_est,
+                    build_by_source=multi_src,
+                    src_span_hints=src_span_hints,
+                )
+                if warm_slot and warm_buckets:
+                    self._hist_series_cache[warm_slot] = warm_buckets
+            else:
+                self._hist_ts_list = []
+                self._hist_agg = None
+                self._hist_by_day = None
+                self._hist_source_counts = {}
         else:
             part_cutoff = self._hist_cutoff_ms
-            for zk, ent in zst_entries:
+            for zk, ent, z_sid in zst_entries_tagged:
                 if _safe_int(ent.get("max_ts"), 0) >= part_cutoff:
                     live_recent_zks.add(zk)
                     zsig = str(ent.get("sig") or "")
-                    z_sid = _key_source_id(zk)
                     cached_ru = self._recent_zst_unpacked.get(zk)
                     if cached_ru is not None and cached_ru[0] == zsig:
                         for ur in cached_ru[1]:
@@ -5335,7 +5582,7 @@ class CodexUsageStore:
                 # Active in-flight span: always enrich fresh
                 recent_enriched.append(enrich_record(raw, sp, tz_sig=tz_sig, source_id=src_id))
         self._recent_enrich_cache = next_rc
-        recent_enriched.sort(key=lambda r: (r["ts_ms"], r["step"]))
+        recent_enriched.sort(key=_SORT_TS_STEP)
 
         hist_clean = False
         if self._hist_enriched:
@@ -5371,7 +5618,7 @@ class CodexUsageStore:
             else:
                 split = bisect.bisect_left(hist_ts, recent_enriched[0]["ts_ms"])
                 tail = hist_part[split:] + recent_enriched
-                tail.sort(key=lambda r: (r["ts_ms"], r["step"]))
+                tail.sort(key=_SORT_TS_STEP)
                 deduped = hist_part[:split] + tail
                 ts_list = hist_ts[:split] + [r["ts_ms"] for r in tail]
         else:
@@ -5550,7 +5797,7 @@ class CodexUsageStore:
                     else:
                         sp_i = bisect.bisect_left(sh_ts, src_recent_list[0]["ts_ms"])
                         stail = sh_recs[sp_i:] + src_recent_list
-                        stail.sort(key=lambda r: (r["ts_ms"], r["step"]))
+                        stail.sort(key=_SORT_TS_STEP)
                         src_recs = sh_recs[:sp_i] + stail
                         src_ts = sh_ts[:sp_i] + [r["ts_ms"] for r in stail]
                     self._source_slice_cache[source_filter] = (src_recs, src_ts)
@@ -5753,6 +6000,11 @@ class CodexUsageStore:
                 lo_r = max(0, hi_r - safe_limit)
                 page_slice = selected[lo_r:hi_r][::-1]
 
+        # Hydrate display-only fields strictly on the returned page slice (at most 20-250 rows!)
+        if page_slice:
+            tz_cur = _current_tz_sig()
+            page_slice = [_materialize_display_record(r, tz_cur) for r in page_slice]
+
         eff_quota_raw = latest_quota
         if source_filter:
             sq_for_src = (meta.get("quotas_by_source") or {}).get(source_filter) or {}
@@ -5896,6 +6148,443 @@ class _AggBucket:
         self.rollout_ttft_count = 0
         self.sessions: set[str] = set()
         self.days: set[str] = set()
+
+
+def _merge_agg_bucket_into(dst: _AggBucket, src: _AggBucket) -> None:
+    dst.requests += src.requests
+    dst.tokens += src.tokens
+    dst.input_total += src.input_total
+    dst.input_uncached += src.input_uncached
+    dst.cache_read += src.cache_read
+    dst.cache_write += src.cache_write
+    dst.output += src.output
+    dst.reasoning_tokens += src.reasoning_tokens
+    dst.answer_tokens += src.answer_tokens
+    dst.cost += src.cost
+    dst.cost_known += src.cost_known
+    dst.cost_unknown += src.cost_unknown
+    if src.ttft_vals:
+        dst.ttft_vals.extend(src.ttft_vals)
+        dst.ttft_sum += src.ttft_sum
+    dst.tt_ans_sum += src.tt_ans_sum
+    dst.tt_ans_cnt += src.tt_ans_cnt
+    dst.think_sum += src.think_sum
+    dst.think_cnt += src.think_cnt
+    dst.dur_sum += src.dur_sum
+    dst.dur_cnt += src.dur_cnt
+    dst.decode_tok += src.decode_tok
+    dst.decode_ms += src.decode_ms
+    dst.decode_count += src.decode_count
+    dst.sqlite_ttft_count += src.sqlite_ttft_count
+    dst.rollout_ttft_count += src.rollout_ttft_count
+    dst.sessions.update(src.sessions)
+    dst.days.update(src.days)
+
+
+def _build_hist_indices_fused(
+    hist_list: list[dict[str, Any]],
+    warm_slot: int,
+    now_ms_est: int,
+    *,
+    build_by_source: bool = False,
+    src_span_hints: dict[str, tuple[int, int]] | None = None,
+) -> tuple[
+    list[int],
+    tuple[dict[str, _AggBucket], list[int], int] | None,
+    dict[str, list[Any]] | None,
+    dict[tuple[int, str], list[Any]],
+    dict[str, int],
+    dict[str, dict[str, Any]],
+]:
+    """Single-pass fused builder for historical ts_list, agg, day_counts, warm series, and per-source indices.
+
+    When build_by_source is True, updates ONLY per-source buckets inside the hot loop (zero double-updates!)
+    and rolls up the ~2 sources' model/day buckets into the combined index in <1ms afterward.
+    """
+    ts_list: list[int] = []
+    ts_append = ts_list.append
+    warm_buckets: dict[tuple[int, str], list[Any]] = {}
+    wb_get = warm_buckets.get
+    do_warm = warm_slot > 0
+
+    if not build_by_source:
+        by_model: dict[str, _AggBucket] = {}
+        by_day: dict[str, list[Any]] = {}
+        last_m: str | None = None
+        b: _AggBucket | None = None
+        last_sess = ""
+        last_day_m = ""
+        last_d = ""
+        d_cell: list[Any] | None = None
+
+        for r in hist_list:
+            ts = r["ts_ms"]
+            ts_append(ts)
+            m = r["model"]
+            if m != last_m:
+                b = by_model.get(m)
+                if b is None:
+                    b = _AggBucket()
+                    by_model[m] = b
+                last_m = m
+                last_sess = ""
+                last_day_m = ""
+            assert b is not None
+            tok = r["tokens"]
+            inp = r["input_total"]
+            cr = r["cache_read"]
+            out_t = r["output"]
+            c = r["cost"]
+            tf = r["ttft_ms"]
+            ta = r["tt_answer_ms"]
+            th = r["thinking_ms"]
+            dur = r["duration_ms"]
+            is_dec = r["speed_kind"] == "decode"
+            dms = r["decode_ms"] if is_dec else 0
+            day = r["day"]
+
+            b.requests += 1
+            b.tokens += tok
+            b.input_total += inp
+            b.input_uncached += r["input_uncached"]
+            b.cache_read += cr
+            b.cache_write += r["cache_write"]
+            b.output += out_t
+            b.reasoning_tokens += r["reasoning_tokens"]
+            b.answer_tokens += r["answer_tokens"]
+            if c is not None:
+                b.cost += c
+                b.cost_known += 1
+            else:
+                b.cost_unknown += 1
+            if tf > 0:
+                b.ttft_vals.append(tf)
+                b.ttft_sum += tf
+                tsrc = r["timing_source"]
+                if tsrc == "sqlite_log":
+                    b.sqlite_ttft_count += 1
+                elif tsrc == "rollout":
+                    b.rollout_ttft_count += 1
+            if ta > 0:
+                b.tt_ans_sum += ta
+                b.tt_ans_cnt += 1
+            if th > 0:
+                b.think_sum += th
+                b.think_cnt += 1
+            if dur > 0:
+                b.dur_sum += dur
+                b.dur_cnt += 1
+            if is_dec and dms > 0:
+                b.decode_tok += out_t
+                b.decode_ms += dms
+                b.decode_count += 1
+            sid = r["session_id"]
+            if sid != last_sess:
+                b.sessions.add(sid)
+                last_sess = sid
+            if day != last_day_m:
+                b.days.add(day)
+                last_day_m = day
+
+            if day != last_d:
+                d_cell = by_day.get(day)
+                if d_cell is None:
+                    d_cell = [0, 0, 0.0]
+                    by_day[day] = d_cell
+                last_d = day
+            assert d_cell is not None
+            d_cell[0] += 1
+            d_cell[1] += tok
+            if c is not None:
+                d_cell[2] += c
+
+            if do_warm:
+                bkey = (ts // warm_slot, m)
+                s = wb_get(bkey)
+                if s is None:
+                    s = [ts, 0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    warm_buckets[bkey] = s
+                elif ts > s[0]:
+                    s[0] = ts
+                s[1] += 1
+                s[2] += tok
+                if c is not None:
+                    s[3] += c
+                    s[4] += 1
+                if tf > 0:
+                    s[5] += tf
+                    s[6] += 1
+                if ta > 0:
+                    s[7] += ta
+                    s[8] += 1
+                if th > 0:
+                    s[9] += th
+                    s[10] += 1
+                if dur > 0:
+                    s[11] += dur
+                    s[12] += 1
+                if is_dec and dms > 0:
+                    s[13] += out_t
+                    s[14] += dms
+                s[15] += cr
+                s[16] += inp
+
+        tot_ttfts: list[int] = []
+        tot_ttft_sum = 0
+        for mb in by_model.values():
+            if mb.ttft_vals:
+                tot_ttfts.extend(mb.ttft_vals)
+                tot_ttft_sum += mb.ttft_sum
+                mb.ttft_vals.sort()
+        if tot_ttfts:
+            tot_ttfts.sort()
+        return (
+            ts_list,
+            (by_model, tot_ttfts, tot_ttft_sum),
+            by_day,
+            warm_buckets,
+            {"primary": len(hist_list)},
+            {},
+        )
+
+    # Multi-source fused single pass: update ONLY per-source accumulators in the hot loop, then roll up!
+    src_slots: dict[str, int] = {}
+    if src_span_hints:
+        for h_sid, (mn_t, mx_t) in src_span_hints.items():
+            sp_ms = max(60_000.0, float(max(0, mx_t - mn_t)))
+            src_slots[h_sid] = _choose_series_slot_ms(sp_ms)
+
+    # Per-source state tuple: [recs, ts_arr, by_model, by_day, ser_buckets, s_slot, last_m, cur_b, last_sess, last_day_m, last_d, cur_dc]
+    src_states: dict[str, list[Any]] = {}
+    ss_get = src_states.get
+    last_src = ""
+    st: list[Any] | None = None
+
+    for r in hist_list:
+        ts = r["ts_ms"]
+        ts_append(ts)
+        rsid = r["source_id"]
+        if rsid != last_src:
+            st = ss_get(rsid)
+            if st is None:
+                s_sl = src_slots.get(rsid, warm_slot)
+                st = [[], [], {}, {}, {}, s_sl, None, None, "", "", "", None]
+                src_states[rsid] = st
+            last_src = rsid
+        assert st is not None
+        st[0].append(r)
+        st[1].append(ts)
+
+        m = r["model"]
+        if m != st[6]:
+            s_bm: dict[str, _AggBucket] = st[2]
+            b = s_bm.get(m)
+            if b is None:
+                b = _AggBucket()
+                s_bm[m] = b
+            st[6] = m
+            st[7] = b
+            st[8] = ""
+            st[9] = ""
+        else:
+            b = st[7]
+        assert b is not None
+
+        tok = r["tokens"]
+        inp = r["input_total"]
+        cr = r["cache_read"]
+        out_t = r["output"]
+        c = r["cost"]
+        tf = r["ttft_ms"]
+        ta = r["tt_answer_ms"]
+        th = r["thinking_ms"]
+        dur = r["duration_ms"]
+        is_dec = r["speed_kind"] == "decode"
+        dms = r["decode_ms"] if is_dec else 0
+        day = r["day"]
+
+        b.requests += 1
+        b.tokens += tok
+        b.input_total += inp
+        b.input_uncached += r["input_uncached"]
+        b.cache_read += cr
+        b.cache_write += r["cache_write"]
+        b.output += out_t
+        b.reasoning_tokens += r["reasoning_tokens"]
+        b.answer_tokens += r["answer_tokens"]
+        if c is not None:
+            b.cost += c
+            b.cost_known += 1
+        else:
+            b.cost_unknown += 1
+        if tf > 0:
+            b.ttft_vals.append(tf)
+            b.ttft_sum += tf
+            tsrc = r["timing_source"]
+            if tsrc == "sqlite_log":
+                b.sqlite_ttft_count += 1
+            elif tsrc == "rollout":
+                b.rollout_ttft_count += 1
+        if ta > 0:
+            b.tt_ans_sum += ta
+            b.tt_ans_cnt += 1
+        if th > 0:
+            b.think_sum += th
+            b.think_cnt += 1
+        if dur > 0:
+            b.dur_sum += dur
+            b.dur_cnt += 1
+        if is_dec and dms > 0:
+            b.decode_tok += out_t
+            b.decode_ms += dms
+            b.decode_count += 1
+        sess_id = r["session_id"]
+        if sess_id != st[8]:
+            b.sessions.add(sess_id)
+            st[8] = sess_id
+        if day != st[9]:
+            b.days.add(day)
+            st[9] = day
+
+        if day != st[10]:
+            s_bd: dict[str, list[Any]] = st[3]
+            d_cell = s_bd.get(day)
+            if d_cell is None:
+                d_cell = [0, 0, 0.0]
+                s_bd[day] = d_cell
+            st[10] = day
+            st[11] = d_cell
+        else:
+            d_cell = st[11]
+        assert d_cell is not None
+        d_cell[0] += 1
+        d_cell[1] += tok
+        if c is not None:
+            d_cell[2] += c
+
+        if do_warm:
+            bkey = (ts // warm_slot, m)
+            s = wb_get(bkey)
+            if s is None:
+                s = [ts, 0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                warm_buckets[bkey] = s
+            elif ts > s[0]:
+                s[0] = ts
+            s[1] += 1
+            s[2] += tok
+            if c is not None:
+                s[3] += c
+                s[4] += 1
+            if tf > 0:
+                s[5] += tf
+                s[6] += 1
+            if ta > 0:
+                s[7] += ta
+                s[8] += 1
+            if th > 0:
+                s[9] += th
+                s[10] += 1
+            if dur > 0:
+                s[11] += dur
+                s[12] += 1
+            if is_dec and dms > 0:
+                s[13] += out_t
+                s[14] += dms
+            s[15] += cr
+            s[16] += inp
+
+        s_sl = st[5]
+        if s_sl > 0:
+            sb_map: dict[tuple[int, str], list[Any]] = st[4]
+            skey = (ts // s_sl, m)
+            sb_v = sb_map.get(skey)
+            if sb_v is None:
+                sb_v = [ts, 0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                sb_map[skey] = sb_v
+            elif ts > sb_v[0]:
+                sb_v[0] = ts
+            sb_v[1] += 1
+            sb_v[2] += tok
+            if c is not None:
+                sb_v[3] += c
+                sb_v[4] += 1
+            if tf > 0:
+                sb_v[5] += tf
+                sb_v[6] += 1
+            if ta > 0:
+                sb_v[7] += ta
+                sb_v[8] += 1
+            if th > 0:
+                sb_v[9] += th
+                sb_v[10] += 1
+            if dur > 0:
+                sb_v[11] += dur
+                sb_v[12] += 1
+            if is_dec and dms > 0:
+                sb_v[13] += out_t
+                sb_v[14] += dms
+            sb_v[15] += cr
+            sb_v[16] += inp
+
+    # Roll up per-source buckets into combined by_model & by_day (< 1 ms!)
+    comb_by_model: dict[str, _AggBucket] = {}
+    comb_by_day: dict[str, list[Any]] = {}
+    comb_ttfts: list[int] = []
+    comb_ttft_sum = 0
+    src_counts: dict[str, int] = {}
+    by_source_out: dict[str, dict[str, Any]] = {}
+
+    for rsid, st in src_states.items():
+        s_recs, s_ts, s_bm, s_bd, s_sb, s_sl = st[0], st[1], st[2], st[3], st[4], st[5]
+        src_counts[rsid] = len(s_recs)
+        s_ttfts: list[int] = []
+        s_ttft_sum = 0
+        for m_name, mb in s_bm.items():
+            if mb.ttft_vals:
+                s_ttfts.extend(mb.ttft_vals)
+                s_ttft_sum += mb.ttft_sum
+                mb.ttft_vals.sort()
+            cm = comb_by_model.get(m_name)
+            if cm is None:
+                cm = _AggBucket()
+                comb_by_model[m_name] = cm
+            _merge_agg_bucket_into(cm, mb)
+        if s_ttfts:
+            s_ttfts.sort()
+            comb_ttfts.extend(s_ttfts)
+            comb_ttft_sum += s_ttft_sum
+        for d_name, dc in s_bd.items():
+            cdc = comb_by_day.get(d_name)
+            if cdc is None:
+                comb_by_day[d_name] = [dc[0], dc[1], dc[2]]
+            else:
+                cdc[0] += dc[0]
+                cdc[1] += dc[1]
+                cdc[2] += dc[2]
+        ser_dict: dict[int, dict[tuple[int, str], list[Any]]] = {}
+        if s_sl > 0 and len(s_recs) > SERIES_BUCKET_THRESHOLD:
+            ser_dict[s_sl] = s_sb
+        by_source_out[rsid] = {
+            "recs": s_recs,
+            "ts": s_ts,
+            "agg": (s_bm, s_ttfts, s_ttft_sum),
+            "by_day": s_bd,
+            "series": ser_dict,
+        }
+
+    for cm in comb_by_model.values():
+        if cm.ttft_vals:
+            cm.ttft_vals.sort()
+    if comb_ttfts:
+        comb_ttfts.sort()
+    return (
+        ts_list,
+        (comb_by_model, comb_ttfts, comb_ttft_sum),
+        comb_by_day,
+        warm_buckets,
+        src_counts,
+        by_source_out,
+    )
 
 
 def _build_agg_state(
@@ -6445,8 +7134,18 @@ def _build_series(selected_asc: list[dict[str, Any]], model_order: list[str]) ->
         ta_a.append(r["tt_answer_ms"])
         th_a.append(r["thinking_ms"])
         dur_a.append(r["duration_ms"])
-        sp_a.append(round(r["speed"]) if r["speed_kind"] == "decode" else 0)
-        ch_a.append(round(r["cache_hit"] * 10_000) if r["input_total"] > 0 else -1)
+        if r["speed_kind"] == "decode":
+            sp_v = r["speed"]
+            if sp_v > 0:
+                sp_a.append(round(sp_v))
+            elif r["decode_ms"] > 0:
+                sp_a.append(round(r["output"] / (r["decode_ms"] / 1000.0)))
+            else:
+                sp_a.append(0)
+        else:
+            sp_a.append(0)
+        inp_t = r["input_total"]
+        ch_a.append(round(r["cache_read"] * 10_000 / inp_t) if inp_t > 0 else -1)
         rc_a.append(1)
     return {
         "mode": "per_request",

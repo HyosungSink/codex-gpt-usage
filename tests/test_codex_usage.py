@@ -3002,6 +3002,70 @@ console.log("R5_ALL_OK");
             finally:
                 self._restore_env(old_env)
 
+    def test_v141_lazy_display_and_fused_hist_indices_exact_parity(self) -> None:
+        """Verify Wave-2 lazy display hydration and single-pass fused multi-source index builder match reference exactly."""
+        tz_sig = module._current_tz_sig()
+        base_ms = 1_785_000_000_000
+        # 23-tuples covering decode, e2e, e2e_lower_bound, priority tier, unpriced model, and zero-input edge cases
+        raw_rows = [
+            # decode speed (ttft=500ms, dur=2500ms, dec=2000ms, out=100)
+            ("s1", 1, base_ms, "r1", "gpt-6.3-astra", "gpt-6.3-astra", "high", "priority", "Codex", 20000, 15000, 0, 100, 30, base_ms - 2500, "prev_turn", base_ms - 2000, "reasoning", base_ms - 1500, 400, base_ms, 2, []),
+            # e2e speed (decode_ms < 400 -> e2e)
+            ("s1", 2, base_ms + 5000, "r2", "gpt-6.2-sol", "gpt-6.2-sol", "", "", "Codex", 10000, 8000, 0, 20, 0, base_ms + 4000, "user_message", base_ms + 4700, "message", base_ms + 4700, 0, base_ms + 5000, 3, []),
+            # e2e_lower_bound (no first_item_ms, dur=2000ms, out=60)
+            ("s2", 1, base_ms + 90_000, "r3", "gpt-5.2-codex", "gpt-5.2-codex", "medium", "", "Codex", 5000, 0, 0, 60, 10, base_ms + 88_000, "user_message", None, "", None, 0, base_ms + 90_000, 1, []),
+            # unpriced model & zero input
+            ("s2", 2, base_ms + 900_000, "r4", "unknown-custom-x", "unknown-custom-x", "", "", "Codex", 0, 0, 0, 0, 0, None, "", None, "", None, 0, None, 0, []),
+        ]
+        validated = module._validate_packed_rows(raw_rows)
+        self.assertIsNotNone(validated)
+        assert validated is not None
+
+        eager_p = module._enrich_packed_hist_rows(validated[:2], tz_sig, source_id="primary", lazy_display=False)
+        lazy_p = module._enrich_packed_hist_rows(validated[:2], tz_sig, source_id="primary", lazy_display=True)
+        eager_m = module._enrich_packed_hist_rows(validated[2:], tz_sig, source_id="src_mini", lazy_display=False)
+        lazy_m = module._enrich_packed_hist_rows(validated[2:], tz_sig, source_id="src_mini", lazy_display=True)
+
+        # Verify lazy hydration produces bit-for-bit identical records to eager enrichment
+        for e_rec, l_rec in zip(eager_p + eager_m, lazy_p + lazy_m):
+            hydrated = module._materialize_display_record(dict(l_rec), tz_sig)
+            self.assertEqual(hydrated, e_rec)
+
+        # Verify _build_hist_indices_fused matches reference _build_agg_state + _build_day_counts + _fold_series_buckets
+        combined = sorted(lazy_p + lazy_m, key=module._SORT_TS_STEP)
+        warm_slot = 60_000
+        now_ms = base_ms + 1_000_000
+        src_spans = {
+            "primary": (base_ms, base_ms + 5000),
+            "src_mini": (base_ms + 90_000, base_ms + 900_000),
+        }
+        ts_list, agg_fused, day_fused, ser_fused, src_cnts, by_src = module._build_hist_indices_fused(
+            combined, warm_slot, now_ms, build_by_source=True, src_span_hints=src_spans
+        )
+        self.assertEqual(ts_list, [r["ts_ms"] for r in combined])
+        self.assertEqual(src_cnts, {"primary": 2, "src_mini": 2})
+
+        ref_tot, ref_models = module._aggregate_records(combined)
+        assert agg_fused is not None
+        fus_tot, fus_models = module._merge_finalize_agg(agg_fused, ({}, [], 0))
+        self.assertEqual(fus_tot, ref_tot)
+        self.assertEqual(fus_models, ref_models)
+        self.assertEqual(day_fused, module._build_day_counts(combined))
+
+        ref_ser_b: dict[tuple[int, str], list[object]] = {}
+        module._fold_series_buckets(combined, warm_slot, ref_ser_b)
+        self.assertEqual(ser_fused, ref_ser_b)
+
+        # Per-source parity check
+        for sid, expected_recs in (("primary", lazy_p), ("src_mini", lazy_m)):
+            ent = by_src[sid]
+            self.assertEqual(ent["ts"], [r["ts_ms"] for r in expected_recs])
+            self.assertEqual(ent["by_day"], module._build_day_counts(expected_recs))
+            s_tot, s_models = module._merge_finalize_agg(ent["agg"], ({}, [], 0))
+            r_tot, r_models = module._aggregate_records(expected_recs)
+            self.assertEqual(s_tot, r_tot)
+            self.assertEqual(s_models, r_models)
+
 
 if __name__ == "__main__":
     unittest.main()
