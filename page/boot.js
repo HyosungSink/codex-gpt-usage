@@ -1,17 +1,25 @@
 (() => {
   let port = 3499;
-  const isZh = (navigator.language || "zh").toLowerCase().startsWith("zh");
+  let curLang = (navigator.language || "zh").toLowerCase().startsWith("zh") ? "zh" : "en";
   const spinEl = typeof document !== "undefined" ? document.getElementById("boot-spin") : null;
   const msgEl = typeof document !== "undefined" ? document.getElementById("boot-msg") : null;
   const retryEl = typeof document !== "undefined" ? document.getElementById("boot-retry") : null;
+  let errorTimer = null;
   const showError = () => {
     if (spinEl) spinEl.style.display = "none";
-    if (msgEl) msgEl.textContent = isZh ? "无法连接本地服务" : "Unable to reach local service";
-    if (retryEl) retryEl.style.display = "inline-block";
+    if (msgEl) msgEl.textContent = curLang === "zh" ? "无法连接本地服务" : "Unable to reach local service";
+    if (retryEl) {
+      retryEl.textContent = curLang === "zh" ? "重试" : "Retry";
+      retryEl.style.display = "inline-block";
+    }
   };
-  if (msgEl) msgEl.textContent = isZh ? "正在打开 Codex GPT 观测…" : "Opening Codex GPT Telemetry…";
+  const scheduleErrorTimer = () => {
+    if (typeof document === "undefined" || errorTimer !== null) return;
+    errorTimer = setTimeout(showError, 6000);
+  };
+  if (msgEl) msgEl.textContent = curLang === "zh" ? "正在打开 Codex GPT 观测…" : "Opening Codex GPT Telemetry…";
   if (retryEl) {
-    retryEl.textContent = isZh ? "重试" : "Retry";
+    retryEl.textContent = curLang === "zh" ? "重试" : "Retry";
     retryEl.addEventListener("click", () => { location.reload(); });
   }
 
@@ -45,25 +53,66 @@
     const h = String(hostname || "").toLowerCase();
     return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
   };
-  const isAllowedServiceUrl = (candidate) => {
+  const hasUnsafePathSegment = (rawPath) => {
+    const pathOnly = String(rawPath || "").split(/[?#]/)[0];
+    if (/\\|%5c/i.test(pathOnly)) return true;
+    const parts = pathOnly.split(/(?:\/|%2f)/i);
+    for (const part of parts) {
+      if (!part) continue;
+      let decoded = part;
+      try {
+        decoded = decodeURIComponent(part);
+      } catch {
+        return true;
+      }
+      const norm = decoded.trim();
+      if (norm === "." || norm === ".." || norm.includes("/") || norm.includes("\\")) {
+        return true;
+      }
+      if (/%2e|%2f|%5c/i.test(decoded)) return true;
+    }
+    return false;
+  };
+  const extractRawPath = (rawInput) => {
+    const s = String(rawInput || "");
+    if (!s) return "";
+    if (/^https?:\/\//i.test(s)) {
+      const idx = s.indexOf("/", s.indexOf("://") + 3);
+      return idx >= 0 ? s.slice(idx) : "/";
+    }
+    return s;
+  };
+  const isAllowedServiceUrl = (candidate, rawInput = "") => {
     if (!candidate || candidate.username || candidate.password) return false;
     if (candidate.protocol === "http:" && isLoopbackHost(candidate.hostname)) return true;
-    // Allow official `magpie web` reverse-proxied service on the same origin as the window
+    // Allow official `magpie web` reverse-proxied service on the same origin with a strict non-empty plugin segment
     try {
       const loc = new URL(location.href);
       if (
         (candidate.protocol === "http:" || candidate.protocol === "https:") &&
         candidate.origin === loc.origin &&
-        candidate.pathname.startsWith("/_magpie/service/")
+        /^\/_magpie\/service\/[^/]+\//.test(candidate.pathname) &&
+        !hasUnsafePathSegment(candidate.pathname) &&
+        (!rawInput || !hasUnsafePathSegment(extractRawPath(rawInput)))
       ) {
         return true;
       }
     } catch {}
     return false;
   };
+  const inferProxyFallback = () => {
+    try {
+      const loc = new URL(location.href);
+      const m = /^\/_magpie\/page\/([^/]+)\//.exec(loc.pathname);
+      if (m && !hasUnsafePathSegment(m[1]) && (loc.protocol === "http:" || loc.protocol === "https:")) {
+        return `${loc.origin}/_magpie/service/${m[1]}/`;
+      }
+    } catch {}
+    return `http://127.0.0.1:${port}/`;
+  };
 
   (async () => {
-    let lang = isZh ? "zh" : "en";
+    let lang = curLang;
     let theme = "";
 
     const [helloRes, optRes] = await Promise.allSettled([
@@ -74,6 +123,9 @@
     const hello = helloRes.status === "fulfilled" ? helloRes.value : null;
     if (typeof hello?.lang === "string" && hello.lang.trim()) {
       lang = hello.lang.toLowerCase().startsWith("zh") ? "zh" : "en";
+      curLang = lang;
+      if (msgEl) msgEl.textContent = curLang === "zh" ? "正在打开 Codex GPT 观测…" : "Opening Codex GPT Telemetry…";
+      if (retryEl) retryEl.textContent = curLang === "zh" ? "重试" : "Retry";
     }
     if (hello?.theme === "dark" || hello?.theme === "light") theme = hello.theme;
 
@@ -81,23 +133,13 @@
     const optPort = parsePort(options?.port);
     if (optPort !== null) port = optPort;
 
-    const inferProxyFallback = () => {
-      try {
-        const loc = new URL(location.href);
-        const m = /^\/_magpie\/page\/([^/]+)\//.exec(loc.pathname);
-        if (m && (loc.protocol === "http:" || loc.protocol === "https:")) {
-          return `${loc.origin}/_magpie/service/${m[1]}/`;
-        }
-      } catch {}
-      return `http://127.0.0.1:${port}/`;
-    };
     const fallback = inferProxyFallback();
     let target = "";
     try {
       const rawSvc = typeof window.magpie?.service === "string" ? window.magpie.service.trim() : "";
       if (rawSvc && (/^https?:\/\//i.test(rawSvc) || rawSvc.startsWith("/_magpie/service/"))) {
         const candidate = new URL(rawSvc, location.href);
-        if (isAllowedServiceUrl(candidate)) {
+        if (isAllowedServiceUrl(candidate, rawSvc)) {
           target = candidate.href;
         }
       }
@@ -106,7 +148,7 @@
     let url;
     try {
       url = new URL(target || fallback, location.href);
-      if (!isAllowedServiceUrl(url)) {
+      if (!isAllowedServiceUrl(url, target || fallback)) {
         url = new URL(fallback);
       }
     } catch {
@@ -114,16 +156,12 @@
     }
     url.searchParams.set("lang", lang);
     if (theme) url.searchParams.set("theme", theme);
-    if (typeof document !== "undefined") {
-      setTimeout(showError, 6000);
-    }
+    scheduleErrorTimer();
     location.replace(url.href);
   })().catch(() => {
     try {
-      if (typeof document !== "undefined") {
-        setTimeout(showError, 6000);
-      }
-      location.replace(`http://127.0.0.1:${port}/`);
+      scheduleErrorTimer();
+      location.replace(inferProxyFallback());
     } catch {
       showError();
     }

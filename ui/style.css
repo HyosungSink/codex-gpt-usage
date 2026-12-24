@@ -18,8 +18,8 @@
   --toggle-off-bg: #cbd5e1;
   --indigo: #4338ca;
   --indigo-soft: rgba(67, 56, 202, 0.12);
-  --amber: #b45309;
-  --amber-soft: rgba(180, 83, 9, 0.13);
+  --amber: #92400e;
+  --amber-soft: rgba(146, 64, 14, 0.13);
   --rose: #be123c;
   --rose-soft: rgba(190, 18, 60, 0.12);
   --green: #047857;
@@ -58,8 +58,8 @@
   --accent: #34d399;
   --accent-strong: #6ee7b7;
   --accent-soft: rgba(52, 211, 153, 0.17);
-  --accent-btn-bg: #059669;
-  --accent-btn-hover: #10b981;
+  --accent-btn-bg: #047857;
+  --accent-btn-hover: #065f46;
   --toggle-off-bg: #3b475c;
   --indigo: #818cf8;
   --indigo-soft: rgba(129, 140, 248, 0.19);
@@ -258,6 +258,10 @@ button { cursor: pointer; }
   height: 6px;
   border-radius: 50%;
   background: currentColor;
+}
+
+#zst-badge-slot {
+  display: contents;
 }
 
 .zst-badge {
@@ -871,6 +875,11 @@ button { cursor: pointer; }
   color: var(--accent-strong);
   font-size: 11px;
   font-weight: 600;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.filter-chip:hover {
+  border-color: var(--accent);
+  background: var(--surface-hover);
 }
 
 .search-wrap {
@@ -983,6 +992,10 @@ table.req-table {
 .badge-effort.eff-high { background: var(--amber-soft); color: var(--amber); }
 .badge-effort.eff-medium { background: var(--green-soft); color: var(--green); }
 .badge-effort.eff-low { background: var(--indigo-soft); color: var(--indigo); }
+:root[data-theme="dark"] .badge-effort.eff-low { color: #a5b4fc; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .badge-effort.eff-low { color: #a5b4fc; }
+}
 
 .badge-tier { background: var(--amber-soft); color: var(--amber); }
 .badge-src.exact { background: var(--accent-soft); color: var(--accent-strong); }

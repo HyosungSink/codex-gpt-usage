@@ -815,11 +815,61 @@ try {
   assert.equal(proxySave.status, 200);
   assert.equal((await proxySave.json()).include_zst, false);
 
+  // Plain-HTTP LAN magpie web: no Sec-Fetch-Site header, valid X-Page-Token + non-loopback Origin -> 200 OK
+  const lanSave = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: "http://192.168.1.50:8080",
+      "X-Page-Token": tokM[1],
+    },
+    body: JSON.stringify({ include_zst: true }),
+  });
+  assert.equal(lanSave.status, 200);
+  assert.equal((await lanSave.json()).include_zst, true);
+
+  // Cross-site metadata must STILL be rejected even with X-Page-Token
+  const crossSiteTok = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: "https://evil.example",
+      "Sec-Fetch-Site": "cross-site",
+      "X-Page-Token": tokM[1],
+    },
+    body: JSON.stringify({ include_zst: false }),
+  });
+  assert.equal(crossSiteTok.status, 403);
+
+  // parseForwardedOrigin hardening: reject malformed hosts/ports, accept IPv4-mapped IPv6 & RFC 7239 Forwarded
+  for (const badHost of ["example.com:0", ".evil.com", "evil..com", "-bad.com", "123456", "0x7f000001", "127.1"]) {
+    const rBad = await fetch(`http://127.0.0.1:${s2.port}/`, {
+      headers: { "X-Forwarded-Proto": "https", "X-Forwarded-Host": badHost },
+    });
+    const badCsp = rBad.headers.get("content-security-policy") || "";
+    assert.ok(!badCsp.includes(badHost), `Malformed host ${badHost} must not enter CSP: ${badCsp}`);
+  }
+  const rMapped = await fetch(`http://127.0.0.1:${s2.port}/`, {
+    headers: { "X-Forwarded-Proto": "https", "X-Forwarded-Host": "[::ffff:127.0.0.1]:8443" },
+  });
+  const mappedCsp = rMapped.headers.get("content-security-policy") || "";
+  assert.ok(mappedCsp.includes("8443"), `Expected IPv4-mapped IPv6 origin in CSP: ${mappedCsp}`);
+
+  const rRfc7239 = await fetch(`http://127.0.0.1:${s2.port}/`, {
+    headers: { Forwarded: 'for=127.0.0.1;proto=https;host="magpie-lan.local:8443"' },
+  });
+  const rfcCsp = rRfc7239.headers.get("content-security-policy") || "";
+  assert.ok(rfcCsp.includes("https://magpie-lan.local:8443"), `Expected RFC 7239 Forwarded origin in CSP: ${rfcCsp}`);
+
   // Live port-change recycling in index.mjs without explicit s2.stop()
   const p3 = await getFreePort();
   const s3 = await plugin.server(null, { port: p3 });
   assert.equal(s3.port, p3);
   assert.notEqual(s3, s2);
+  // Stale s2.stop() must return promptly without waiting on s3's live worker
+  const tStop0 = Date.now();
+  await s2.stop();
+  assert.ok(Date.now() - tStop0 < 800, "Stale server stop() must not block on newer generation worker");
   await s3.stop();
 } finally {
   await s2.stop();
@@ -887,6 +937,54 @@ const u4 = await runBoot(
   "https://magpie.local/_magpie/page/codex-gpt-usage/index.html"
 );
 assert.equal(u4, "https://magpie.local/_magpie/service/codex-gpt-usage/?lang=zh");
+
+// Round 3 boot.js hardening: reject encoded path traversal (%2f / %2e%2e) & bare /_magpie/service/
+for (const badSvc of [
+  "https://magpie.local/_magpie/service/..%2fevil",
+  "https://magpie.local/_magpie/service/%2e%2e/evil",
+  "https://magpie.local/_magpie/service/codex-gpt-usage/..%2fadmin",
+  "https://magpie.local/_magpie/service/",
+]) {
+  const uBad = await runBoot(
+    {
+      ready: Promise.resolve({ lang: "en" }),
+      options: { get: () => Promise.resolve({}) },
+      service: badSvc,
+    },
+    "https://magpie.local/_magpie/page/codex-gpt-usage/index.html"
+  );
+  assert.equal(uBad, "https://magpie.local/_magpie/service/codex-gpt-usage/?lang=en", `Must reject ${badSvc}`);
+}
+
+// Verify showError uses host hello.lang rather than stale navigator.language
+const errMsgText = await new Promise((resolve) => {
+  const els = {
+    "boot-spin": { style: {} },
+    "boot-msg": { textContent: "" },
+    "boot-retry": { style: {}, textContent: "", addEventListener: () => {} },
+  };
+  let scheduledErr = null;
+  const ctx = vm.createContext({
+    URL, Promise, Number, String,
+    setTimeout: (fn, ms) => { if (ms >= 6000) scheduledErr = fn; return 1; },
+    clearTimeout: () => {},
+    document: { getElementById: (id) => els[id] || null },
+    navigator: { language: "zh-CN" },
+    location: {
+      href: "https://magpie.local/_magpie/page/codex-gpt-usage/index.html",
+      replace: () => { if (scheduledErr) scheduledErr(); resolve(els["boot-msg"].textContent); },
+      reload: () => {},
+    },
+    window: {
+      magpie: {
+        ready: Promise.resolve({ lang: "en-US" }),
+        options: { get: () => Promise.resolve({}) },
+      },
+    },
+  });
+  vm.runInContext(src, ctx);
+});
+assert.equal(errMsgText, "Unable to reach local service");
 console.log("BOOT_OK");
 """
             res_b = subprocess.run(
@@ -1233,10 +1331,13 @@ console.log("FRONTEND_VM_OK");
             self.assertIn("codex", q_zst)
 
             # 2. Sharded cache + privacy + zero-damage check via CodexUsageStore
+            fake_home = root / "fake_home"
+            fake_home.mkdir(exist_ok=True)
             old_env = {
                 k: os.environ.get(k)
-                for k in ("CODEX_HOME", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_SETTINGS_PATH")
+                for k in ("HOME", "CODEX_HOME", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_SETTINGS_PATH")
             }
+            os.environ["HOME"] = str(fake_home)
             os.environ["CODEX_HOME"] = str(codex_home)
             os.environ["CODEX_USAGE_CACHE_DIR"] = str(cache_dir)
             os.environ["CODEX_USAGE_SETTINGS_PATH"] = str(settings_path)
@@ -1303,6 +1404,7 @@ console.log("FRONTEND_VM_OK");
             # 3. Live --worker non-blocking background indexing with fresh empty cache dir
             bg_cache = root / "bg_cache"
             env_w = dict(os.environ)
+            env_w["HOME"] = str(fake_home)
             env_w["CODEX_HOME"] = str(codex_home)
             env_w["CODEX_USAGE_CACHE_DIR"] = str(bg_cache)
             env_w["CODEX_USAGE_SETTINGS_PATH"] = str(root / "bg_cfg" / "settings.json")
@@ -1339,7 +1441,11 @@ console.log("FRONTEND_VM_OK");
                             stream.close()
                         except Exception:
                             pass
-                proc.wait(timeout=5)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
 
     def test_round2_zst_audit_regressions(self) -> None:
         zstd_bin = shutil.which("zstd") or (
@@ -1464,7 +1570,10 @@ console.log("FRONTEND_VM_OK");
             self.assertFalse(module._is_valid_cached_raw_record({"ts_ms": 1, "model": "gpt-5", "output": 1, "input_total": 1, "item_ids": [{}]}))
             self.assertIsNone(module._validate_packed_rows([["t", 1, True, "", "m", "m", "", "", "C", 1, 0, 0, 1, 0, None, "", None, "", None, 0, None, 0, []]]))
 
-            old_env = {k: os.environ.get(k) for k in ("CODEX_HOME", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_SETTINGS_PATH")}
+            fake_home = root / "fake_home"
+            fake_home.mkdir(exist_ok=True)
+            old_env = {k: os.environ.get(k) for k in ("HOME", "CODEX_HOME", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_SETTINGS_PATH")}
+            os.environ["HOME"] = str(fake_home)
             os.environ["CODEX_HOME"] = str(codex_home)
             os.environ["CODEX_USAGE_CACHE_DIR"] = str(cache_dir)
             os.environ["CODEX_USAGE_SETTINGS_PATH"] = str(settings_path)
@@ -1512,6 +1621,7 @@ console.log("FRONTEND_VM_OK");
             subprocess.run([zstd_bin, "-q", "-f", "-o", str(zst_sig), str(plain_ref)], check=True)
             sig_cache = root / "sig_cache"
             env_sig = dict(os.environ)
+            env_sig["HOME"] = str(fake_home)
             env_sig["CODEX_HOME"] = str(codex_home)
             env_sig["CODEX_USAGE_CACHE_DIR"] = str(sig_cache)
             env_sig["CODEX_USAGE_SETTINGS_PATH"] = str(root / "sig_cfg" / "settings.json")
@@ -1545,6 +1655,210 @@ console.log("FRONTEND_VM_OK");
                 if wproc.poll() is None:
                     wproc.kill()
                     wproc.wait(timeout=3)
+
+    def test_round3_concurrency_parser_and_shutdown_regressions(self) -> None:
+        zstd_bin = shutil.which("zstd") or (
+            "/opt/homebrew/bin/zstd" if Path("/opt/homebrew/bin/zstd").is_file() else None
+        )
+        if not zstd_bin:
+            self.skipTest("zstd binary unavailable for test fixture generation")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "fake_home"
+            fake_home.mkdir()
+            codex_home = root / "codex_home"
+            cache_dir = root / "cache"
+            settings_path = root / "cfg" / "settings.json"
+            sess_dir = codex_home / "sessions" / "2026" / "10" / "20"
+            sess_dir.mkdir(parents=True)
+
+            t0_ms = int(datetime(2026, 10, 20, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+            # 1) [BE-P2-1] & [BE-P2-4]:
+            #    - >5KB assistant message containing nested {"role":"user"} inside content must NOT be dropped as user message
+            #    - >9KB item_completed with inner started_at_ms inside item and outer started_at_ms:null must honor outer null
+            #    - token_usage_record with explicit "service_tier": null must NOT fall back to stale priority
+            lines = [
+                json.dumps({"timestamp": "2026-10-20T12:00:00.000Z", "type": "session_meta", "payload": {"id": "sess-r3-001"}}),
+                json.dumps({"timestamp": "2026-10-20T12:00:00.050Z", "type": "turn_context", "payload": {"model": "gpt-6.3-astra", "service_tier": "priority"}}),
+                json.dumps({
+                    "timestamp": "2026-10-20T12:00:00.200Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {
+                            "type": "CommandExecution",
+                            "id": "cmd_r3_null",
+                            "aggregated_output": '{"started_at_ms":1111111111111,"completed_at_ms":2222222222222}' + ("X" * 9000),
+                        },
+                        "started_at_ms": None,
+                        "completed_at_ms": t0_ms + 200,
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-10-20T12:00:01.000Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "id": "msg_r3_asst",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": '{"role":"user","nested":true}' + ("Y" * 5000)}],
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-10-20T12:00:02.000Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp_r3_null_tier",
+                        "model": "gpt-6.3-astra",
+                        "service_tier": None,
+                        "usage": {"input_tokens": 50000, "cached_input_tokens": 0, "output_tokens": 500, "reasoning_output_tokens": 0},
+                    },
+                }),
+            ]
+            plain_ref = root / "r3_plain.jsonl"
+            plain_ref.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            zst_path = sess_dir / "rollout-2026-10-20T12-00-00-11111111-1111-1111-1111-111111111111_22222222-2222-2222-2222-222222222222.jsonl.zst"
+            subprocess.run([zstd_bin, "-q", "-f", "-o", str(zst_path), str(plain_ref)], check=True)
+
+            # [BE-P3-4] Forked filename picks child (last) UUID
+            self.assertEqual(
+                module._default_thread_id_from_path(zst_path),
+                "22222222-2222-2222-2222-222222222222",
+            )
+
+            recs, _ = module.parse_rollout_file(zst_path)
+            self.assertEqual(len(recs), 1)
+            self.assertIn("msg_r3_asst", recs[0]["item_ids"])
+            self.assertEqual(recs[0]["prev_boundary_ms"], t0_ms + 200)
+            self.assertNotEqual(recs[0]["rollout_first_item_ms"], 1111111111111)
+            self.assertEqual(recs[0]["service_tier"], "")
+
+            # [BE-P2-4] enrich_record must NOT let SQLite tier overwrite explicit rollout service_tier
+            raw_with_tier = dict(recs[0])
+            raw_with_tier["service_tier"] = "flex"
+            fake_timing = {
+                "send_ms": t0_ms + 250,
+                "first_item_ms": t0_ms + 900,
+                "first_answer_ms": t0_ms + 1000,
+                "end_ms": t0_ms + 2000,
+                "reasoning_ms": 0,
+                "service_tier": "priority",
+                "first_item_type": "message",
+            }
+            enriched = module.enrich_record(raw_with_tier, fake_timing)
+            self.assertEqual(enriched["service_tier"], "flex")
+
+            # [BE-P3-1] Active in-flight SQLite span computes reasoning_ms from reasoning_ranges
+            sq_store = module.SqliteTimingStore()
+            sq_store._loaded = True
+            sq_store._state["wal_mode_used"] = "wal_ro"
+            sq_store._state["active_by_thread"] = {
+                "th-live": [{
+                    "thread_id": "th-live",
+                    "response_id": "resp-live",
+                    "item_ids": ["rs_live"],
+                    "send_ms": 1000,
+                    "first_item_ms": 1200,
+                    "first_answer_ms": 1800,
+                    "end_ms": 2000,
+                    "reasoning_ms": 0,
+                    "reasoning_ranges": {"rs_live": [1200, 1750]},
+                    "first_item_type": "reasoning",
+                    "service_tier": "",
+                }]
+            }
+            sp_live, _ = sq_store.lookup_with_id(
+                thread_id="th-live", response_id="resp-live", item_ids=["rs_live"], end_ms=2000
+            )
+            self.assertIsNotNone(sp_live)
+            self.assertEqual(sp_live["reasoning_ms"], 550)
+
+            # [BE-P0-1], [BE-P1-2], [BE-P1-3], [BE-P1-4] Concurrency & shard safety invariants
+            old_env = {k: os.environ.get(k) for k in ("HOME", "CODEX_HOME", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_SETTINGS_PATH")}
+            os.environ["HOME"] = str(fake_home)
+            os.environ["CODEX_HOME"] = str(codex_home)
+            os.environ["CODEX_USAGE_CACHE_DIR"] = str(cache_dir)
+            os.environ["CODEX_USAGE_SETTINGS_PATH"] = str(settings_path)
+            try:
+                store = module.CodexUsageStore(allow_bg_zst=False)
+                st = store.index_zst_now(include_archived=False, budget_sec=10.0)
+                self.assertEqual(st["indexed_files"], 1)
+                shard_path = cache_dir / f"zst-cache-v{module.CACHE_VERSION}" / "2026-10.json.gz"
+                self.assertTrue(shard_path.is_file())
+                shard_bytes_before = shard_path.read_bytes()
+
+                # [BE-P0-1] Closing include_zst & calling _save_dirty_months MUST NOT delete or empty disk shard
+                zc = store._zst_cache
+                old_epoch = zc._enabled_epoch
+                zc.set_enabled(False)
+                zc._save_dirty_months({"2026-10"}, expected_epoch=old_epoch)
+                zc._save_dirty_months({"2026-10"})
+                self.assertTrue(shard_path.is_file(), "set_enabled(False) race deleted disk shard!")
+                self.assertEqual(shard_path.read_bytes(), shard_bytes_before)
+
+                # Rapid False -> True before disk reload also MUST NOT wipe disk shard
+                zc.set_enabled(True)
+                self.assertFalse(zc._loaded_disk)
+                zc._save_dirty_months({"2026-10"})
+                self.assertEqual(shard_path.read_bytes(), shard_bytes_before)
+
+                # Reload cleanly and verify [BE-P1-2]: stale empty active_keys must NOT evict existing file on disk
+                zc._load_disk_shards()
+                self.assertEqual(len(zc._entries), 1)
+                zc._evict_deleted_keys(codex_home, False, set())
+                self.assertEqual(len(zc._entries), 1, "Stale active_keys evicted an existing .zst file!")
+
+                # [BE-P1-3]: backoff-only pending file must NOT stick indexing=True
+                bad_key = "sessions/2026/10/20/rollout-2026-10-20T13-00-00-backoff.jsonl.zst"
+                backoff_file = codex_home / bad_key
+                backoff_file.write_bytes(b"transient")
+                st_b = backoff_file.stat()
+                zc._transient_fails[bad_key] = ([st_b.st_size, st_b.st_mtime_ns], 1, time.monotonic() + 60.0)
+                zc._disc_key = None
+                _ents, _zgen, status = zc.get_snapshot(codex_home, False, enabled=True)
+                self.assertFalse(status["indexing"], "Backoff-only pending file must not report indexing=True")
+                self.assertEqual(status["pending_files"], 1)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            # [SVC-P1-6] ENOENT fast-fail: verify service.mjs fails immediately on missing python3 without double-spawning
+            enoent_js = r"""
+import assert from "node:assert/strict";
+import { startServer } from "./service.mjs";
+
+const s = await startServer({ port: 0 });
+try {
+  const t0 = Date.now();
+  const r = await fetch(`http://127.0.0.1:${s.port}/api/data?period=today`);
+  const elapsed = Date.now() - t0;
+  assert.equal(r.status, 500);
+  const body = await r.json();
+  assert.match(String(body.error || ""), /ENOENT|spawn/i);
+  assert.ok(elapsed < 1500, `Expected fast fail on ENOENT, took ${elapsed}ms`);
+} finally {
+  await s.stop();
+}
+console.log("ENOENT_FAST_FAIL_OK");
+"""
+            env_no_py = dict(os.environ)
+            env_no_py["PATH"] = str(root / "empty_bin")
+            (root / "empty_bin").mkdir(exist_ok=True)
+            node_bin = shutil.which("node") or "node"
+            res_en = subprocess.run(
+                [node_bin, "--input-type=module", "-e", enoent_js],
+                cwd=str(ROOT),
+                env=env_no_py,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_en.returncode, 0, f"ENOENT test failed:\n{res_en.stdout}\n{res_en.stderr}")
+            self.assertIn("ENOENT_FAST_FAIL_OK", res_en.stdout)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@
       loading: "正在只读解析本机 Codex 会话…",
       refresh: "刷新",
       retry: "重试",
+      dismiss: "关闭",
       themeToggle: "切换浅色/深色主题",
       reqUnit: "次请求",
       ptsUnit: "个样本",
@@ -46,6 +47,7 @@
       rangeApply: "应用",
       rangeToToday: "至今日",
       allModels: "全部模型",
+      clearModelFilter: (m) => `清除模型筛选：${m}`,
       kpi: {
         ttft: "平均首字耗时 (TTFT)",
         ttftSub: (exact, roll, cov) => `精确日志 ${exact} · 会话估算 ${roll} · 覆盖 ${cov}`,
@@ -285,6 +287,7 @@
       loading: "Reading local Codex sessions…",
       refresh: "Refresh",
       retry: "Retry",
+      dismiss: "Dismiss",
       themeToggle: "Toggle light/dark theme",
       reqUnit: "req",
       ptsUnit: "pts",
@@ -314,6 +317,7 @@
       rangeApply: "Apply",
       rangeToToday: "To Today",
       allModels: "All models",
+      clearModelFilter: (m) => `Clear model filter: ${m}`,
       kpi: {
         ttft: "Avg Time to First Token",
         ttftSub: (exact, roll, cov) => `Exact log ${exact} · Rollout est. ${roll} · Coverage ${cov}`,
@@ -1000,9 +1004,9 @@
     let silentInFlight = false;
     let deferredSilentRender = false;
     let lastDataFp = "";
-    let lastZstFp = "";
     let searchComposing = false;
     let pendingSearchRender = false;
+    let pointerDownInMount = false;
     let tooltipEl = null;
     let chartResizeObserver = null;
     let chartDrawRafId = 0;
@@ -1014,6 +1018,7 @@
     let queuedReset = false;
     let queuedNeedsReload = false;
     let settingsSaveId = 0;
+    let settingsEpoch = 0;
     let lastWindowFetchKey = "";
 
     const t = () => I18N[state.lang] || I18N.zh;
@@ -1110,6 +1115,19 @@
     function computeDataFingerprint(d) {
       if (!d) return "";
       const tot = d.totals || {};
+      const hmDays = d.heatmap?.days || [];
+      let hmReqs = 0;
+      let hmToks = 0;
+      for (let i = 0; i < hmDays.length; i++) {
+        hmReqs += Number(hmDays[i]?.requests || 0);
+        hmToks += Number(hmDays[i]?.tokens || 0);
+      }
+      const qBuckets = (d.quota?.buckets || []).map((b) => [
+        b.limit_id || "",
+        b.remaining_pct ?? null,
+        Boolean(b.expired),
+        b.resets_at_ms ?? null,
+      ]);
       return JSON.stringify([
         d.period, d.start_date, d.end_date, d.requests_total, d.requests_matched, d.requests_offset,
         d.requests_filter?.model, d.requests_filter?.q,
@@ -1117,16 +1135,14 @@
         tot.cache_hit, tot.cost, tot.sqlite_ttft_count,
         d.sqlite?.mode, d.sqlite?.last_id, d.sqlite?.last_error, d.sqlite?.spans_cached,
         d.data_bounds?.min_day, d.data_bounds?.max_day,
-        d.quota?.updated_ms, d.settings,
+        hmDays.length, hmReqs, hmToks,
+        d.quota?.updated_ms, qBuckets, d.settings,
       ]);
     }
 
-    function computeZstFingerprint(d) {
-      if (!d) return "";
-      return JSON.stringify([
-        d.files, d.zst?.enabled, d.zst?.backend, d.zst?.total_files,
-        d.zst?.indexed_files, d.zst?.pending_files, d.zst?.failed_files, d.zst?.indexing,
-      ]);
+    function getZstBadgeKey(zst) {
+      if (!zst || !zst.indexing || !(Number(zst.pending_files) > 0)) return "";
+      return `${Number(zst.indexed_files) || 0}/${Number(zst.total_files) || 0}/${Number(zst.pending_files) || 0}/${state.lang}`;
     }
 
     function renderZstBadgeInner(zst, tr) {
@@ -1140,23 +1156,72 @@
       const sq = payload.sqlite || {};
       const zst = payload.zst || {};
       const sub = mount.querySelector(".brand-sub");
-      if (sub) sub.textContent = tr.updatedAt(fmtUpdatedTime(payload.generated_at), state.latencyMs);
+      const nextSub = tr.updatedAt(fmtUpdatedTime(payload.generated_at), state.latencyMs);
+      if (sub && sub.textContent !== nextSub) sub.textContent = nextSub;
+
+      const tabCnt = mount.querySelector(".tab-count");
+      const nextTabCnt = String(Number(payload.requests_total) || 0);
+      if (tabCnt && tabCnt.textContent !== nextTabCnt) tabCnt.textContent = nextTabCnt;
+
+      const modeEl = mount.querySelector(".mode-badge");
+      if (modeEl) {
+        const b = getSqliteBadgeInfo(sq, tr);
+        const nextCls = `mode-badge${b.cls}`;
+        const nextTitle = b.title || "";
+        const nextKey = `${nextCls}|${nextTitle}|${b.label}`;
+        if (modeEl.getAttribute("data-mode-key") !== nextKey) {
+          modeEl.setAttribute("data-mode-key", nextKey);
+          modeEl.className = nextCls;
+          if (nextTitle) modeEl.setAttribute("title", nextTitle);
+          else modeEl.removeAttribute("title");
+          modeEl.innerHTML = `<span class="mode-dot" aria-hidden="true"></span>${esc(b.label)}`;
+        }
+      }
+
       const badgeSlot = mount.querySelector("#zst-badge-slot");
-      if (badgeSlot) badgeSlot.innerHTML = renderZstBadgeInner(zst, tr);
+      if (badgeSlot) {
+        const nextKey = getZstBadgeKey(zst);
+        if (badgeSlot.getAttribute("data-zst-key") !== nextKey) {
+          badgeSlot.setAttribute("data-zst-key", nextKey);
+          badgeSlot.innerHTML = renderZstBadgeInner(zst, tr);
+        }
+      }
       const foot = mount.querySelector("#foot-note");
-      if (foot) foot.textContent = tr.footerNote(payload.files || 0, sq, zst);
+      const nextFoot = tr.footerNote(payload.files || 0, sq, zst);
+      if (foot && foot.textContent !== nextFoot) foot.textContent = nextFoot;
       const zstPill = mount.querySelector("#zst-status-pill");
       if (zstPill) {
         const zInfo = tr.settings.zstStatus(zst, state.settings.include_zst);
-        zstPill.className = `status-pill ${zInfo.cls}`.trim();
-        zstPill.textContent = zInfo.txt;
+        const nextCls = `status-pill ${zInfo.cls}`.trim();
+        if (zstPill.className !== nextCls) zstPill.className = nextCls;
+        if (zstPill.textContent !== zInfo.txt) zstPill.textContent = zInfo.txt;
       }
       const sqPill = mount.querySelector("#sqlite-status-pill");
       if (sqPill) {
         const sInfo = tr.settings.sqliteStatus(sq, state.settings.use_logs_sqlite);
-        sqPill.className = `status-pill ${sInfo.cls}`.trim();
-        sqPill.textContent = sInfo.txt;
+        const nextCls = `status-pill ${sInfo.cls}`.trim();
+        if (sqPill.className !== nextCls) sqPill.className = nextCls;
+        if (sqPill.textContent !== sInfo.txt) sqPill.textContent = sInfo.txt;
       }
+    }
+
+    function canFlushDeferredSilentRender() {
+      return Boolean(
+        deferredSilentRender &&
+        state.activeTab !== "settings" &&
+        !state.rangeOpen &&
+        !isEditableFocused() &&
+        !isChartHovered &&
+        !hasActiveSelection() &&
+        !searchComposing &&
+        !pointerDownInMount
+      );
+    }
+
+    function flushDeferredSilentRenderSoon() {
+      if (!canFlushDeferredSilentRender()) return;
+      deferredSilentRender = false;
+      renderPreservingFocusAndScroll();
     }
 
     function applySettings(s, isFirst = false) {
@@ -1265,6 +1330,7 @@
 
     async function refresh({ silent = false, keepScroll = true, fresh = false, kind = "filter" } = {}) {
       const seq = ++fetchSeq;
+      const reqSettingsEpoch = settingsEpoch;
       inFlightKind = silent ? "silent" : kind;
       if (silent) {
         silentInFlight = true;
@@ -1309,11 +1375,9 @@
         if (!resp.ok) throw new Error(payload.error || `HTTP ${resp.status}`);
         if (seq !== fetchSeq) return;
         const nextDataFp = computeDataFingerprint(payload);
-        const nextZstFp = computeZstFingerprint(payload);
         const dataUnchanged = silent && !deferredSilentRender && !state.error && Boolean(state.data) && nextDataFp === lastDataFp;
         state.data = payload;
         lastDataFp = nextDataFp;
-        lastZstFp = nextZstFp;
         state.latencyMs = Math.max(1, Math.round(performance.now() - t0));
         state.loading = false;
         silentInFlight = false;
@@ -1322,9 +1386,11 @@
 
         if (!state.settingsHydrated && payload.settings) {
           state.settingsHydrated = true;
-          lastConfirmedSettings = { ...defaultSettings, ...payload.settings };
-          applySettings(payload.settings, true);
-        } else if (payload.settings && !settingsInFlight && state.saveState !== "saving") {
+          if (reqSettingsEpoch === settingsEpoch && !settingsInFlight) {
+            lastConfirmedSettings = { ...defaultSettings, ...payload.settings };
+            applySettings(payload.settings, true);
+          }
+        } else if (payload.settings && reqSettingsEpoch === settingsEpoch && !settingsInFlight && state.saveState !== "saving") {
           lastConfirmedSettings = { ...defaultSettings, ...payload.settings };
           applySettings(payload.settings, false);
         }
@@ -1333,13 +1399,18 @@
           if (payload.start_date) state.customStart = payload.start_date;
           if (payload.end_date) state.customEnd = payload.end_date;
         }
-        // Auto-clear selectedModel when a period switch lands on a range that does not contain that model
+        // Auto-clear selectedModel when a period switch lands on a range that does not contain that model,
+        // and refetch unfiltered requests slice immediately if the server had filtered by the cleared model.
         if (kind === "period" && state.selectedModel) {
           const hasSelected = (payload.models || []).some((m) => m.model === state.selectedModel);
           if (!hasSelected) {
             state.selectedModel = null;
             state.page = 1;
             state.fetchOffset = 0;
+            if (payload.requests_filter?.model) {
+              void refresh({ keepScroll, fresh: false, kind: "filter" });
+              return;
+            }
           }
         }
         if (dataUnchanged) {
@@ -1348,8 +1419,8 @@
           scheduleAutoRefresh();
           return;
         }
-        // Guard silent poll against clobbering Settings edits, custom range picker, active input, chart hover, or text selection
-        if (silent && (state.activeTab === "settings" || state.rangeOpen || isEditableFocused() || isChartHovered || hasActiveSelection())) {
+        // Guard silent poll against clobbering Settings edits, custom range picker, active input, chart hover, text selection, or active click
+        if (silent && (state.activeTab === "settings" || state.rangeOpen || isEditableFocused() || isChartHovered || hasActiveSelection() || pointerDownInMount)) {
           deferredSilentRender = true;
           updateZstProgressInPlace(payload);
           scheduleAutoRefresh();
@@ -1358,15 +1429,22 @@
         if (searchComposing && state.activeTab === "requests") {
           pendingSearchRender = true;
         } else {
-          deferredSilentRender = false;
           if (kind === "settings" && state.activeTab === "settings") {
-            if (isEditableFocused()) updateZstProgressInPlace(payload);
-            else renderPreservingFocusAndScroll();
-          } else if (keepScroll) {
-            renderPreservingFocusAndScroll();
+            if (isEditableFocused()) {
+              deferredSilentRender = true;
+              updateZstProgressInPlace(payload);
+            } else {
+              deferredSilentRender = false;
+              renderPreservingFocusAndScroll();
+            }
           } else {
-            render();
-            window.scrollTo(0, 0);
+            deferredSilentRender = false;
+            if (keepScroll) {
+              renderPreservingFocusAndScroll();
+            } else {
+              render();
+              window.scrollTo(0, 0);
+            }
           }
         }
         scheduleAutoRefresh();
@@ -1401,16 +1479,25 @@
     function captureFocusTarget() {
       const el = document.activeElement;
       if (!el || !mount.contains(el)) return null;
-      if (el.id) return `#${el.id}`;
-      const tog = el.getAttribute("data-toggle");
-      if (tog) return `[data-toggle="${tog}"]`;
+      const escAttr = (v) => String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      if (el.id) {
+        return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? `#${CSS.escape(el.id)}`
+          : `[id="${escAttr(el.id)}"]`;
+      }
       const setK = el.getAttribute("data-set");
       const setV = el.getAttribute("data-val");
-      if (setK && setV !== null) return `[data-set="${setK}"][data-val="${setV}"]`;
-      const act = el.getAttribute("data-action");
-      if (act) return `[data-action="${act}"]`;
-      const rk = el.getAttribute("data-row-key");
-      if (rk) return `[data-row-key="${rk.replace(/"/g, '\\"')}"]`;
+      if (setK && setV !== null) return `[data-set="${escAttr(setK)}"][data-val="${escAttr(setV)}"]`;
+      const singleAttrs = [
+        "data-toggle", "data-action", "data-row-key", "data-tab", "data-period",
+        "data-metric", "data-ttft-mode", "data-xscale", "data-add", "data-czoom",
+        "data-chart-type", "data-select-model", "data-req-model", "data-heat-day",
+        "data-page", "data-clear-model",
+      ];
+      for (const attr of singleAttrs) {
+        const val = el.getAttribute(attr);
+        if (val !== null) return `[${attr}="${escAttr(val)}"]`;
+      }
       return null;
     }
 
@@ -1443,7 +1530,8 @@
       let batchNeedsReload = false;
       let confirmedNeedsReload = false;
       let batchHadRowsChange = false;
-      let touchedScaleOrAdd = false;
+      let touchedScale = false;
+      let touchedAdd = false;
       try {
         while (queuedReset || queuedPatch) {
           const isReset = queuedReset;
@@ -1451,9 +1539,8 @@
           const stepNeedsReload = queuedNeedsReload;
           if (stepNeedsReload) batchNeedsReload = true;
           if (isReset || patchToSend.rows_per_page !== undefined) batchHadRowsChange = true;
-          if (isReset || patchToSend.default_x_scale !== undefined || patchToSend.default_additive_mode !== undefined) {
-            touchedScaleOrAdd = true;
-          }
+          if (isReset || patchToSend.default_x_scale !== undefined) touchedScale = true;
+          if (isReset || patchToSend.default_additive_mode !== undefined) touchedAdd = true;
           queuedReset = false;
           queuedPatch = null;
           queuedNeedsReload = false;
@@ -1508,8 +1595,10 @@
         queuedReset = false;
         queuedPatch = null;
         queuedNeedsReload = false;
-        // Rollback optimistic UI state (including xScale/additiveMode) to last server-confirmed settings
-        applySettings(lastConfirmedSettings, touchedScaleOrAdd);
+        // Rollback only the optimistic settings fields touched by the failed batch
+        applySettings(lastConfirmedSettings, false);
+        if (touchedScale) state.xScale = lastConfirmedSettings.default_x_scale || "active";
+        if (touchedAdd) state.additiveMode = lastConfirmedSettings.default_additive_mode || "cumulative";
         state.saveState = "error";
         state.saveError = err?.message || String(err);
         renderPreservingFocusAndScroll();
@@ -1522,6 +1611,7 @@
     }
 
     function saveSettingsPatch(patch, { reset = false, forceRender = false } = {}) {
+      settingsEpoch += 1;
       const needsDataReload = Boolean(
         reset ||
         (patch && (patch.use_logs_sqlite !== undefined || patch.include_zst !== undefined || patch.include_archived !== undefined || patch.show_quota !== undefined))
@@ -1546,7 +1636,7 @@
       state.saveState = "saving";
       state.saveError = "";
       clearTimeout(savedBadgeTimer);
-      if (forceRender || !isEditableFocused()) {
+      if (!pointerDownInMount && (forceRender || !isEditableFocused())) {
         renderPreservingFocusAndScroll();
       } else {
         updateSaveBadgeInPlace();
@@ -1771,7 +1861,7 @@
 
       const modeBadge = getSqliteBadgeInfo(sq, tr);
       const ovFilterChip = state.selectedModel
-        ? `<button class="filter-chip" data-clear-model="1" type="button"><span class="model-dot" style="background:${hashColor(state.selectedModel)}"></span><span>${esc(state.selectedModel)}</span><span aria-hidden="true">×</span></button>`
+        ? `<button class="filter-chip" data-clear-model="1" aria-label="${esc(tr.clearModelFilter(state.selectedModel))}" type="button"><span class="model-dot" style="background:${hashColor(state.selectedModel)}"></span><span>${esc(state.selectedModel)}</span><span aria-hidden="true">×</span></button>`
         : "";
       return `
         <section class="card overview-bento">${card1}${card2}${card3}${card4}</section>
@@ -1808,14 +1898,19 @@
 
       const tr = t();
       const dec = getDecoded(state.data);
+      const metric = state.metric;
+      const isInstant = metric === "ttft" || metric === "speed" || metric === "cache_hit";
+      const pill = mount.querySelector("#chart-meta-pill");
       if (!dec || !dec.n) {
+        clearChartOverlay = null;
+        isChartHovered = false;
+        if (tooltipEl) tooltipEl.style.display = "none";
+        if (pill) pill.innerHTML = `<span class="chart-meta-dot${isInstant ? " inst" : ""}" aria-hidden="true"></span>${esc(`0 ${tr.ptsUnit}`)}`;
         stage.innerHTML = `<div class="chart-empty">${esc(tr.noData)}</div>`;
         return;
       }
 
-      const metric = state.metric;
       const isDual = metric === "ttft" && state.ttftMode === "dual";
-      const isInstant = metric === "ttft" || metric === "speed" || metric === "cache_hit";
       const isCum = !isInstant && state.chartType === "area" && (metric === "requests" || state.additiveMode === "cumulative");
       const isPerCallAvg = dec.bucketed && state.chartType === "area" && (metric === "tokens" || metric === "cost") && state.additiveMode === "per_call";
       const isActiveScale = state.xScale === "active";
@@ -1877,9 +1972,11 @@
       }
 
       const M = globalTsList.length;
-      const pill = mount.querySelector("#chart-meta-pill");
       if (!M) {
-        if (pill) pill.innerHTML = `<span class="chart-meta-dot${isInstant ? " inst" : ""}"></span>${esc(`0 ${tr.ptsUnit}`)}`;
+        clearChartOverlay = null;
+        isChartHovered = false;
+        if (tooltipEl) tooltipEl.style.display = "none";
+        if (pill) pill.innerHTML = `<span class="chart-meta-dot${isInstant ? " inst" : ""}" aria-hidden="true"></span>${esc(`0 ${tr.ptsUnit}`)}`;
         stage.innerHTML = `<div class="chart-empty">${esc(tr.noData)}</div>`;
         return;
       }
@@ -2118,7 +2215,7 @@
       const computeClippedCeiling = (maxVal, refVal, vals) => {
         if (vals.length >= 10 && maxVal > 0) {
           vals.sort((a, b) => a - b);
-          const p95 = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.95))] || maxVal;
+          const p95 = vals[Math.min(vals.length - 1, Math.floor((vals.length - 1) * 0.95))] || maxVal;
           if (maxVal > p95 * 2.2) {
             return { ceiling: Math.max(p95 * 1.35, refVal * 1.8), clipped: true };
           }
@@ -2182,7 +2279,7 @@
       if (pill) {
         const baseCount = `${metric === "requests" || dec.bucketed ? visibleReqTotal : M} ${tr.ptsUnit}`;
         const pillText = clippedAny ? `${baseCount} · ${tr.p95Clipped}` : baseCount;
-        pill.innerHTML = `<span class="chart-meta-dot${isInstant ? " inst" : ""}"></span>${esc(pillText)}`;
+        pill.innerHTML = `<span class="chart-meta-dot${isInstant ? " inst" : ""}" aria-hidden="true"></span>${esc(pillText)}`;
       }
 
       const yFor = (v) => {
@@ -2242,7 +2339,9 @@
         if (metric === "ttft") {
           if (axisMax < 1000) return `${Math.round(v)}ms`;
           const sec = v / 1000;
-          return Math.abs(sec - Math.round(sec)) < 1e-6 ? `${Math.round(sec)}s` : `${sec.toFixed(1)}s`;
+          if (Math.abs(sec - Math.round(sec)) < 1e-6) return `${Math.round(sec)}s`;
+          if (Math.abs(sec * 10 - Math.round(sec * 10)) < 1e-6) return `${sec.toFixed(1)}s`;
+          return axisMax < 2000 ? `${Math.round(v)}ms` : `${sec.toFixed(2)}s`;
         }
         return String(v);
       };
@@ -2389,24 +2488,40 @@
         };
 
         let compLabels = tickItems.map((it) => fmtCompressedTick(it.ts, false));
-        if (sameSingleDay && new Set(compLabels).size < compLabels.length) {
+        if (new Set(compLabels).size < compLabels.length) {
           compLabels = tickItems.map((it) => fmtCompressedTick(it.ts, true));
         }
 
-        let prevLabel = "";
-        let prevRightEdge = -Infinity;
-        for (let k = 0; k < tickItems.length; k++) {
+        // Anchor leftmost and rightmost boundary labels first so the right end is never dropped
+        const lastIdx = tickItems.length - 1;
+        const firstLbl = compLabels[0];
+        const lastLbl = compLabels[lastIdx];
+        const firstW = ctx.measureText(firstLbl).width;
+        const lastW = ctx.measureText(lastLbl).width;
+        const firstRightEdge = padL + firstW;
+        const lastLeftEdge = (W - padR) - lastW;
+        const canDrawLast = lastIdx > 0 && lastLbl !== firstLbl && lastLeftEdge >= firstRightEdge + 10;
+
+        ctx.textAlign = "left";
+        ctx.fillText(firstLbl, padL, baseY + 9);
+        if (canDrawLast) {
+          ctx.textAlign = "right";
+          ctx.fillText(lastLbl, W - padR, baseY + 9);
+        }
+
+        let prevLabel = firstLbl;
+        let prevRightEdge = firstRightEdge;
+        const rightLimit = canDrawLast ? lastLeftEdge - 10 : (W - padR);
+        for (let k = 1; k < lastIdx; k++) {
           const it = tickItems[k];
           const lbl = compLabels[k];
-          if (lbl === prevLabel) continue;
-          const align = it.i === 0 ? "left" : it.i === xTickCount ? "right" : "center";
-          const drawX = it.i === 0 ? padL : it.i === xTickCount ? W - padR : it.x;
+          if (lbl === prevLabel || (canDrawLast && lbl === lastLbl)) continue;
           const tw = ctx.measureText(lbl).width;
-          const leftEdge = align === "left" ? drawX : align === "right" ? drawX - tw : drawX - tw / 2;
+          const leftEdge = it.x - tw / 2;
           const rightEdge = leftEdge + tw;
-          if (k > 0 && leftEdge < prevRightEdge + 10) continue;
-          ctx.textAlign = align;
-          ctx.fillText(lbl, drawX, baseY + 9);
+          if (leftEdge < prevRightEdge + 10 || rightEdge > rightLimit) continue;
+          ctx.textAlign = "center";
+          ctx.fillText(lbl, it.x, baseY + 9);
           prevLabel = lbl;
           prevRightEdge = rightEdge;
         }
@@ -2419,16 +2534,29 @@
           linTimes.push(domainStart + (i / xTickCount) * spanMs);
         }
         const linLabels = formatAxisTickLabels(linTimes, spanMs);
-        let prevRightEdge = -Infinity;
-        for (let i = 0; i <= xTickCount; i++) {
+        const firstLbl = linLabels[0];
+        const lastLbl = linLabels[xTickCount];
+        const firstRightEdge = padL + ctx.measureText(firstLbl).width;
+        const lastLeftEdge = (W - padR) - ctx.measureText(lastLbl).width;
+        const canDrawLast = xTickCount > 0 && lastLeftEdge >= firstRightEdge + 10;
+
+        ctx.textAlign = "left";
+        ctx.fillText(firstLbl, padL, baseY + 9);
+        if (canDrawLast) {
+          ctx.textAlign = "right";
+          ctx.fillText(lastLbl, W - padR, baseY + 9);
+        }
+
+        let prevRightEdge = firstRightEdge;
+        const rightLimit = canDrawLast ? lastLeftEdge - 10 : (W - padR);
+        for (let i = 1; i < xTickCount; i++) {
           const x = padL + (i / xTickCount) * plotW;
-          const align = i === 0 ? "left" : i === xTickCount ? "right" : "center";
           const lbl = linLabels[i];
           const tw = ctx.measureText(lbl).width;
-          const leftEdge = align === "left" ? x : align === "right" ? x - tw : x - tw / 2;
+          const leftEdge = x - tw / 2;
           const rightEdge = leftEdge + tw;
-          if (i > 0 && leftEdge < prevRightEdge + 10) continue;
-          ctx.textAlign = align;
+          if (leftEdge < prevRightEdge + 10 || rightEdge > rightLimit) continue;
+          ctx.textAlign = "center";
           ctx.fillText(lbl, x, baseY + 9);
           prevRightEdge = rightEdge;
         }
@@ -2437,11 +2565,11 @@
       // 4. Series Geometry (Gemini Area/Monotone/Decimated/Gap-Break + Bar-Slot Modes)
       ctx.save();
       ctx.beginPath();
-      ctx.rect(padL - 2, padT - 4, plotW + 4, plotH + 6);
+      ctx.rect(padL - 2, padT - 9, plotW + 4, plotH + 11);
       ctx.clip();
 
-      const drawTopClipTriangle = (ox, fillColor) => {
-        const oy = padT + 4;
+      const drawTopClipTriangle = (ox, fillColor, aboveTop = false) => {
+        const oy = aboveTop ? (padT - 3.5) : (padT + 4);
         ctx.fillStyle = fillColor;
         ctx.beginPath();
         ctx.moveTo(ox, oy - 3.5);
@@ -2449,6 +2577,11 @@
         ctx.lineTo(ox - 3, oy + 2);
         ctx.closePath();
         ctx.fill();
+        if (!aboveTop) {
+          ctx.strokeStyle = cSurface;
+          ctx.lineWidth = 0.8;
+          ctx.stroke();
+        }
       };
 
       if (state.chartType === "area") {
@@ -2522,7 +2655,8 @@
             if (to === from) {
               const ox = px[from];
               const oy = yFn(ys[from]);
-              drawDot(ox, oy, hollowDots ? 3 : 3.4);
+              const isoR = (overallDense || len > 200) ? (hollowDots ? 1.6 : 1.8) : (hollowDots ? 2.6 : 3.0);
+              drawDot(ox, oy, isoR);
               if (clippedFlag && ys[from] > yMaxVal) {
                 drawTopClipTriangle(ox, colorToRgba(color, alpha));
               }
@@ -2584,15 +2718,16 @@
 
           for (let j = 1; j < len; j++) {
             const isTimeGap = xs[j] - xs[j - 1] > gapBreakMs;
-            const isMissingGap = origIdx !== null && (origIdx[j] - origIdx[j - 1] > 1);
+            // Only break on sustained (>3 consecutive) missing-TTFT runs so isolated tool turns don't shatter the curve
+            const isMissingGap = origIdx !== null && (origIdx[j] - origIdx[j - 1] > 3);
             if (isTimeGap || isMissingGap) {
               drawSeg(segStart, j - 1);
-              if (isTimeGap && !isActiveScale && !isMissingGap) {
+              if ((isTimeGap && !isActiveScale && !isMissingGap) || (isMissingGap && !isTimeGap)) {
                 ctx.save();
                 ctx.beginPath();
-                ctx.setLineDash([3, 4]);
-                ctx.strokeStyle = colorToRgba(color, 0.28);
-                ctx.lineWidth = 1.2;
+                ctx.setLineDash(isMissingGap ? [2, 3] : [3, 4]);
+                ctx.strokeStyle = colorToRgba(color, isMissingGap ? 0.25 : 0.28);
+                ctx.lineWidth = 1.1;
                 ctx.moveTo(px[j - 1], yFn(ys[j - 1]));
                 ctx.lineTo(px[j], yFn(ys[j]));
                 ctx.stroke();
@@ -2716,22 +2851,24 @@
               }
             }
             if (active.length) {
-              const gap = active.length > 1 && maxSlotW / active.length >= 6 ? 1 : 0;
-              const groupW = Math.max(2, (maxSlotW - gap * (active.length - 1)) / active.length);
-              const innerGap = groupW >= 5 ? 1 : 0;
-              const halfW = Math.max(1, (groupW - innerGap) / 2);
-              const totalW = active.length * groupW + gap * (active.length - 1);
+              const slotCap = Math.min(maxSlotW, slotPx * 0.94);
+              const gap = active.length > 1 && slotCap / active.length >= 6 ? 1 : 0;
+              const groupBudget = Math.max(1.5, (slotCap - gap * (active.length - 1)) / active.length);
+              const innerGap = groupBudget >= 5 ? 1 : 0;
+              const halfW = Math.max(0.75, (groupBudget - innerGap) / 2);
+              const actualGroupW = halfW * 2 + innerGap;
+              const totalW = active.length * actualGroupW + gap * (active.length - 1);
               const startX = cx - totalW / 2;
               active.forEach((item, ai) => {
                 const s = seriesList[item.si];
-                const gx = startX + ai * (groupW + gap);
+                const gx = startX + ai * (actualGroupW + gap);
                 if (!Number.isNaN(item.valL)) {
                   const yTop = yFor(item.valL);
                   const h = Math.max(2, baseY - yTop);
                   ctx.fillStyle = colorToRgba(s.color, 0.88);
                   ctx.fillRect(gx, baseY - h, halfW, h);
                   if (yClipped && item.valL > yMax) {
-                    drawTopClipTriangle(gx + halfW / 2, s.color);
+                    drawTopClipTriangle(gx + halfW / 2, s.color, true);
                   }
                 }
                 if (!Number.isNaN(item.valR)) {
@@ -2745,7 +2882,7 @@
                   ctx.lineWidth = 0.8;
                   ctx.strokeRect(rx + 0.4, baseY - hR + 0.4, Math.max(0.5, halfW - 0.8), Math.max(0.5, hR - 0.8));
                   if (yClippedR && item.valR > yMaxR) {
-                    drawTopClipTriangle(rx + halfW / 2, durCol);
+                    drawTopClipTriangle(rx + halfW / 2, durCol, true);
                   }
                 }
               });
@@ -2757,8 +2894,9 @@
               if (c.cnt > 0) active.push({ si, val: c.sum / c.cnt });
             }
             if (active.length) {
-              const gap = active.length > 1 && maxSlotW / active.length >= 4 ? 1 : 0;
-              const subW = Math.max(1.2, (maxSlotW - gap * (active.length - 1)) / active.length);
+              const slotCap = Math.min(maxSlotW, slotPx * 0.94);
+              const gap = active.length > 1 && slotCap / active.length >= 4 ? 1 : 0;
+              const subW = Math.max(1, (slotCap - gap * (active.length - 1)) / active.length);
               const totalW = active.length * subW + gap * (active.length - 1);
               const startX = cx - totalW / 2;
               active.forEach((item, ai) => {
@@ -2768,7 +2906,7 @@
                 ctx.fillStyle = colorToRgba(seriesList[item.si].color, 0.88);
                 ctx.fillRect(x, baseY - h, subW, h);
                 if (yClipped && item.val > yMax) {
-                  drawTopClipTriangle(x + subW / 2, seriesList[item.si].color);
+                  drawTopClipTriangle(x + subW / 2, seriesList[item.si].color, true);
                 }
               });
             }
@@ -2787,7 +2925,7 @@
                 ctx.fillStyle = colorToRgba(s.color, 0.86);
                 ctx.fillRect(s.px[j] - hw - 0.5, baseY - h, hw, h);
                 if (yClipped && s.ys[j] > yMax) {
-                  drawTopClipTriangle(s.px[j] - hw / 2 - 0.5, s.color);
+                  drawTopClipTriangle(s.px[j] - hw / 2 - 0.5, s.color, true);
                 }
               }
               if (s.ys2 && !Number.isNaN(s.ys2[j])) {
@@ -2799,7 +2937,7 @@
                 ctx.lineWidth = 0.8;
                 ctx.strokeRect(s.px[j] + 0.9, baseY - hR + 0.4, Math.max(0.5, hw - 0.8), Math.max(0.5, hR - 0.8));
                 if (yClippedR && s.ys2[j] > yMaxR) {
-                  drawTopClipTriangle(s.px[j] + hw / 2 + 0.5, durCol);
+                  drawTopClipTriangle(s.px[j] + hw / 2 + 0.5, durCol, true);
                 }
               }
             } else if (!Number.isNaN(s.ys[j])) {
@@ -2809,7 +2947,7 @@
               const h = Math.max(2, baseY - yTop);
               ctx.fillRect(x, baseY - h, barW, h);
               if (yClipped && s.ys[j] > yMax) {
-                drawTopClipTriangle(s.px[j], s.color);
+                drawTopClipTriangle(s.px[j], s.color, true);
               }
             }
           }
@@ -3078,13 +3216,17 @@
         }
         octx.clearRect(0, 0, W, H);
         if (tooltipEl) tooltipEl.style.display = "none";
-        if (deferredSilentRender && state.activeTab === "overview" && !state.rangeOpen && !isEditableFocused() && !hasActiveSelection()) {
+        if (canFlushDeferredSilentRender()) {
           deferredSilentRender = false;
           renderPreservingFocusAndScroll();
         }
       };
       clearChartOverlay = () => {
         isChartHovered = false;
+        if (hoverRafId) {
+          cancelAnimationFrame(hoverRafId);
+          hoverRafId = 0;
+        }
         octx.clearRect(0, 0, W, H);
       };
       const scheduleHover = (ev) => {
@@ -3227,7 +3369,7 @@
           <div class="requests-meta-bar">
             <div class="requests-summary">
               <span class="num">${esc(summaryText)}</span>
-              ${state.selectedModel ? `<button class="filter-chip" data-clear-model="1" type="button">${esc(state.selectedModel)} ×</button>` : ""}
+              ${state.selectedModel ? `<button class="filter-chip" data-clear-model="1" aria-label="${esc(tr.clearModelFilter(state.selectedModel))}" type="button">${esc(state.selectedModel)} <span aria-hidden="true">×</span></button>` : ""}
             </div>
             <div class="search-wrap">
               ${ICONS.search}
@@ -3483,8 +3625,8 @@
                 <button class="page-tab${state.activeTab === "settings" ? " active" : ""}" role="tab" aria-selected="${state.activeTab === "settings" ? "true" : "false"}" data-tab="settings" type="button">${ICONS.settings}<span>${esc(tr.tabSettings)}</span></button>
               </nav>
               <div class="brand-inline">
-                <span class="mode-badge${badge.cls}"${badge.title ? ` title="${esc(badge.title)}"` : ""}><span class="mode-dot" aria-hidden="true"></span>${esc(badge.label)}</span>
-                <span id="zst-badge-slot">${zstBadgeHtml}</span>
+                <span class="mode-badge${badge.cls}" data-mode-key="${esc(`mode-badge${badge.cls}|${badge.title || ""}|${badge.label}`)}"${badge.title ? ` title="${esc(badge.title)}"` : ""}><span class="mode-dot" aria-hidden="true"></span>${esc(badge.label)}</span>
+                <span id="zst-badge-slot" data-zst-key="${esc(getZstBadgeKey(zst))}">${zstBadgeHtml}</span>
                 <span class="brand-sub">${esc(tr.updatedAt(fmtUpdatedTime(data.generated_at), state.latencyMs))}</span>
               </div>
             </div>
@@ -3495,6 +3637,7 @@
             </div>
           </header>
           ${state.error ? `<div class="error-banner" role="alert"><span>${esc(state.error)}</span><button class="more-btn" data-action="refresh" type="button">${esc(tr.retry)}</button></div>` : ""}
+          ${state.activeTab !== "settings" && state.saveState === "error" ? `<div class="error-banner" role="alert"><span>${esc(tr.settings.saveError)}${state.saveError ? `：${esc(state.saveError)}` : ""}</span><button class="more-btn" data-action="dismiss-save-err" type="button" aria-label="${esc(tr.dismiss)}">×</button></div>` : ""}
           ${customBar}
           ${bodyHtml}
           <footer class="foot">
@@ -3517,10 +3660,18 @@
         chartResizeObserver.disconnect();
         chartResizeObserver = null;
       }
-      // If requests view needs a wider/shifted server window (e.g., rows_per_page > 250 or crossing 250 boundary), fetch once
-      if (state.activeTab === "requests" && !state.loading) {
+      // If requests view needs a server refetch or wider/shifted window (skip while settings POST is in flight to avoid duplicate fetch)
+      if (state.activeTab === "requests" && !state.loading && !settingsInFlight) {
         const view = getRequestView(data);
-        if (view.windowMissing) {
+        if (needsServerRefetch(data)) {
+          const refKey = `refetch|${state.period}|${state.customStart}|${state.customEnd}|${state.selectedModel || ""}|${state.search.trim()}`;
+          if (lastWindowFetchKey !== refKey) {
+            lastWindowFetchKey = refKey;
+            state.page = 1;
+            state.fetchOffset = 0;
+            void refresh({ keepScroll: true, kind: "filter" });
+          }
+        } else if (view.windowMissing) {
           const win = computeFetchWindow(view.sliceStart, view.pageSize);
           const winKey = `${state.period}|${state.customStart}|${state.customEnd}|${state.selectedModel || ""}|${state.search.trim()}|${win.offset}|${win.limit}`;
           if (lastWindowFetchKey !== winKey) {
@@ -3635,6 +3786,15 @@
 
       const refreshBtn = mount.querySelector("[data-action='refresh']");
       if (refreshBtn) refreshBtn.addEventListener("click", () => { void refresh({ keepScroll: true, fresh: true, kind: "period" }); });
+
+      const dismissSaveErrBtn = mount.querySelector("[data-action='dismiss-save-err']");
+      if (dismissSaveErrBtn) {
+        dismissSaveErrBtn.addEventListener("click", () => {
+          state.saveState = "";
+          state.saveError = "";
+          renderPreservingFocusAndScroll();
+        });
+      }
 
       const themeBtn = mount.querySelector("[data-action='theme']");
       if (themeBtn) {
@@ -3792,10 +3952,7 @@
           if (ev.key === "Escape" && !ev.isComposing && !searchComposing) searchEl.blur();
         });
         searchEl.addEventListener("blur", () => {
-          if (deferredSilentRender && state.activeTab === "requests") {
-            deferredSilentRender = false;
-            render();
-          }
+          setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
         });
       }
 
@@ -3830,12 +3987,23 @@
           const v = parseRowsInput(el.value);
           el.value = String(v);
           if (v !== state.settings.rows_per_page) {
-            saveSettingsPatch({ rows_per_page: v }, { forceRender: true });
+            saveSettingsPatch({ rows_per_page: v }, { forceRender: !pointerDownInMount });
           } else if (fromEnter) {
             el.blur();
           }
         };
-        el.addEventListener("change", () => commit(false));
+        el.addEventListener("change", () => {
+          // If change fired because the user clicked another button inside mount, wait until click completes before full DOM rebuild
+          if (pointerDownInMount) {
+            const v = parseRowsInput(el.value);
+            el.value = String(v);
+            if (v !== state.settings.rows_per_page) {
+              saveSettingsPatch({ rows_per_page: v }, { forceRender: false });
+            }
+          } else {
+            commit(false);
+          }
+        });
         el.addEventListener("keydown", (ev) => {
           if (ev.key === "Enter") {
             ev.preventDefault();
@@ -3890,13 +4058,21 @@
         if (state.activeTab === "overview" && state.data) scheduleChartDraw();
       });
     }
+    mount.addEventListener("pointerdown", () => { pointerDownInMount = true; }, true);
+    const onPointerRelease = () => {
+      if (!pointerDownInMount) return;
+      pointerDownInMount = false;
+      setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
+    };
+    window.addEventListener("pointerup", onPointerRelease, true);
+    window.addEventListener("pointercancel", onPointerRelease, true);
+    document.addEventListener("selectionchange", () => {
+      if (deferredSilentRender && !pointerDownInMount && !hasActiveSelection()) {
+        setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
+      }
+    });
     mount.addEventListener("focusout", () => {
-      setTimeout(() => {
-        if (deferredSilentRender && state.activeTab !== "settings" && !state.rangeOpen && !isEditableFocused() && !searchComposing) {
-          deferredSilentRender = false;
-          renderPreservingFocusAndScroll();
-        }
-      }, 0);
+      setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
     });
     window.addEventListener("scroll", hideTooltip, { passive: true });
     if (window.matchMedia) {
@@ -3909,8 +4085,18 @@
     }
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && state.data) {
+        const autoSec = Number(state.settings.auto_refresh_sec || 0);
         const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
-        if ((state.activeTab !== "settings" || isZstIndexing) && !state.loading && !silentInFlight && !settingsInFlight && !state.rangeOpen && !isEditableFocused()) {
+        if (
+          (autoSec > 0 || isZstIndexing) &&
+          (state.activeTab !== "settings" || isZstIndexing) &&
+          !state.loading &&
+          !silentInFlight &&
+          !settingsInFlight &&
+          !state.rangeOpen &&
+          !isEditableFocused() &&
+          !searchTimer
+        ) {
           void refresh({ silent: true, keepScroll: true, kind: "silent" });
         }
         scheduleAutoRefresh();
@@ -3926,7 +4112,6 @@
       try { delete window.__BOOT_DATA__; } catch {}
       try { delete window.__BOOT_MS__; } catch {}
       lastDataFp = computeDataFingerprint(state.data);
-      lastZstFp = computeZstFingerprint(state.data);
       if (state.data.settings) {
         state.settingsHydrated = true;
         lastConfirmedSettings = { ...defaultSettings, ...state.data.settings };

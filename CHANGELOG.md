@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.3.2] - 2026-12-24
+
+### Fixed (Round 3 Full-Stack Audit — 38 Findings Resolved)
+- **后端 `.jsonl.zst` 并发、信号安全与解析边界（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：
+  - **彻底消除关闭开关误删磁盘分片（P0）**：引入单调递增 `_enabled_epoch` 与独立 `_shard_write_lock`；`_save_dirty_months` 持锁校验 `_loaded_disk`、`_enabled` 与代次一致才允许落盘或删除分片，`set_enabled(False)` 与 `_load_disk_shards` 绝不互冲或回灌已关闭数据；
+  - **信号安全优雅停机（P0）**：`--worker` `SIGTERM`/`SIGINT` 处理函数改写为纯布尔标记（绝不在信号上下文中调用非重入 `threading.Event.set()`），仅在阻塞 `stdin.readline` 时提前退出并在进入 `finally: store.stop()` 前屏蔽重复信号，保障 `1.2s` 脏分片落盘不被打断；
+  - **并发淘汰、退避风暴与解析精度**：`_evict_deleted_keys` 淘汰前逐一核验文件确已不存在，且仅在 `_discover_zst` 真正刷新扫描时触发并在关闭 `include_archived` 时跳过 `archived_sessions/` `stat`；`get_snapshot` 区分 `ready_pending_cnt` 与 `backoff_pending_cnt`（消除退避期 `rglob` 风暴与 `indexing` 假卡死）并无条件同步 `_bg_target`；修复超大溢出字节行按 `\x00` 显式拆分、`message` 截断嵌套 `payload` 后判 `role`、`item_completed` 外层 `null` 优先级、显式 `"service_tier": null` 不回退旧档位、在途 SQLite span 补算 `thinking_ms`、`libzstd` flush 规范、`zstd_cli` 区分 `OSError` 与损坏归档以及分叉文件名取末个 UUID；
+- **Magpie 服务、反代鉴权与引导页（[`service.mjs`](service.mjs) / [`page/boot.js`](page/boot.js) / [`docs/architecture.md`](docs/architecture.md)）**：
+  - 对齐 `terminateProc`（常规 `150ms SIGTERM / 1800ms SIGKILL`，异常/超时 `{ fast: true }` 立即 `SIGTERM / 1000ms SIGKILL`）与 `stop()` `2100ms` 等待及 `activeServerGen` 代次判断，彻底消除停机进程泄露与旧实例阻塞；
+  - 修复纯 HTTP 局域网 `magpie web`（无 `Sec-Fetch-Site`）`POST /api/settings` 403 并支持 RFC 7239 `Forwarded` 头；修复 `stopWorker` 丢弃 `isFatalSpawnError` 导致 `ENOENT`/`EACCES` 死代码重试；收紧 `parseForwardedOrigin` 为 fail-closed 并校验端口/IPv4/IPv6（放行 `[::ffff:127.0.0.1]:8443`、拒绝 `:0`/`..`/整数 IP）；修复快退出丢尾帧、`stderr` `safeTailChars` 截断、SSR 兜底语言与写入检查及 HTTP/2 `Host` 版本判断；
+  - `page/boot.js` 拦截 `%2f`/`%5c` 编码路径穿越与空 `/_magpie/service/`、外层 `.catch()` 复用 `inferProxyFallback()`、去重 6 秒超时提示并随 `hello.lang` 更新错误语言；修正 `docs/architecture.md` 缓存文件名 `sqlite-timing-cache-v3.json`；
+- **前端图表引擎、状态同步与交互（[`ui/app.js`](ui/app.js) / [`ui/style.css`](ui/style.css)）**：
+  - 修复切周期自动清模型后请求明细页未补拉空列表（`P1-7`）、旧静默轮询覆盖刚保存设置的 `settingsEpoch` 竞态（`P1-8`）、`computeDataFingerprint` 遗漏 12 周热力图与额度过期态（`P1-9`），以及 `pointerdown` 期间 `blur`/`focusout` 吞点击与破坏选区（`P1-10`）；
+  - 改进双轴 `isMissingGap` 仅在连续 `>3` 个纯工具回合时断段并虚线连接（密集态缩小孤立圆点）、将柱状图 P95 裁顶三角画于 `padT` 上方防被柱体吞没、X 轴先锚定首尾标签防右端裁切并放开跨日秒级升级、修复 `P95` 索引公式与窄屏 6–8 模型双柱槽防溢出、亚 2 秒刻度更规整、空态 `#chart-meta-pill` 清理；
+  - `updateZstProgressInPlace` 同步更新 `.tab-count`/`.mode-badge` 且仅在变化时写 DOM（防止脉冲动画每轮重启），`#zst-badge-slot` 使用 `display: contents` 消除双倍间距；修复 `#req-page-size > 250` 双请求与错误提示、深浅主题 WCAG AA ≥4.5:1 对比度、无障碍 `aria-label`/全控件 `CSS.escape` 焦点保持及 `visibilitychange` 尊重 `auto_refresh_sec === 0`。
+
 ## [1.3.1] - 2026-12-24
 
 ### Fixed (Round 2 Full-Stack Audit — 45 Findings Resolved)

@@ -38,7 +38,7 @@ codex-gpt-usage/
 2. **WAL 安全增量日志关联（自动发现最高编号 `~/.codex/logs_<N>.sqlite`，可选）**：
    - 符号链接先 `resolve()` 后同时检测目标同目录 `-wal` / `-shm` / `-journal` 边车文件；
    - 无活跃边车时使用 `mode=ro&immutable=1` 纯 `pread()`，并在**读前与读后双检** `(st_dev, st_ino, st_size, st_mtime_ns)` 与边车状态，遇竞态变更或 `DatabaseError` 自动丢弃并单次回退 `mode=ro` 重读；
-   - 活跃 WAL 时在单个 `BEGIN DEFERRED` 只读事务中利用 `idx_logs_ts` 索引冷启动跳扫至 14 天内最小 `id`，以 `200,000` 原始行窗和 `450ms` 时间预算分批增量读取，`fetchall()` 结束后**立即关闭 SQLite 连接**，随后在连接外做正则解析、裁剪与缓存落盘（`~/.cache/codex-gpt-usage/sqlite-timing-cache-v2.json`），即使命中 0 行也会持久化游标与轮转重置；
+   - 活跃 WAL 时在单个 `BEGIN DEFERRED` 只读事务中利用 `idx_logs_ts` 索引冷启动跳扫至 14 天内最小 `id`，以 `200,000` 原始行窗和 `450ms` 时间预算分批增量读取，`fetchall()` 结束后**立即关闭 SQLite 连接**，随后在连接外做正则解析、裁剪与缓存落盘（`~/.cache/codex-gpt-usage/sqlite-timing-cache-v3.json`），即使命中 0 行也会持久化游标与轮转重置；
    - 两阶段独占关联（`consumed_spans` 防重复绑定）：先按唯一 `item_id` / `response_id` 精确匹配，再按 `(thread_id, ±3.5s)` 时间窗口兜底（同时校验 `send_ms <= end_ms` 且 `response_id` 不矛盾）；
    - `enrich_record` 严格互斥 SQLite 与 rollout 来源（杜绝混源拼接时间），并强制 `0 <= ttft_ms <= tt_answer_ms <= duration_ms`、`thinking_ms <= duration_ms` 与 `2000 tok/s` 异常速度上限。
 

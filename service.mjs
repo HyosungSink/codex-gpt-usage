@@ -16,20 +16,78 @@ const MAX_WORKER_LINE_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_CHARS = 2048;
 const BODY_READ_TIMEOUT_MS = 5000;
 
-const VALID_FWD_HOST_RE = /^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?$/i;
+const VALID_IPV6_HOST_RE = /^\[([0-9a-f:.]+)\](?::([1-9]\d{0,4}))?$/i;
+const VALID_NAME_HOST_RE = /^([a-z0-9.-]+)(?::([1-9]\d{0,4}))?$/i;
+const VALID_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const STRICT_IPV4_OCTET_RE = /^(?:0|[1-9]\d{0,2})$/;
+const NUMERIC_OR_HEX_LABEL_RE = /^(?:\d+|0x[0-9a-f]+)$/i;
+
+function isValidForwardedHost(rawHost) {
+  if (!rawHost || rawHost.length > 255) return false;
+  if (rawHost.startsWith("[")) {
+    const m = VALID_IPV6_HOST_RE.exec(rawHost);
+    if (!m) return false;
+    if (m[2] && Number(m[2]) > 65535) return false;
+    return true;
+  }
+  const m = VALID_NAME_HOST_RE.exec(rawHost);
+  if (!m) return false;
+  const hostPart = m[1];
+  const portPart = m[2];
+  if (portPart && Number(portPart) > 65535) return false;
+  if (hostPart.startsWith(".") || hostPart.endsWith(".") || hostPart.includes("..")) return false;
+  const labels = hostPart.split(".");
+  for (const label of labels) {
+    if (!VALID_DNS_LABEL_RE.test(label)) return false;
+  }
+  const lastLabel = labels[labels.length - 1];
+  if (NUMERIC_OR_HEX_LABEL_RE.test(lastLabel)) {
+    if (labels.length !== 4) return false;
+    for (const part of labels) {
+      if (!STRICT_IPV4_OCTET_RE.test(part) || Number(part) > 255) return false;
+    }
+  }
+  return true;
+}
+
+function parseRfc7239Forwarded(headerVal) {
+  const first = String(headerVal || "").split(",")[0];
+  let proto = "";
+  let host = "";
+  for (const seg of first.split(";")) {
+    const eq = seg.indexOf("=");
+    if (eq <= 0) continue;
+    const k = seg.slice(0, eq).trim().toLowerCase();
+    let v = seg.slice(eq + 1).trim();
+    if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
+      v = v.slice(1, -1).replace(/\\(.)/g, "$1");
+    }
+    if (k === "proto" && !proto) proto = v.toLowerCase();
+    else if (k === "host" && !host) host = v;
+  }
+  return { proto, host };
+}
 
 function parseForwardedOrigin(req) {
   const remote = String(req?.socket?.remoteAddress || "");
-  if (remote && remote !== "127.0.0.1" && remote !== "::1" && remote !== "::ffff:127.0.0.1") {
+  // Fail closed: only trust forwarded headers when the TCP peer is explicitly local loopback
+  if (remote !== "127.0.0.1" && remote !== "::1" && remote !== "::ffff:127.0.0.1") {
     return "";
   }
-  const rawProto = String(req?.headers?.["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
-  const rawHost = String(req?.headers?.["x-forwarded-host"] || "").split(",")[0].trim();
-  if ((rawProto !== "http" && rawProto !== "https") || !rawHost || rawHost.length > 255 || !VALID_FWD_HOST_RE.test(rawHost)) {
+  let rawProto = String(req?.headers?.["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  let rawHost = String(req?.headers?.["x-forwarded-host"] || "").split(",")[0].trim();
+  if (!rawProto || !rawHost) {
+    const rfc = parseRfc7239Forwarded(req?.headers?.forwarded);
+    if (!rawProto) rawProto = rfc.proto;
+    if (!rawHost) rawHost = rfc.host;
+  }
+  if ((rawProto !== "http" && rawProto !== "https") || !isValidForwardedHost(rawHost)) {
     return "";
   }
   try {
-    return new URL(`${rawProto}://${rawHost}`).origin;
+    const parsed = new URL(`${rawProto}://${rawHost}`);
+    if (!parsed.origin || parsed.origin === "null" || parsed.port === "0") return "";
+    return parsed.origin;
   } catch {
     return "";
   }
@@ -123,7 +181,7 @@ function setMicroCache(key, data) {
   }
 }
 
-function terminateProc(proc, { immediate = false } = {}) {
+function terminateProc(proc, { immediate = false, fast = false } = {}) {
   if (!proc) return;
   try {
     if (proc.stdin && !proc.stdin.destroyed) proc.stdin.end();
@@ -133,23 +191,43 @@ function terminateProc(proc, { immediate = false } = {}) {
     try { proc.kill("SIGKILL"); } catch {}
     return;
   }
-  // Allow Python worker to exit cleanly on stdin EOF (flushing dirty .zst shards) before escalating
+  if (fast) {
+    // Timed-out or malformed-frame worker: escalate immediately to SIGTERM, then SIGKILL at 1000ms
+    try { proc.kill("SIGTERM"); } catch {}
+    const fastKillTimer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try { proc.kill("SIGKILL"); } catch {}
+      }
+    }, 1000);
+    if (typeof fastKillTimer.unref === "function") fastKillTimer.unref();
+    proc.once("exit", () => { clearTimeout(fastKillTimer); });
+    return;
+  }
+  // Graceful shutdown: send stdin EOF, follow with SIGTERM at 150ms (Python disarms SIGTERM during finally: store.stop()),
+  // and SIGKILL at 1800ms (strictly inside stop()'s 2100ms waitWorker budget so no orphan leaks)
   const termTimer = setTimeout(() => {
     if (proc.exitCode === null && proc.signalCode === null) {
       try { proc.kill("SIGTERM"); } catch {}
     }
-  }, 700);
+  }, 150);
   const killTimer = setTimeout(() => {
     if (proc.exitCode === null && proc.signalCode === null) {
       try { proc.kill("SIGKILL"); } catch {}
     }
-  }, 2200);
+  }, 1800);
   if (typeof termTimer.unref === "function") termTimer.unref();
   if (typeof killTimer.unref === "function") killTimer.unref();
   proc.once("exit", () => {
     clearTimeout(termTimer);
     clearTimeout(killTimer);
   });
+}
+
+function hasPendingFor(targetProc) {
+  for (const entry of pending.values()) {
+    if (entry.proc === targetProc) return true;
+  }
+  return false;
 }
 
 function rejectPendingFor(targetProc, err) {
@@ -162,17 +240,18 @@ function rejectPendingFor(targetProc, err) {
   }
 }
 
-function stopWorker(targetProc = workerProc, { reason = "", immediate = false } = {}) {
+function stopWorker(targetProc = workerProc, { reason = "", immediate = false, fast = false, isFatalSpawnError = false } = {}) {
   if (!targetProc) return;
   if (workerProc === targetProc) {
     workerProc = null;
   }
-  terminateProc(targetProc, { immediate });
+  terminateProc(targetProc, { immediate, fast });
   const err = new Error(
     reason || (shuttingDown ? "codex telemetry server is shutting down" : "codex telemetry worker recycled")
   );
   if (shuttingDown) err.isShutdownError = true;
   else err.isRecycledError = true;
+  if (isFatalSpawnError) err.isFatalSpawnError = true;
   err.workerProc = targetProc;
   rejectPendingFor(targetProc, err);
 }
@@ -217,11 +296,11 @@ function ensureWorker() {
     try {
       msg = JSON.parse(trimmed);
     } catch {
-      stopWorker(proc, { reason: "malformed JSON frame from codex worker" });
+      stopWorker(proc, { reason: "malformed JSON frame from codex worker", fast: true });
       return;
     }
     if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
-      stopWorker(proc, { reason: "invalid non-object IPC frame from codex worker" });
+      stopWorker(proc, { reason: "invalid non-object IPC frame from codex worker", fast: true });
       return;
     }
     const entry = pending.get(msg.id);
@@ -238,12 +317,12 @@ function ensureWorker() {
   };
 
   proc.stdout.on("data", (chunk) => {
-    if (workerProc !== proc && !pending.size) return;
+    if (workerProc !== proc && !hasPendingFor(proc)) return;
     stdoutLineBytes += chunk.length;
     if (stdoutLineBytes > MAX_WORKER_LINE_BYTES) {
       stdoutLineBuf = "";
       stdoutLineBytes = 0;
-      stopWorker(proc, { reason: "codex worker response exceeded size limit" });
+      stopWorker(proc, { reason: "codex worker response exceeded size limit", fast: true });
       return;
     }
     stdoutLineBuf += stdoutDecoder.write(chunk);
@@ -253,7 +332,7 @@ function ensureWorker() {
       stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
       stdoutLineBytes = Buffer.byteLength(stdoutLineBuf, "utf8");
       handleStdoutFrame(frame);
-      if (proc.exitCode !== null || proc.signalCode !== null || (workerProc !== proc && !pending.size)) {
+      if (workerProc !== proc && !hasPendingFor(proc)) {
         return;
       }
       nl = stdoutLineBuf.indexOf("\n");
@@ -268,15 +347,20 @@ function ensureWorker() {
 
   proc.stdin.on("error", (err) => {
     err.workerProc = proc;
-    stopWorker(proc, { reason: err?.message || "codex worker stdin error" });
+    stopWorker(proc, { reason: err?.message || "codex worker stdin error", fast: true });
   });
 
   proc.on("error", (err) => {
     err.workerProc = proc;
-    if (err?.code === "ENOENT" || err?.code === "EACCES") {
+    const isFatal = err?.code === "ENOENT" || err?.code === "EACCES";
+    if (isFatal) {
       err.isFatalSpawnError = true;
     }
-    stopWorker(proc, { reason: err?.message || "codex worker spawn error" });
+    stopWorker(proc, {
+      reason: err?.message || "codex worker spawn error",
+      fast: true,
+      isFatalSpawnError: isFatal,
+    });
   });
 
   proc.on("close", (code, signal) => {
@@ -299,8 +383,9 @@ function ensureWorker() {
     }
     if (workerProc === proc) workerProc = null;
     const statusDesc = signal ? `signal ${signal}` : `code ${code}`;
-    const errMsg = stderrBuf.trim()
-      ? `codex worker exited (${statusDesc}): ${stderrBuf.trim().slice(-240)}`
+    const trimmedStderr = stderrBuf.trim();
+    const errMsg = trimmedStderr
+      ? `codex worker exited (${statusDesc}): ${safeTailChars(trimmedStderr, 240)}`
       : `codex worker exited (${statusDesc})`;
     rejectPendingFor(proc, new Error(errMsg));
   });
@@ -347,7 +432,7 @@ async function sendWorkerWithRetry(req, { retryOnTimeout = true } = {}) {
   } catch (err) {
     if (shuttingDown || err?.isWorkerAppError || err?.isShutdownError || err?.isFatalSpawnError) throw err;
     if (shouldRecycleWorker(err)) {
-      stopWorker(err.workerProc);
+      stopWorker(err.workerProc, { fast: Boolean(err?.timedOut) });
     }
     if (err?.timedOut && !retryOnTimeout) throw err;
     return await sendWorkerRequest(req);
@@ -521,6 +606,8 @@ async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", p
     res.end();
     return;
   }
+  const reqLang = (url.searchParams.get("lang") || "").toLowerCase().startsWith("en") ? "en" : "zh-CN";
+  const pageTitle = reqLang === "en" ? "Codex GPT Telemetry" : "Codex GPT 观测";
   try {
     const css = readCachedInlineCss(path.join(STATIC, "style.css"));
     const js = readCachedInlineJs(path.join(STATIC, "app.js"));
@@ -531,8 +618,6 @@ async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", p
     const q = url.searchParams.get("q") || "";
     // Match frontend default fetchLimit=250 so cold-boot inflight query coalesces cleanly
     const limit = 250;
-    const reqLang = (url.searchParams.get("lang") || "").toLowerCase().startsWith("en") ? "en" : "zh-CN";
-    const pageTitle = reqLang === "en" ? "Codex GPT Telemetry" : "Codex GPT 观测";
     const t0 = Date.now();
     let bootData = null;
     let bootTimer = null;
@@ -564,12 +649,13 @@ async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", p
     });
     res.end(buf);
   } catch {
+    if (res.writableEnded || res.destroyed) return;
     // Fallback shell still injects __PAGE_TOKEN__ with CSP nonce so sandbox clients stay authenticated
     const fallbackNonce = randomBytes(16).toString("base64");
     const tokenScript = pageToken
       ? `<script nonce="${fallbackNonce}">window.__PAGE_TOKEN__=${safeInlineJson(pageToken)};</script>`
       : "";
-    const fallbackHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Codex GPT 观测</title><link rel="icon" href="icon.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css"></head><body><div id="app"></div>${tokenScript}<script src="app.js" nonce="${fallbackNonce}"></script></body></html>`;
+    const fallbackHtml = `<!doctype html><html lang="${reqLang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${pageTitle}</title><link rel="icon" href="icon.svg" type="image/svg+xml"><link rel="stylesheet" href="style.css"></head><body><div id="app"></div>${tokenScript}<script src="app.js" nonce="${fallbackNonce}"></script></body></html>`;
     const buf = Buffer.from(fallbackHtml, "utf8");
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
@@ -748,7 +834,7 @@ export async function startServer({ port = 3499 } = {}) {
     try {
       const method = (req.method || "GET").toUpperCase();
       const headOnly = method === "HEAD";
-      if (!req.headers.host && req.httpVersionMajor >= 1 && req.httpVersionMinor >= 1) {
+      if (!req.headers.host && (req.httpVersionMajor > 1 || (req.httpVersionMajor === 1 && req.httpVersionMinor >= 1))) {
         sendJson(res, 400, { error: "missing host header" }, "", headOnly);
         return;
       }
@@ -821,7 +907,9 @@ export async function startServer({ port = 3499 } = {}) {
         }
         if (method === "POST") {
           const disallowedFetchSite = Boolean(fetchSite && fetchSite !== "same-origin" && fetchSite !== "none");
-          const sameOriginTokenAuth = Boolean(tokenOk && fetchSite === "same-origin");
+          // Plain-HTTP LAN `magpie web` omits Sec-Fetch-Site (non-secure context); still enforce 192-bit X-Page-Token
+          // and strictly reject cross-site / same-site fetch metadata when present.
+          const sameOriginTokenAuth = Boolean(tokenOk && !disallowedFetchSite);
           if (((rawOrigin && !reqOrigin) && !sameOriginTokenAuth) || (!reqOrigin && !sameOriginTokenAuth && disallowedFetchSite)) {
             sendJson(res, 403, { error: "forbidden origin" });
             return;
@@ -956,7 +1044,8 @@ export async function startServer({ port = 3499 } = {}) {
   const stop = () => {
     if (stopPromise) return stopPromise;
     stopPromise = new Promise((resolve) => {
-      const procRef = workerProc;
+      // Only await the worker if this server instance is still the active generation
+      const procRef = myGen === activeServerGen ? workerProc : null;
       shutdownChildren();
       const closeServer = new Promise((resClose) => {
         if (!server.listening) {
@@ -968,9 +1057,10 @@ export async function startServer({ port = 3499 } = {}) {
           server.closeAllConnections();
         }
       });
+      // Budget strictly exceeds terminateProc's 1800ms SIGKILL deadline so stop() never leaks an exiting worker
       const waitWorker = procRef && procRef.exitCode === null && procRef.signalCode === null
         ? new Promise((resW) => {
-            const t = setTimeout(resW, 1500);
+            const t = setTimeout(resW, 2100);
             if (typeof t.unref === "function") t.unref();
             procRef.once("exit", () => { clearTimeout(t); resW(); });
           })
