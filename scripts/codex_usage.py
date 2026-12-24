@@ -165,12 +165,46 @@ _RE_ITEM_ID_B = re.compile(rb'"item"\s*:\s*\{[^{}]{0,256}"(?:id|call_id)"\s*:\s*
 _RE_NESTED_PAYLOAD_KEY_B = re.compile(rb'"(?:encrypted_content|content|summary|input|arguments|output|action)"\s*:')
 
 
+_EFFORT_MEMO: dict[Any, str] = {}
+_TIER_MEMO: dict[Any, str] = {}
+_PRICE_MULT_CACHE: dict[tuple[str, str], tuple[float, float, float, float, float] | None] = {}
+_TS_SLOT_CACHE_TZ: tuple[Any, ...] = ()
+_TS_SLOT_CACHE: dict[int, tuple[str, str, int, str]] = {}
+
+_NICE_SERIES_SLOTS_MS: tuple[int, ...] = (
+    60_000,         # 1m
+    120_000,        # 2m
+    300_000,        # 5m
+    600_000,        # 10m
+    900_000,        # 15m
+    1_800_000,      # 30m
+    3_600_000,      # 1h
+    7_200_000,      # 2h
+    10_800_000,     # 3h
+    14_400_000,     # 4h
+    21_600_000,     # 6h
+    28_800_000,     # 8h
+    43_200_000,     # 12h
+    86_400_000,     # 1d
+    172_800_000,    # 2d
+    259_200_000,    # 3d
+    604_800_000,    # 7d
+)
+
+
 def _clean_str(val: Any, max_len: int = 256) -> str:
     if val is None:
         return ""
-    s = str(val)
-    if len(s) > max_len:
-        s = s[:max_len]
+    if type(val) is str:
+        s = val if len(val) <= max_len else val[:max_len]
+        if s.isascii():
+            return s
+    else:
+        s = str(val)
+        if len(s) > max_len:
+            s = s[:max_len]
+        if s.isascii():
+            return s
     # Replace lone UTF-16 surrogates so JSON/UTF-8 encoding never raises UnicodeEncodeError
     try:
         s.encode("utf-8")
@@ -180,13 +214,31 @@ def _clean_str(val: Any, max_len: int = 256) -> str:
 
 
 def _sanitize_effort(val: Any) -> str:
+    if type(val) is str:
+        hit = _EFFORT_MEMO.get(val)
+        if hit is not None:
+            return hit
+        s = _clean_str(val, 32).strip().strip('"').strip("'").lower()
+        res = sys.intern(s) if _RE_EFFORT_SAFE.match(s) else ""
+        if len(_EFFORT_MEMO) < 512:
+            _EFFORT_MEMO[val] = res
+        return res
     s = _clean_str(val, 32).strip().strip('"').strip("'").lower()
-    return s if _RE_EFFORT_SAFE.match(s) else ""
+    return sys.intern(s) if _RE_EFFORT_SAFE.match(s) else ""
 
 
 def _sanitize_tier(val: Any) -> str:
+    if type(val) is str:
+        hit = _TIER_MEMO.get(val)
+        if hit is not None:
+            return hit
+        s = _clean_str(val, 32).strip().strip('"').strip("'").lower()
+        res = sys.intern(s) if _RE_TIER_SAFE.match(s) else ""
+        if len(_TIER_MEMO) < 512:
+            _TIER_MEMO[val] = res
+        return res
     s = _clean_str(val, 32).strip().strip('"').strip("'").lower()
-    return s if _RE_TIER_SAFE.match(s) else ""
+    return sys.intern(s) if _RE_TIER_SAFE.match(s) else ""
 
 
 def _safe_error_text(exc: BaseException, prefix: str = "") -> str:
@@ -519,6 +571,45 @@ def _safe_local_dt_from_ms(ts_ms: int) -> datetime:
     return datetime.fromtimestamp(ts_sec, tz=timezone.utc).astimezone()
 
 
+def _format_local_ts_day(ts_ms: int, tz_sig: tuple[Any, ...] | None = None) -> tuple[str, str]:
+    """Fast 15-minute-slot cached local ISO timestamp (timespec='seconds') and YYYY-MM-DD day string.
+
+    Exact across every IANA timezone (including :30 and :45 offsets and DST transitions, which align to 15m/30m/60m).
+    """
+    global _TS_SLOT_CACHE_TZ
+    ts_sec = ts_ms // 1000
+    if ts_sec < MIN_VALID_TS_SEC:
+        ts_sec = MIN_VALID_TS_SEC
+    elif ts_sec > MAX_VALID_TS_SEC:
+        ts_sec = MAX_VALID_TS_SEC
+    if tz_sig is not None and tz_sig != _TS_SLOT_CACHE_TZ:
+        _TS_SLOT_CACHE.clear()
+        _TS_SLOT_CACHE_TZ = tz_sig
+    slot = ts_sec // 900
+    entry = _TS_SLOT_CACHE.get(slot)
+    if entry is None:
+        base_sec = slot * 900
+        dt0 = datetime.fromtimestamp(base_sec, tz=timezone.utc).astimezone()
+        if dt0.minute <= 45 and dt0.second == 0:
+            iso0 = dt0.isoformat(timespec="seconds")
+            day_s = sys.intern(iso0[:10])
+            prefix_h = iso0[:14]  # "YYYY-MM-DDTHH:"
+            tz_off = sys.intern(iso0[19:])
+            entry = (day_s, prefix_h, dt0.minute, tz_off)
+            if len(_TS_SLOT_CACHE) >= 65_536:
+                _TS_SLOT_CACHE.clear()
+            _TS_SLOT_CACHE[slot] = entry
+        else:
+            dt_exact = datetime.fromtimestamp(ts_sec, tz=timezone.utc).astimezone()
+            iso_e = dt_exact.isoformat(timespec="seconds")
+            return iso_e, sys.intern(iso_e[:10])
+    day_s, prefix_h, base_min, tz_off = entry
+    rem = ts_sec - slot * 900
+    mm = base_min + (rem // 60)
+    ss = rem % 60
+    return f"{prefix_h}{mm:02d}:{ss:02d}{tz_off}", day_s
+
+
 def _current_tz_sig() -> tuple[Any, ...]:
     if hasattr(time, "tzset"):
         try:
@@ -540,14 +631,10 @@ def normalize_model(raw: str | None) -> str:
     return s_low or "unknown"
 
 
-def estimate_cost(
-    model: str,
-    input_total: int,
-    cached_input: int,
-    cache_write: int,
-    output_tokens: int,
-    service_tier: str = "",
-) -> float | None:
+def _resolve_price_mult(model: str, service_tier: str) -> tuple[float, float, float, float, float] | None:
+    ck = (model, service_tier)
+    if ck in _PRICE_MULT_CACHE:
+        return _PRICE_MULT_CACHE[ck]
     norm = normalize_model(model)
     matched_key = norm if norm in MODEL_PRICES else ""
     price = MODEL_PRICES.get(norm)
@@ -562,23 +649,43 @@ def estimate_cost(
                     matched_key = key
                     break
     if price is None:
+        res = None
+    else:
+        tier = _sanitize_tier(service_tier)
+        mult = 1.0
+        if tier in ("priority", "fast"):
+            mult = PRIORITY_MULTIPLIER_BY_MODEL.get(matched_key or norm, DEFAULT_PRIORITY_MULTIPLIER)
+        elif tier == "ultrafast":
+            mult = ULTRAFAST_MULTIPLIER
+        elif tier == "flex" or tier == "batch":
+            mult = FLEX_MULTIPLIER
+        res = (price[0], price[1], price[2], price[3], mult)
+    if len(_PRICE_MULT_CACHE) < 512:
+        _PRICE_MULT_CACHE[ck] = res
+    return res
+
+
+def estimate_cost(
+    model: str,
+    input_total: int,
+    cached_input: int,
+    cache_write: int,
+    output_tokens: int,
+    service_tier: str = "",
+) -> float | None:
+    pm = _resolve_price_mult(model, service_tier)
+    if pm is None:
         return None
-    p_in, p_out, p_cr, p_cw = price
-    uncached = max(0, input_total - cached_input)
+    p_in, p_out, p_cr, p_cw, mult = pm
+    uncached = input_total - cached_input
+    if uncached < 0:
+        uncached = 0
     base_cost = (
         (uncached * p_in)
         + (cached_input * p_cr)
         + (cache_write * p_cw)
         + (output_tokens * p_out)
     ) / 1_000_000.0
-    tier = _sanitize_tier(service_tier)
-    mult = 1.0
-    if tier in ("priority", "fast"):
-        mult = PRIORITY_MULTIPLIER_BY_MODEL.get(matched_key or norm, DEFAULT_PRIORITY_MULTIPLIER)
-    elif tier == "ultrafast":
-        mult = ULTRAFAST_MULTIPLIER
-    elif tier in ("flex", "batch"):
-        mult = FLEX_MULTIPLIER
     return round(base_cost * mult, 6)
 
 
@@ -1732,6 +1839,117 @@ def parse_rollout_file(
     return records, quotas
 
 
+_DEFAULT_PARSE_ROLLOUT_FILE = parse_rollout_file
+
+
+def _parse_rollout_file_incremental(
+    path: Path,
+    prev_tail: tuple[int, int, bytes, dict[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], tuple[int, int, bytes, dict[str, Any]] | None]:
+    """Read-only incremental byte-offset tail parser for append-only active *.jsonl sessions.
+
+    Verifies (st_ino, st_size >= prev_offset, 64-byte tail fingerprint) before resuming; any rotation,
+    truncation, or mismatch falls back transparently to a clean byte-0 full parse.
+    """
+    with path.open("rb") as fh:
+        st_fd = os.fstat(fh.fileno())
+        resumed = False
+        start_off = 0
+        state_obj: dict[str, Any] | None = None
+        if prev_tail is not None:
+            p_ino, p_off, p_tail64, p_state = prev_tail
+            if st_fd.st_ino == p_ino and st_fd.st_size >= p_off:
+                if p_off == 0:
+                    resumed = True
+                    start_off = 0
+                    state_obj = p_state
+                elif p_tail64:
+                    fh.seek(max(0, p_off - len(p_tail64)))
+                    if fh.read(len(p_tail64)) == p_tail64:
+                        resumed = True
+                        start_off = p_off
+                        state_obj = p_state
+        if not resumed:
+            fh.seek(0)
+            start_off = 0
+            state_obj = None
+
+        file_size = st_fd.st_size
+        if resumed and file_size == start_off and state_obj is not None:
+            tur_r = state_obj["tur_records"]
+            tc_r = state_obj["tc_records"]
+            return (list(tur_r) if tur_r else list(tc_r)), dict(state_obj["quotas_by_id"]), prev_tail
+
+        # Read appended region (or whole file if not resumed) in 256 KB chunks; stop cleanly at last '\n' when resuming
+        # so half-written lines mid-flush by Codex CLI are never partially consumed.
+        read_limit = file_size - start_off
+        if read_limit <= 0:
+            return [], {}, None
+
+        # Find exact newline-terminated boundary when resuming (or check if EOF ends with '\n')
+        end_byte = b""
+        if file_size > 0:
+            fh.seek(file_size - 1)
+            end_byte = fh.read(1)
+        ends_with_nl = end_byte == b"\n"
+        fh.seek(start_off)
+
+        consumed_end = start_off
+        tail64_buf = bytearray(prev_tail[2] if (resumed and prev_tail is not None) else b"")
+        chunks_to_parse: list[bytes] = []
+        if ends_with_nl or not resumed:
+            # Fast streaming generator over fh from start_off..file_size while tracking last 64 bytes
+            def _stream_chunks() -> Iterator[bytes]:
+                nonlocal consumed_end
+                rem = read_limit
+                while rem > 0:
+                    b = fh.read(min(262_144, rem))
+                    if not b:
+                        break
+                    rem -= len(b)
+                    consumed_end += len(b)
+                    if len(b) >= 64:
+                        tail64_buf[:] = b[-64:]
+                    else:
+                        tail64_buf.extend(b)
+                        if len(tail64_buf) > 64:
+                            del tail64_buf[:-64]
+                    yield b
+
+            line_iter = _iter_bounded_chunks_to_lines(_stream_chunks())
+            if state_obj is None:
+                state_obj = {}
+            recs, quotas = _parse_rollout_bytes_iter(line_iter, path, resume_state=state_obj)
+            new_tail = (
+                (st_fd.st_ino, consumed_end, bytes(tail64_buf), state_obj)
+                if (ends_with_nl and consumed_end > 0)
+                else None
+            )
+            return list(recs), dict(quotas), new_tail
+        else:
+            # Resumed file has a trailing incomplete line without '\n': only consume up to the last complete '\n'
+            delta = fh.read(read_limit)
+            last_nl = delta.rfind(b"\n")
+            if last_nl < 0:
+                assert state_obj is not None
+                tur_r = state_obj["tur_records"]
+                tc_r = state_obj["tc_records"]
+                return (list(tur_r) if tur_r else list(tc_r)), dict(state_obj["quotas_by_id"]), prev_tail
+            complete_part = delta[: last_nl + 1]
+            consumed_end = start_off + len(complete_part)
+            if len(complete_part) >= 64:
+                tail64_buf[:] = complete_part[-64:]
+            else:
+                tail64_buf.extend(complete_part)
+                if len(tail64_buf) > 64:
+                    del tail64_buf[:-64]
+            chunks_to_parse.append(complete_part)
+            line_iter = _iter_bounded_chunks_to_lines(iter(chunks_to_parse))
+            recs, quotas = _parse_rollout_bytes_iter(line_iter, path, resume_state=state_obj)
+            new_tail = (st_fd.st_ino, consumed_end, bytes(tail64_buf), state_obj)
+            return list(recs), dict(quotas), new_tail
+
+
 def _extract_json_tail_depths(buf: bytes) -> tuple[bytes, bytes, bool]:
     """Reverse JSON-structural scan of a line tail.
 
@@ -1802,17 +2020,9 @@ def _parse_rollout_bytes_iter(
     path: Path,
     *,
     cancel_event: threading.Event | None = None,
+    resume_state: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    tur_records: list[dict[str, Any]] = []
-    tc_records: list[dict[str, Any]] = []
-    quotas_by_id: dict[str, dict[str, Any]] = {}
-
     fallback_tid = _default_thread_id_from_path(path)
-    thread_id = ""
-    originator = "Codex"
-    cur_model = ""
-    cur_effort = ""
-    cur_tier = ""
 
     # Separate turn accumulators for authoritative `token_usage_record` vs fallback `token_count`
     def _new_accum() -> dict[str, Any]:
@@ -1832,8 +2042,38 @@ def _parse_rollout_bytes_iter(
             "last_item_done_ms": None,
         }
 
-    tur_acc = _new_accum()
-    tc_acc = _new_accum()
+    if resume_state is not None and "tur_records" in resume_state:
+        tur_records: list[dict[str, Any]] = resume_state["tur_records"]
+        tc_records: list[dict[str, Any]] = resume_state["tc_records"]
+        quotas_by_id: dict[str, dict[str, Any]] = resume_state["quotas_by_id"]
+        thread_id: str = resume_state["thread_id"]
+        originator: str = resume_state["originator"]
+        cur_model: str = resume_state["cur_model"]
+        cur_effort: str = resume_state["cur_effort"]
+        cur_tier: str = resume_state["cur_tier"]
+        tur_acc: dict[str, Any] = resume_state["tur_acc"]
+        tc_acc: dict[str, Any] = resume_state["tc_acc"]
+        seen_resp_ids: set[str] = resume_state["seen_resp_ids"]
+        tur_step_seq: int = resume_state["tur_step_seq"]
+        tc_step_seq: int = resume_state["tc_step_seq"]
+        tc_prev_total_tokens: int = resume_state["tc_prev_total_tokens"]
+        tc_prev_totals: dict[str, int] | None = resume_state["tc_prev_totals"]
+    else:
+        tur_records = []
+        tc_records = []
+        quotas_by_id = {}
+        thread_id = ""
+        originator = "Codex"
+        cur_model = ""
+        cur_effort = ""
+        cur_tier = ""
+        tur_acc = _new_accum()
+        tc_acc = _new_accum()
+        seen_resp_ids = set()
+        tur_step_seq = 0
+        tc_step_seq = 0
+        tc_prev_total_tokens = 0
+        tc_prev_totals = None
 
     def _reset_turn_items(acc: dict[str, Any]) -> None:
         acc["item_ids"] = []
@@ -1940,12 +2180,6 @@ def _parse_rollout_bytes_iter(
             b_ms = c_i if (c_i is not None and c_i > 0) else ts_ms
             if b_ms is not None:
                 _on_tool_output(b_ms, "command_execution")
-
-    seen_resp_ids: set[str] = set()
-    tur_step_seq = 0
-    tc_step_seq = 0
-    tc_prev_total_tokens = 0
-    tc_prev_totals: dict[str, int] | None = None
 
     for raw_line in lines_iter:
         if cancel_event is not None and cancel_event.is_set():
@@ -2290,6 +2524,22 @@ def _parse_rollout_bytes_iter(
             )
             _consume_turn_end(tur_acc, ts_ms)
 
+    if resume_state is not None:
+        resume_state["tur_records"] = tur_records
+        resume_state["tc_records"] = tc_records
+        resume_state["quotas_by_id"] = quotas_by_id
+        resume_state["thread_id"] = thread_id
+        resume_state["originator"] = originator
+        resume_state["cur_model"] = cur_model
+        resume_state["cur_effort"] = cur_effort
+        resume_state["cur_tier"] = cur_tier
+        resume_state["tur_acc"] = tur_acc
+        resume_state["tc_acc"] = tc_acc
+        resume_state["seen_resp_ids"] = seen_resp_ids
+        resume_state["tur_step_seq"] = tur_step_seq
+        resume_state["tc_step_seq"] = tc_step_seq
+        resume_state["tc_prev_total_tokens"] = tc_prev_total_tokens
+        resume_state["tc_prev_totals"] = tc_prev_totals
     return (tur_records if tur_records else tc_records), quotas_by_id
 
 
@@ -2347,10 +2597,15 @@ def _make_raw_record(
     }
 
 
-def enrich_record(raw: dict[str, Any], sq_span: dict[str, Any] | None) -> dict[str, Any]:
+def enrich_record(
+    raw: dict[str, Any],
+    sq_span: dict[str, Any] | None,
+    *,
+    tz_sig: tuple[Any, ...] | None = None,
+) -> dict[str, Any]:
     """Compute final TTFT, thinking duration, decode time, speed, and cost with strict invariants."""
     ts_ms = _safe_int(raw.get("ts_ms"), 0)
-    dt_local = _safe_local_dt_from_ms(ts_ms)
+    time_str, day_str = _format_local_ts_day(ts_ms, tz_sig)
     out_t = max(0, _safe_int(raw.get("output"), 0))
     reas_t = max(0, min(out_t, _safe_int(raw.get("reasoning_tokens"), 0)))
     ans_t = max(0, out_t - reas_t)
@@ -2494,8 +2749,8 @@ def enrich_record(raw: dict[str, Any], sq_span: dict[str, Any] | None) -> dict[s
         "response_id": _clean_str(raw.get("response_id") or "", 96),
         "ts": round(ts_ms / 1000.0, 3),
         "ts_ms": ts_ms,
-        "time": dt_local.isoformat(timespec="seconds"),
-        "day": sys.intern(dt_local.strftime("%Y-%m-%d")),
+        "time": time_str,
+        "day": day_str,
         "model": model_name,
         "raw_model": raw_model,
         "effort": sys.intern(effort),
@@ -2538,7 +2793,7 @@ def _relative_cache_key(path: Path, codex_home: Path, *, codex_home_resolved: Pa
 
 
 def _is_strict_int(v: Any) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool)
+    return type(v) is int
 
 
 def _is_valid_cached_raw_record(rec: Any) -> bool:
@@ -2595,47 +2850,240 @@ def _pack_raw_records(recs: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
 
 
 def _validate_packed_rows(rows: Any) -> list[tuple[Any, ...]] | None:
-    """Validate and intern compact packed rows directly into low-RAM tuples."""
-    if not isinstance(rows, list):
+    """Validate and intern compact packed rows directly into low-RAM tuples (fast ASCII + local memo)."""
+    if type(rows) is not list:
         return None
     out: list[tuple[Any, ...]] = []
+    intern = sys.intern
+    clean_s = _clean_str
+    safe_i = _safe_int
+    safe_fi = _safe_finite_int
+    str_cache: dict[tuple[str, int], str] = {}
+
+    def _fast_intern(val: Any, max_len: int) -> str:
+        if type(val) is str:
+            k = (val, max_len)
+            hit = str_cache.get(k)
+            if hit is not None:
+                return hit
+            s = val if len(val) <= max_len else val[:max_len]
+            if not s.isascii():
+                s = clean_s(s, max_len)
+            s = intern(s)
+            if len(str_cache) < 2048:
+                str_cache[k] = s
+            return s
+        return intern(clean_s(val, max_len))
+
     for row in rows:
-        if not isinstance(row, (list, tuple)) or len(row) != 23:
+        if (type(row) is not list and type(row) is not tuple) or len(row) != 23:
             return None
         ts_ms, model, inp, out_t = row[2], row[5], row[9], row[12]
-        if not (_is_strict_int(ts_ms) and isinstance(model, str) and _is_strict_int(inp) and _is_strict_int(out_t)):
+        if not (type(ts_ms) is int and type(model) is str and type(inp) is int and type(out_t) is int):
             return None
-        flags = row[21] if _is_strict_int(row[21]) else 0
-        raw_iids = row[22] if isinstance(row[22], (list, tuple)) else ()
-        iids = tuple(x for x in raw_iids if isinstance(x, str) and x)[:24]
+        r3 = row[3]
+        if type(r3) is str and len(r3) <= 96 and r3.isascii():
+            resp_id = r3
+        else:
+            resp_id = clean_s(r3, 96)
+        r1 = row[1]
+        r10 = row[10]
+        r11 = row[11]
+        r13 = row[13]
+        r14 = row[14]
+        r16 = row[16]
+        r18 = row[18]
+        r19 = row[19]
+        r20 = row[20]
+        r21 = row[21]
+        flags = r21 if type(r21) is int else 0
+        raw_iids = row[22]
+        if raw_iids:
+            if type(raw_iids) is list or type(raw_iids) is tuple:
+                iids = tuple(x for x in raw_iids if type(x) is str and x)[:24]
+            else:
+                iids = ()
+        else:
+            iids = ()
         out.append(
             (
-                sys.intern(_clean_str(row[0], 96)),
-                _safe_int(row[1], 0),
+                _fast_intern(row[0], 96),
+                r1 if type(r1) is int else safe_i(r1, 0),
                 ts_ms,
-                _clean_str(row[3], 96),
-                sys.intern(_clean_str(row[4], 128)),
-                sys.intern(_clean_str(model, 128)),
-                sys.intern(_clean_str(row[6], 32)),
-                sys.intern(_clean_str(row[7], 32)),
-                sys.intern(_clean_str(row[8], 64)),
+                resp_id,
+                _fast_intern(row[4], 128),
+                _fast_intern(model, 128),
+                _fast_intern(row[6], 32),
+                _fast_intern(row[7], 32),
+                _fast_intern(row[8], 64),
                 inp,
-                _safe_int(row[10], 0),
-                _safe_int(row[11], 0),
+                r10 if type(r10) is int else safe_i(r10, 0),
+                r11 if type(r11) is int else safe_i(r11, 0),
                 out_t,
-                _safe_int(row[13], 0),
-                _safe_finite_int(row[14]),
-                sys.intern(_clean_str(row[15], 48)),
-                _safe_finite_int(row[16]),
-                sys.intern(_clean_str(row[17], 32)),
-                _safe_finite_int(row[18]),
-                _safe_int(row[19], 0),
-                _safe_finite_int(row[20]),
+                r13 if type(r13) is int else safe_i(r13, 0),
+                r14 if (r14 is None or type(r14) is int) else safe_fi(r14),
+                _fast_intern(row[15], 48),
+                r16 if (r16 is None or type(r16) is int) else safe_fi(r16),
+                _fast_intern(row[17], 32),
+                r18 if (r18 is None or type(r18) is int) else safe_fi(r18),
+                r19 if type(r19) is int else safe_i(r19, 0),
+                r20 if (r20 is None or type(r20) is int) else safe_fi(r20),
                 flags,
                 iids,
             )
         )
     return out
+
+
+def _enrich_packed_hist_row(row: tuple[Any, ...], tz_sig: tuple[Any, ...] | None = None) -> dict[str, Any]:
+    """Directly enrich an already-validated historical 23-tuple without allocating an intermediate raw dict."""
+    ts_ms: int = row[2]
+    time_str, day_str = _format_local_ts_day(ts_ms, tz_sig)
+    out_t = row[12]
+    if out_t < 0:
+        out_t = 0
+    reas_t = row[13]
+    if reas_t < 0:
+        reas_t = 0
+    elif reas_t > out_t:
+        reas_t = out_t
+    ans_t = out_t - reas_t
+    inp_total = row[9]
+    if inp_total < 0:
+        inp_total = 0
+    cr = row[10]
+    if cr < 0:
+        cr = 0
+    elif cr > inp_total:
+        cr = inp_total
+    cw = row[11]
+    if cw < 0:
+        cw = 0
+    uncached_in = inp_total - cr
+
+    service_tier = _sanitize_tier(row[7])
+    effort = _sanitize_effort(row[6])
+
+    send_ms: int | None = None
+    first_item_ms: int | None = None
+    first_item_type = ""
+    first_msg_ms: int | None = None
+    thinking_ms = 0
+    done_ms = ts_ms
+    timing_source = "none"
+
+    prev_b = row[14]
+    if prev_b is not None:
+        max_gap = 180_000 if row[15] == "prev_turn" else 600_000
+        gap = ts_ms - prev_b
+        if 0 < gap <= max_gap:
+            send_ms = prev_b
+            d_cand = row[20]
+            if d_cand is not None and prev_b <= d_cand <= ts_ms:
+                done_ms = d_cand
+            rf_ms = row[16]
+            if rf_ms is not None and prev_b <= rf_ms <= ts_ms:
+                first_item_ms = rf_ms
+                first_item_type = row[17]
+                timing_source = "rollout"
+            rm_ms = row[18]
+            if rm_ms is not None and prev_b <= rm_ms <= ts_ms:
+                first_msg_ms = rm_ms
+            r_ms = row[19]
+            thinking_ms = r_ms if r_ms > 0 else 0
+            if timing_source == "none":
+                timing_source = "rollout_dur_only"
+
+    ttft_ms = 0
+    tt_answer_ms = 0
+    duration_ms = 0
+    decode_ms = 0
+    speed = 0.0
+    speed_kind = "none"
+
+    if send_ms is not None and done_ms >= send_ms:
+        duration_ms = done_ms - send_ms
+        if duration_ms < 1:
+            duration_ms = 1
+        if first_item_ms is not None and first_item_ms >= send_ms:
+            ttft_ms = first_item_ms - send_ms
+            if ttft_ms > duration_ms:
+                duration_ms = ttft_ms
+        if first_msg_ms is not None and first_msg_ms >= send_ms:
+            tt_answer_ms = first_msg_ms - send_ms
+            if ttft_ms > 0 and tt_answer_ms < ttft_ms:
+                tt_answer_ms = ttft_ms
+            if tt_answer_ms > duration_ms:
+                duration_ms = tt_answer_ms
+        if thinking_ms > duration_ms:
+            thinking_ms = duration_ms
+
+    if out_t > 0 and duration_ms > 0:
+        if ttft_ms > 0 and duration_ms > ttft_ms:
+            decode_ms = duration_ms - ttft_ms
+            if decode_ms >= 400 and out_t >= 12:
+                cand_sp = round(out_t / (decode_ms / 1000.0), 1)
+                if cand_sp <= MAX_DECODE_SPEED_TPS:
+                    speed = cand_sp
+                    speed_kind = "decode"
+                elif duration_ms >= 500:
+                    e2e_sp = round(out_t / (duration_ms / 1000.0), 1)
+                    if e2e_sp <= MAX_DECODE_SPEED_TPS:
+                        speed = e2e_sp
+                        speed_kind = "e2e"
+            elif duration_ms >= 500:
+                e2e_sp = round(out_t / (duration_ms / 1000.0), 1)
+                if e2e_sp <= MAX_DECODE_SPEED_TPS:
+                    speed = e2e_sp
+                    speed_kind = "e2e"
+        elif duration_ms >= 1000 and out_t >= 30:
+            lb_sp = round(out_t / (duration_ms / 1000.0), 1)
+            if lb_sp <= MAX_DECODE_SPEED_TPS:
+                speed = lb_sp
+                speed_kind = "e2e_lower_bound"
+
+    flags: int = row[21]
+    has_tc = bool(flags & 1)
+    has_msg = bool(flags & 2)
+    call_kind = "tool" if (has_tc and not has_msg) else ("mixed" if has_tc else "message")
+    model_name = row[5] or "unknown"
+    raw_model = row[4] or model_name
+    cost = estimate_cost(model_name, inp_total, cr, cw, out_t, service_tier=service_tier)
+    cache_hit = round(cr / inp_total, 4) if inp_total > 0 else 0.0
+    return {
+        "session_id": row[0],
+        "step": row[1],
+        "response_id": row[3],
+        "ts": round(ts_ms / 1000.0, 3),
+        "ts_ms": ts_ms,
+        "time": time_str,
+        "day": day_str,
+        "model": model_name,
+        "raw_model": raw_model,
+        "effort": effort,
+        "service_tier": service_tier,
+        "originator": row[8] or "Codex",
+        "input_total": inp_total,
+        "input_uncached": uncached_in,
+        "cache_read": cr,
+        "cache_write": cw,
+        "output": out_t,
+        "reasoning_tokens": reas_t,
+        "answer_tokens": ans_t,
+        "tokens": inp_total + cw + out_t,
+        "cache_hit": cache_hit,
+        "cost": cost,
+        "ttft_ms": ttft_ms,
+        "tt_answer_ms": tt_answer_ms,
+        "thinking_ms": thinking_ms,
+        "duration_ms": duration_ms,
+        "decode_ms": decode_ms,
+        "speed": speed,
+        "speed_kind": speed_kind,
+        "timing_source": timing_source,
+        "first_item_type": first_item_type,
+        "call_kind": call_kind,
+    }
 
 
 def _unpack_raw_record_one(row: tuple[Any, ...] | list[Any]) -> dict[str, Any]:
@@ -3320,12 +3768,21 @@ class CodexUsageStore:
     def __init__(self, *, allow_bg_zst: bool = False) -> None:
         self._file_cache_path = _cache_dir() / f"rollout-cache-v{CACHE_VERSION}.json"
         self._file_entries: dict[str, dict[str, Any]] = {}
+        self._plain_tail_state: dict[str, tuple[int, int, bytes, dict[str, Any]]] = {}
+        self._plain_disk_dirty = False
+        self._last_plain_disk_save = 0.0
         self._loaded_disk = False
         self._home_sig = ""
         self._cache_gen = 0
         self._hist_key: tuple[Any, ...] | None = None
         self._hist_cutoff_ms: int = 0
         self._hist_enriched: list[dict[str, Any]] = []
+        self._hist_ts_list: list[int] = []
+        self._hist_rid_set: set[str] = set()
+        self._hist_fp_set: set[tuple[str, int, int, int]] = set()
+        self._hist_agg: tuple[dict[str, _AggBucket], list[int], int] | None = None
+        self._hist_by_day: dict[str, list[Any]] | None = None
+        self._hist_series_cache: dict[int, dict[tuple[int, str], list[Any]]] = {}
         self._hist_file_cache: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._hist_file_tz: tuple[Any, ...] = ()
         self._enriched_key: tuple[Any, ...] | None = None
@@ -3336,18 +3793,31 @@ class CodexUsageStore:
         self._sqlite_store = SqliteTimingStore()
         self._zst_cache = ZstRolloutCache(allow_background=allow_bg_zst)
 
+    def _clear_hist_state(self) -> None:
+        self._hist_key = None
+        self._hist_enriched = []
+        self._hist_ts_list = []
+        self._hist_rid_set = set()
+        self._hist_fp_set = set()
+        self._hist_agg = None
+        self._hist_by_day = None
+        self._hist_series_cache.clear()
+        self._hist_file_cache.clear()
+
     def request_stop(self) -> None:
         self._zst_cache.request_stop()
 
     def stop(self) -> None:
+        if self._plain_disk_dirty:
+            self._save_disk_cache()
+            self._plain_disk_dirty = False
+            self._last_plain_disk_save = time.monotonic()
         self._zst_cache.stop()
 
     def set_zst_enabled(self, enabled: bool) -> None:
         self._zst_cache.set_enabled(enabled)
         if not enabled:
-            self._hist_key = None
-            self._hist_enriched = []
-            self._hist_file_cache.clear()
+            self._clear_hist_state()
             self._enriched_key = None
             self._enriched_cache = None
             self._report_cache.clear()
@@ -3417,10 +3887,11 @@ class CodexUsageStore:
         hsig = str(codex_home)
         if self._home_sig and self._home_sig != hsig:
             self._file_entries.clear()
+            self._plain_tail_state.clear()
+            self._plain_disk_dirty = False
+            self._last_plain_disk_save = 0.0
             self._loaded_disk = False
-            self._hist_key = None
-            self._hist_enriched = []
-            self._hist_file_cache.clear()
+            self._clear_hist_state()
             self._enriched_key = None
             self._enriched_cache = None
             self._report_cache.clear()
@@ -3458,7 +3929,15 @@ class CodexUsageStore:
                 qmap = cached.get("quotas") or {}
             else:
                 try:
-                    recs, qmap = parse_rollout_file(p, raise_on_error=True)
+                    if parse_rollout_file is _DEFAULT_PARSE_ROLLOUT_FILE:
+                        recs, qmap, new_tail = _parse_rollout_file_incremental(p, self._plain_tail_state.get(key))
+                        if new_tail is not None:
+                            self._plain_tail_state[key] = new_tail
+                        else:
+                            self._plain_tail_state.pop(key, None)
+                    else:
+                        recs, qmap = parse_rollout_file(p, raise_on_error=True)
+                        self._plain_tail_state.pop(key, None)
                 except OSError:
                     # Transient read error: skip caching empty records so recovery doesn't require mtime change
                     continue
@@ -3480,20 +3959,25 @@ class CodexUsageStore:
             if not include_archived and dead.startswith("archived_sessions/"):
                 continue
             self._file_entries.pop(dead, None)
+            self._plain_tail_state.pop(dead, None)
             dirty = True
 
         if dirty:
             self._cache_gen += 1
-            self._save_disk_cache()
+            self._plain_disk_dirty = True
+        if self._plain_disk_dirty:
+            now_mono = time.monotonic()
+            if self._last_plain_disk_save == 0.0 or (now_mono - self._last_plain_disk_save) >= 15.0:
+                self._save_disk_cache()
+                self._plain_disk_dirty = False
+                self._last_plain_disk_save = now_mono
 
         # Non-blocking snapshot of compressed *.jsonl.zst sessions (background thread handles uncached files)
         zst_entries, zst_gen, zst_status = self._zst_cache.get_snapshot(
             codex_home, include_archived, enabled=include_zst
         )
-        if not include_zst and self._hist_file_cache:
-            self._hist_file_cache.clear()
-            self._hist_enriched = []
-            self._hist_key = None
+        if not include_zst and (self._hist_file_cache or self._hist_enriched):
+            self._clear_hist_state()
         for _zk, ent in zst_entries:
             qmap = ent.get("quotas")
             if isinstance(qmap, dict):
@@ -3539,7 +4023,7 @@ class CodexUsageStore:
 
         # Split + per-file incremental enrichment: immutable historical .zst files (>15d) are enriched ONCE per file!
         if self._hist_file_tz != tz_sig:
-            self._hist_file_cache.clear()
+            self._clear_hist_state()
             self._hist_file_tz = tz_sig
         hist_key = (zst_gen, len(zst_entries), str(codex_home), include_zst, include_archived, sq_cutoff_ms, tz_sig)
         recent_zst_raws: list[dict[str, Any]] = []
@@ -3557,7 +4041,7 @@ class CodexUsageStore:
                     if cached_hf is not None and cached_hf[0] == zsig:
                         file_enriched = cached_hf[1]
                     else:
-                        file_enriched = [enrich_record(_unpack_raw_record_one(row), None) for row in rows]
+                        file_enriched = [_enrich_packed_hist_row(row, tz_sig) for row in rows]
                         self._hist_file_cache[zk] = (zsig, file_enriched)
                     for rec in file_enriched:
                         rid = rec["response_id"]
@@ -3581,6 +4065,18 @@ class CodexUsageStore:
             self._hist_key = hist_key
             self._hist_cutoff_ms = sq_cutoff_ms
             self._hist_enriched = hist_list
+            self._hist_ts_list = [r["ts_ms"] for r in hist_list]
+            self._hist_rid_set = hist_rids
+            self._hist_fp_set = hist_fps
+            self._hist_agg = _build_agg_state(hist_list, sort_ttfts=True) if hist_list else None
+            self._hist_by_day = _build_day_counts(hist_list) if hist_list else None
+            self._hist_series_cache.clear()
+            if len(hist_list) > SERIES_BUCKET_THRESHOLD:
+                est_span = max(60_000.0, float(max(0, int(time.time() * 1000) - self._hist_ts_list[0])))
+                warm_slot = _choose_series_slot_ms(est_span)
+                warm_buckets: dict[tuple[int, str], list[Any]] = {}
+                _fold_series_buckets(hist_list, warm_slot, warm_buckets)
+                self._hist_series_cache[warm_slot] = warm_buckets
         else:
             part_cutoff = self._hist_cutoff_ms
             for _zk, ent in zst_entries:
@@ -3642,11 +4138,17 @@ class CodexUsageStore:
                     if sid is not None:
                         consumed_spans.add(sid)
 
-        recent_enriched = [enrich_record(raw, matched_spans[i]) for i, raw in enumerate(unique_recent)]
+        recent_enriched = [enrich_record(raw, matched_spans[i], tz_sig=tz_sig) for i, raw in enumerate(unique_recent)]
         recent_enriched.sort(key=lambda r: (r["ts_ms"], r["step"]))
 
+        hist_clean = False
         if self._hist_enriched:
-            if seen_rids or seen_fps:
+            # O(len(recent)) overlap check avoids scanning 240k immutable history records on every active turn
+            has_overlap = bool(
+                (seen_rids and (seen_rids & self._hist_rid_set))
+                or (seen_fps and (seen_fps & self._hist_fp_set))
+            )
+            if has_overlap:
                 hist_part = [
                     r for r in self._hist_enriched
                     if not (
@@ -3654,14 +4156,32 @@ class CodexUsageStore:
                         or (not r["response_id"] and (r["session_id"], r["ts_ms"], r["input_total"], r["output"]) in seen_fps)
                     )
                 ]
+                hist_ts = [r["ts_ms"] for r in hist_part]
             else:
                 hist_part = self._hist_enriched
-            deduped = hist_part + recent_enriched
-            deduped.sort(key=lambda r: (r["ts_ms"], r["step"]))
+                hist_ts = self._hist_ts_list
+                hist_clean = True
+
+            if not recent_enriched:
+                deduped = hist_part
+                ts_list = hist_ts
+            elif not hist_part:
+                deduped = recent_enriched
+                ts_list = [r["ts_ms"] for r in recent_enriched]
+            elif recent_enriched[0]["ts_ms"] > hist_ts[-1]:
+                # Strictly newer than all historical records: O(N) C-level concat without 240k sort!
+                deduped = hist_part + recent_enriched
+                ts_list = hist_ts + [r["ts_ms"] for r in recent_enriched]
+            else:
+                split = bisect.bisect_left(hist_ts, recent_enriched[0]["ts_ms"])
+                tail = hist_part[split:] + recent_enriched
+                tail.sort(key=lambda r: (r["ts_ms"], r["step"]))
+                deduped = hist_part[:split] + tail
+                ts_list = hist_ts[:split] + [r["ts_ms"] for r in tail]
         else:
             deduped = recent_enriched
+            ts_list = [r["ts_ms"] for r in deduped]
 
-        ts_list = [r["ts_ms"] for r in deduped]
         meta = {
             "files": total_files_count,
             "plain_files": len(files),
@@ -3669,6 +4189,8 @@ class CodexUsageStore:
             "sqlite": sqlite_status,
             "zst": zst_status,
             "memo_key": memo_key,
+            "hist_clean": hist_clean,
+            "recent_enriched": recent_enriched,
         }
         self._enriched_key = memo_key
         self._enriched_cache = (deduped, ts_list, merged_quotas, meta)
@@ -3747,14 +4269,38 @@ class CodexUsageStore:
 
         # Memoize (totals, models_out, series) & heatmap across pagination/filter/poll on identical data slice
         data_memo = meta.get("memo_key")
+        hist_clean = bool(meta.get("hist_clean"))
+        recent_enriched_all = meta.get("recent_enriched") if hist_clean else None
+        is_full_slice = lo_idx == 0 and hi_idx == len(records)
         rep_key = (data_memo, eff_period, start_date, end_date, lo_idx, hi_idx)
         cached_rep = self._report_cache.get(rep_key)
         if cached_rep is not None:
             totals, models_out, series = cached_rep
         else:
-            totals, models_out = _aggregate_records(selected)
-            model_order = [m["model"] for m in models_out]
-            series = _build_series(selected, model_order)
+            if is_full_slice and hist_clean and self._hist_agg is not None and recent_enriched_all is not None:
+                # Exact O(recent + log(hist)) merge for period="all": never re-iterates 240k immutable history!
+                recent_agg = _build_agg_state(recent_enriched_all, sort_ttfts=True)
+                totals, models_out = _merge_finalize_agg(self._hist_agg, recent_agg)
+                model_order = [m["model"] for m in models_out]
+                if len(selected) > SERIES_BUCKET_THRESHOLD:
+                    span_ms = max(60_000.0, float(max(0, selected[-1]["ts_ms"] - selected[0]["ts_ms"])))
+                    slot_ms = _choose_series_slot_ms(span_ms)
+                    hist_ser_buckets = self._hist_series_cache.get(slot_ms)
+                    if hist_ser_buckets is None:
+                        hist_ser_buckets = {}
+                        _fold_series_buckets(self._hist_enriched, slot_ms, hist_ser_buckets)
+                        if len(self._hist_series_cache) >= 4:
+                            self._hist_series_cache.clear()
+                        self._hist_series_cache[slot_ms] = hist_ser_buckets
+                    merged_buckets = {k: v[:] for k, v in hist_ser_buckets.items()}
+                    _fold_series_buckets(recent_enriched_all, slot_ms, merged_buckets)
+                    series = _emit_bucketed_series(merged_buckets, model_order, len(selected))
+                else:
+                    series = _build_series(selected, model_order)
+            else:
+                totals, models_out = _aggregate_records(selected)
+                model_order = [m["model"] for m in models_out]
+                series = _build_series(selected, model_order)
             if len(self._report_cache) >= 8:
                 self._report_cache.clear()
             self._report_cache[rep_key] = (totals, models_out, series)
@@ -3763,7 +4309,10 @@ class CodexUsageStore:
         if self._heatmap_cache_key == hm_key and self._heatmap_cache_val is not None:
             heatmap = self._heatmap_cache_val
         else:
-            heatmap = _build_heatmap(records, now_local, ts_list=ts_list)
+            if hist_clean and self._hist_by_day is not None and recent_enriched_all is not None:
+                heatmap = _build_heatmap_merged(self._hist_by_day, recent_enriched_all, now_local)
+            else:
+                heatmap = _build_heatmap(records, now_local, ts_list=ts_list)
             self._heatmap_cache_key = hm_key
             self._heatmap_cache_val = heatmap
 
@@ -3833,137 +4382,464 @@ class CodexUsageStore:
         }
 
 
-def _percentile(sorted_vals: list[float], p: float) -> float:
-    if not sorted_vals:
+def _percentile(sorted_vals: list[int] | list[float], p: float) -> float:
+    n = len(sorted_vals)
+    if not n:
         return 0.0
-    if len(sorted_vals) == 1:
-        return sorted_vals[0]
-    k = (len(sorted_vals) - 1) * p
+    if n == 1:
+        return float(sorted_vals[0])
+    k = (n - 1) * p
     f = math.floor(k)
     c = math.ceil(k)
     if f == c:
-        return sorted_vals[int(k)]
+        return float(sorted_vals[int(k)])
     return sorted_vals[f] * (c - k) + sorted_vals[c] * (k - f)
 
 
-def _aggregate_records(records: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    def make_bucket() -> dict[str, Any]:
-        return {
-            "requests": 0,
-            "tokens": 0,
-            "input_total": 0,
-            "input_uncached": 0,
-            "cache_read": 0,
-            "cache_write": 0,
-            "output": 0,
-            "reasoning_tokens": 0,
-            "answer_tokens": 0,
-            "cost": 0.0,
-            "cost_known": 0,
-            "cost_unknown": 0,
-            "ttft_vals": [],
-            "tt_ans_sum": 0,
-            "tt_ans_cnt": 0,
-            "think_sum": 0,
-            "think_cnt": 0,
-            "dur_sum": 0,
-            "dur_cnt": 0,
-            "decode_tok": 0,
-            "decode_ms": 0,
-            "decode_count": 0,
-            "sqlite_ttft_count": 0,
-            "rollout_ttft_count": 0,
-            "sessions": set(),
-            "days": set(),
-        }
+def _kth_two_sorted(a: list[int], b: list[int], k: int) -> int:
+    """Exact k-th smallest element across two sorted lists in O(log(min(|a|, |b|))) with zero allocation."""
+    if len(a) > len(b):
+        a, b = b, a
+    m, n = len(a), len(b)
+    if m == 0:
+        return b[k]
+    target = k + 1
+    lo = target - n if target > n else 0
+    hi = m if m < target else target
+    neg_inf = float("-inf")
+    pos_inf = float("inf")
+    while lo <= hi:
+        i = (lo + hi) >> 1
+        j = target - i
+        a_left = a[i - 1] if i > 0 else neg_inf
+        a_right = a[i] if i < m else pos_inf
+        b_left = b[j - 1] if j > 0 else neg_inf
+        b_right = b[j] if j < n else pos_inf
+        if a_left <= b_right and b_left <= a_right:
+            return int(a_left if a_left >= b_left else b_left)
+        if a_left > b_right:
+            hi = i - 1
+        else:
+            lo = i + 1
+    return a[0] if a else b[0]
 
-    tot = make_bucket()
-    by_model: dict[str, dict[str, Any]] = defaultdict(make_bucket)
+
+def _percentile_two_sorted(a: list[int], b: list[int], p: float) -> float:
+    """Bit-for-bit exact percentile over sorted(a + b) in O(log N) without copying or sorting."""
+    n = len(a) + len(b)
+    if not n:
+        return 0.0
+    if not a:
+        return _percentile(b, p)
+    if not b:
+        return _percentile(a, p)
+    if n == 1:
+        return float(a[0] if a else b[0])
+    k = (n - 1) * p
+    f = math.floor(k)
+    c = math.ceil(k)
+    vf = _kth_two_sorted(a, b, f)
+    if f == c:
+        return float(vf)
+    vc = _kth_two_sorted(a, b, c)
+    return vf * (c - k) + vc * (k - f)
+
+
+class _AggBucket:
+    __slots__ = (
+        "requests", "tokens", "input_total", "input_uncached", "cache_read", "cache_write",
+        "output", "reasoning_tokens", "answer_tokens", "cost", "cost_known", "cost_unknown",
+        "ttft_vals", "ttft_sum", "tt_ans_sum", "tt_ans_cnt", "think_sum", "think_cnt",
+        "dur_sum", "dur_cnt", "decode_tok", "decode_ms", "decode_count",
+        "sqlite_ttft_count", "rollout_ttft_count", "sessions", "days",
+    )
+
+    def __init__(self) -> None:
+        self.requests = 0
+        self.tokens = 0
+        self.input_total = 0
+        self.input_uncached = 0
+        self.cache_read = 0
+        self.cache_write = 0
+        self.output = 0
+        self.reasoning_tokens = 0
+        self.answer_tokens = 0
+        self.cost = 0.0
+        self.cost_known = 0
+        self.cost_unknown = 0
+        self.ttft_vals: list[int] = []
+        self.ttft_sum = 0
+        self.tt_ans_sum = 0
+        self.tt_ans_cnt = 0
+        self.think_sum = 0
+        self.think_cnt = 0
+        self.dur_sum = 0
+        self.dur_cnt = 0
+        self.decode_tok = 0
+        self.decode_ms = 0
+        self.decode_count = 0
+        self.sqlite_ttft_count = 0
+        self.rollout_ttft_count = 0
+        self.sessions: set[str] = set()
+        self.days: set[str] = set()
+
+
+def _build_agg_state(
+    records: list[dict[str, Any]],
+    *,
+    sort_ttfts: bool = False,
+) -> tuple[dict[str, _AggBucket], list[int], int]:
+    """Single-pass per-model aggregation (updates ONLY by_model[m] in the hot loop, never double-updates tot)."""
+    by_model: dict[str, _AggBucket] = {}
+    last_m: str | None = None
+    b: _AggBucket | None = None
+    last_sess = ""
+    last_day = ""
 
     for r in records:
-        for b in (tot, by_model[r["model"]]):
-            b["requests"] += 1
-            b["tokens"] += r["tokens"]
-            b["input_total"] += r["input_total"]
-            b["input_uncached"] += r["input_uncached"]
-            b["cache_read"] += r["cache_read"]
-            b["cache_write"] += r["cache_write"]
-            b["output"] += r["output"]
-            b["reasoning_tokens"] += r["reasoning_tokens"]
-            b["answer_tokens"] += r["answer_tokens"]
-            if r["cost"] is not None:
-                b["cost"] += r["cost"]
-                b["cost_known"] += 1
-            else:
-                b["cost_unknown"] += 1
-            if r["ttft_ms"] > 0:
-                b["ttft_vals"].append(float(r["ttft_ms"]))
-                if r["timing_source"] == "sqlite_log":
-                    b["sqlite_ttft_count"] += 1
-                elif r["timing_source"] == "rollout":
-                    b["rollout_ttft_count"] += 1
-            if r["tt_answer_ms"] > 0:
-                b["tt_ans_sum"] += r["tt_answer_ms"]
-                b["tt_ans_cnt"] += 1
-            if r["thinking_ms"] > 0:
-                b["think_sum"] += r["thinking_ms"]
-                b["think_cnt"] += 1
-            if r["duration_ms"] > 0:
-                b["dur_sum"] += r["duration_ms"]
-                b["dur_cnt"] += 1
-            if r["speed_kind"] == "decode" and r["decode_ms"] > 0:
-                b["decode_tok"] += r["output"]
-                b["decode_ms"] += r["decode_ms"]
-                b["decode_count"] += 1
-            b["sessions"].add(r["session_id"])
-            b["days"].add(r["day"])
+        m = r["model"]
+        if m != last_m:
+            b = by_model.get(m)
+            if b is None:
+                b = _AggBucket()
+                by_model[m] = b
+            last_m = m
+            last_sess = ""
+            last_day = ""
+        assert b is not None
+        b.requests += 1
+        b.tokens += r["tokens"]
+        b.input_total += r["input_total"]
+        b.input_uncached += r["input_uncached"]
+        b.cache_read += r["cache_read"]
+        b.cache_write += r["cache_write"]
+        out_t = r["output"]
+        b.output += out_t
+        b.reasoning_tokens += r["reasoning_tokens"]
+        b.answer_tokens += r["answer_tokens"]
+        c = r["cost"]
+        if c is not None:
+            b.cost += c
+            b.cost_known += 1
+        else:
+            b.cost_unknown += 1
+        tf = r["ttft_ms"]
+        if tf > 0:
+            b.ttft_vals.append(tf)
+            b.ttft_sum += tf
+            tsrc = r["timing_source"]
+            if tsrc == "sqlite_log":
+                b.sqlite_ttft_count += 1
+            elif tsrc == "rollout":
+                b.rollout_ttft_count += 1
+        ta = r["tt_answer_ms"]
+        if ta > 0:
+            b.tt_ans_sum += ta
+            b.tt_ans_cnt += 1
+        th = r["thinking_ms"]
+        if th > 0:
+            b.think_sum += th
+            b.think_cnt += 1
+        dur = r["duration_ms"]
+        if dur > 0:
+            b.dur_sum += dur
+            b.dur_cnt += 1
+        if r["speed_kind"] == "decode":
+            dms = r["decode_ms"]
+            if dms > 0:
+                b.decode_tok += out_t
+                b.decode_ms += dms
+                b.decode_count += 1
+        sid = r["session_id"]
+        if sid != last_sess:
+            b.sessions.add(sid)
+            last_sess = sid
+        day = r["day"]
+        if day != last_day:
+            b.days.add(day)
+            last_day = day
 
-    def finalize(b: dict[str, Any], name: str | None = None) -> dict[str, Any]:
-        ttfts = sorted(b["ttft_vals"])
-        avg_ttft = round(sum(ttfts) / len(ttfts)) if ttfts else 0
-        p50_ttft = round(_percentile(ttfts, 0.50)) if ttfts else 0
-        p95_ttft = round(_percentile(ttfts, 0.95)) if ttfts else 0
-        avg_tt_ans = round(b["tt_ans_sum"] / b["tt_ans_cnt"]) if b["tt_ans_cnt"] else 0
-        avg_think = round(b["think_sum"] / b["think_cnt"]) if b["think_cnt"] else 0
-        avg_dur = round(b["dur_sum"] / b["dur_cnt"]) if b["dur_cnt"] else 0
-        avg_speed = round(b["decode_tok"] / (b["decode_ms"] / 1000.0), 1) if b["decode_ms"] > 0 else 0.0
-        cache_hit = round(b["cache_read"] / b["input_total"], 4) if b["input_total"] > 0 else 0.0
-        out = {
-            "requests": b["requests"],
-            "tokens": b["tokens"],
-            "input_total": b["input_total"],
-            "input_uncached": b["input_uncached"],
-            "cache_read": b["cache_read"],
-            "cache_write": b["cache_write"],
-            "output": b["output"],
-            "reasoning_tokens": b["reasoning_tokens"],
-            "answer_tokens": b["answer_tokens"],
-            "cache_hit": cache_hit,
-            "cost": round(b["cost"], 4),
-            "cost_known": b["cost_known"],
-            "cost_unknown": b["cost_unknown"],
-            "ttft_count": len(ttfts),
-            "ttft_coverage": round(len(ttfts) / b["requests"], 4) if b["requests"] > 0 else 0.0,
-            "sqlite_ttft_count": b["sqlite_ttft_count"],
-            "rollout_ttft_count": b["rollout_ttft_count"],
-            "avg_ttft_ms": avg_ttft,
-            "p50_ttft_ms": p50_ttft,
-            "p95_ttft_ms": p95_ttft,
-            "avg_tt_answer_ms": avg_tt_ans,
-            "avg_thinking_ms": avg_think,
-            "avg_duration_ms": avg_dur,
-            "avg_speed": avg_speed,
-            "speed_count": b["decode_count"],
-            "sessions": len(b["sessions"]),
-            "active_days": len(b["days"]),
-        }
-        if name is not None:
-            out["model"] = name
-        return out
+    tot_ttfts: list[int] = []
+    tot_ttft_sum = 0
+    for mb in by_model.values():
+        if mb.ttft_vals:
+            tot_ttfts.extend(mb.ttft_vals)
+            tot_ttft_sum += mb.ttft_sum
+            if sort_ttfts:
+                mb.ttft_vals.sort()
+    if sort_ttfts and tot_ttfts:
+        tot_ttfts.sort()
+    return by_model, tot_ttfts, tot_ttft_sum
 
-    models_out = [finalize(b, name=m) for m, b in by_model.items()]
+
+def _finalize_bucket_pair(
+    b1: _AggBucket | None,
+    b2: _AggBucket | None,
+    *,
+    name: str | None = None,
+    tot_ttft_a: list[int] | None = None,
+    tot_ttft_b: list[int] | None = None,
+    tot_ttft_sum_override: int | None = None,
+) -> dict[str, Any]:
+    if b1 is None and b2 is None:
+        b1 = _AggBucket()
+    reqs = (b1.requests if b1 else 0) + (b2.requests if b2 else 0)
+    tokens = (b1.tokens if b1 else 0) + (b2.tokens if b2 else 0)
+    inp_tot = (b1.input_total if b1 else 0) + (b2.input_total if b2 else 0)
+    inp_unc = (b1.input_uncached if b1 else 0) + (b2.input_uncached if b2 else 0)
+    cr = (b1.cache_read if b1 else 0) + (b2.cache_read if b2 else 0)
+    cw = (b1.cache_write if b1 else 0) + (b2.cache_write if b2 else 0)
+    out_t = (b1.output if b1 else 0) + (b2.output if b2 else 0)
+    reas_t = (b1.reasoning_tokens if b1 else 0) + (b2.reasoning_tokens if b2 else 0)
+    ans_t = (b1.answer_tokens if b1 else 0) + (b2.answer_tokens if b2 else 0)
+    cost = (b1.cost if b1 else 0.0) + (b2.cost if b2 else 0.0)
+    cost_k = (b1.cost_known if b1 else 0) + (b2.cost_known if b2 else 0)
+    cost_u = (b1.cost_unknown if b1 else 0) + (b2.cost_unknown if b2 else 0)
+    tt_ans_s = (b1.tt_ans_sum if b1 else 0) + (b2.tt_ans_sum if b2 else 0)
+    tt_ans_n = (b1.tt_ans_cnt if b1 else 0) + (b2.tt_ans_cnt if b2 else 0)
+    think_s = (b1.think_sum if b1 else 0) + (b2.think_sum if b2 else 0)
+    think_n = (b1.think_cnt if b1 else 0) + (b2.think_cnt if b2 else 0)
+    dur_s = (b1.dur_sum if b1 else 0) + (b2.dur_sum if b2 else 0)
+    dur_n = (b1.dur_cnt if b1 else 0) + (b2.dur_cnt if b2 else 0)
+    dec_tok = (b1.decode_tok if b1 else 0) + (b2.decode_tok if b2 else 0)
+    dec_ms = (b1.decode_ms if b1 else 0) + (b2.decode_ms if b2 else 0)
+    dec_cnt = (b1.decode_count if b1 else 0) + (b2.decode_count if b2 else 0)
+    sq_cnt = (b1.sqlite_ttft_count if b1 else 0) + (b2.sqlite_ttft_count if b2 else 0)
+    ro_cnt = (b1.rollout_ttft_count if b1 else 0) + (b2.rollout_ttft_count if b2 else 0)
+
+    if b1 and b2:
+        sess_cnt = len(b1.sessions | b2.sessions)
+        days_cnt = len(b1.days | b2.days)
+    elif b1:
+        sess_cnt = len(b1.sessions)
+        days_cnt = len(b1.days)
+    else:
+        assert b2 is not None
+        sess_cnt = len(b2.sessions)
+        days_cnt = len(b2.days)
+
+    ta_list = tot_ttft_a if tot_ttft_a is not None else (b1.ttft_vals if b1 else [])
+    tb_list = tot_ttft_b if tot_ttft_b is not None else (b2.ttft_vals if b2 else [])
+    ttft_cnt = len(ta_list) + len(tb_list)
+    if ttft_cnt:
+        t_sum = (
+            tot_ttft_sum_override
+            if tot_ttft_sum_override is not None
+            else ((b1.ttft_sum if b1 else 0) + (b2.ttft_sum if b2 else 0))
+        )
+        avg_ttft = round(t_sum / ttft_cnt)
+        p50_ttft = round(_percentile_two_sorted(ta_list, tb_list, 0.50))
+        p95_ttft = round(_percentile_two_sorted(ta_list, tb_list, 0.95))
+    else:
+        avg_ttft = 0
+        p50_ttft = 0
+        p95_ttft = 0
+
+    out = {
+        "requests": reqs,
+        "tokens": tokens,
+        "input_total": inp_tot,
+        "input_uncached": inp_unc,
+        "cache_read": cr,
+        "cache_write": cw,
+        "output": out_t,
+        "reasoning_tokens": reas_t,
+        "answer_tokens": ans_t,
+        "cache_hit": round(cr / inp_tot, 4) if inp_tot > 0 else 0.0,
+        "cost": round(cost, 4),
+        "cost_known": cost_k,
+        "cost_unknown": cost_u,
+        "ttft_count": ttft_cnt,
+        "ttft_coverage": round(ttft_cnt / reqs, 4) if reqs > 0 else 0.0,
+        "sqlite_ttft_count": sq_cnt,
+        "rollout_ttft_count": ro_cnt,
+        "avg_ttft_ms": avg_ttft,
+        "p50_ttft_ms": p50_ttft,
+        "p95_ttft_ms": p95_ttft,
+        "avg_tt_answer_ms": round(tt_ans_s / tt_ans_n) if tt_ans_n else 0,
+        "avg_thinking_ms": round(think_s / think_n) if think_n else 0,
+        "avg_duration_ms": round(dur_s / dur_n) if dur_n else 0,
+        "avg_speed": round(dec_tok / (dec_ms / 1000.0), 1) if dec_ms > 0 else 0.0,
+        "speed_count": dec_cnt,
+        "sessions": sess_cnt,
+        "active_days": days_cnt,
+    }
+    if name is not None:
+        out["model"] = name
+    return out
+
+
+def _sum_model_buckets(by_model: dict[str, _AggBucket]) -> _AggBucket:
+    tot = _AggBucket()
+    for mb in by_model.values():
+        tot.requests += mb.requests
+        tot.tokens += mb.tokens
+        tot.input_total += mb.input_total
+        tot.input_uncached += mb.input_uncached
+        tot.cache_read += mb.cache_read
+        tot.cache_write += mb.cache_write
+        tot.output += mb.output
+        tot.reasoning_tokens += mb.reasoning_tokens
+        tot.answer_tokens += mb.answer_tokens
+        tot.cost += mb.cost
+        tot.cost_known += mb.cost_known
+        tot.cost_unknown += mb.cost_unknown
+        tot.ttft_sum += mb.ttft_sum
+        tot.tt_ans_sum += mb.tt_ans_sum
+        tot.tt_ans_cnt += mb.tt_ans_cnt
+        tot.think_sum += mb.think_sum
+        tot.think_cnt += mb.think_cnt
+        tot.dur_sum += mb.dur_sum
+        tot.dur_cnt += mb.dur_cnt
+        tot.decode_tok += mb.decode_tok
+        tot.decode_ms += mb.decode_ms
+        tot.decode_count += mb.decode_count
+        tot.sqlite_ttft_count += mb.sqlite_ttft_count
+        tot.rollout_ttft_count += mb.rollout_ttft_count
+        tot.sessions.update(mb.sessions)
+        tot.days.update(mb.days)
+    return tot
+
+
+def _merge_finalize_agg(
+    state_a: tuple[dict[str, _AggBucket], list[int], int],
+    state_b: tuple[dict[str, _AggBucket], list[int], int],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    by_a, ttft_a, sum_a = state_a
+    by_b, ttft_b, sum_b = state_b
+    all_models = set(by_a.keys()) | set(by_b.keys())
+    models_out = [_finalize_bucket_pair(by_a.get(m), by_b.get(m), name=m) for m in all_models]
     models_out.sort(key=lambda x: (-x["tokens"], -x["requests"], x["model"]))
-    return finalize(tot), models_out
+    tot_a = _sum_model_buckets(by_a)
+    tot_b = _sum_model_buckets(by_b)
+    tot_out = _finalize_bucket_pair(
+        tot_a,
+        tot_b,
+        tot_ttft_a=ttft_a,
+        tot_ttft_b=ttft_b,
+        tot_ttft_sum_override=sum_a + sum_b,
+    )
+    return tot_out, models_out
+
+
+def _aggregate_records(records: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    by_model, tot_ttfts, tot_ttft_sum = _build_agg_state(records, sort_ttfts=True)
+    models_out = [_finalize_bucket_pair(b, None, name=m) for m, b in by_model.items()]
+    models_out.sort(key=lambda x: (-x["tokens"], -x["requests"], x["model"]))
+    tot_b = _sum_model_buckets(by_model)
+    tot_out = _finalize_bucket_pair(
+        tot_b,
+        None,
+        tot_ttft_a=tot_ttfts,
+        tot_ttft_b=[],
+        tot_ttft_sum_override=tot_ttft_sum,
+    )
+    return tot_out, models_out
+
+
+def _choose_series_slot_ms(span_ms: float) -> int:
+    raw_slot = max(60_000.0, span_ms / float(SERIES_TARGET_TIME_SLOTS))
+    for step in _NICE_SERIES_SLOTS_MS:
+        if step >= raw_slot:
+            return step
+    return int(math.ceil(raw_slot / 86_400_000.0)) * 86_400_000
+
+
+def _fold_series_buckets(
+    records: list[dict[str, Any]],
+    slot_ms: int,
+    buckets: dict[tuple[int, str], list[Any]],
+) -> None:
+    """Fold records into epoch-aligned compact 17-element list buckets keyed by (ts_ms // slot_ms, model)."""
+    for r in records:
+        ts = r["ts_ms"]
+        m = r["model"]
+        key = (ts // slot_ms, m)
+        s = buckets.get(key)
+        if s is None:
+            s = [ts, 0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            buckets[key] = s
+        elif ts > s[0]:
+            s[0] = ts
+        s[1] += 1
+        s[2] += r["tokens"]
+        c = r["cost"]
+        if c is not None:
+            s[3] += c
+            s[4] += 1
+        tf = r["ttft_ms"]
+        if tf > 0:
+            s[5] += tf
+            s[6] += 1
+        ta = r["tt_answer_ms"]
+        if ta > 0:
+            s[7] += ta
+            s[8] += 1
+        th = r["thinking_ms"]
+        if th > 0:
+            s[9] += th
+            s[10] += 1
+        dur = r["duration_ms"]
+        if dur > 0:
+            s[11] += dur
+            s[12] += 1
+        if r["speed_kind"] == "decode":
+            dms = r["decode_ms"]
+            if dms > 0:
+                s[13] += r["output"]
+                s[14] += dms
+        s[15] += r["cache_read"]
+        s[16] += r["input_total"]
+
+
+def _emit_bucketed_series(
+    buckets: dict[tuple[int, str], list[Any]],
+    model_order: list[str],
+    n_raw: int,
+) -> dict[str, Any]:
+    eff_models = list(model_order)
+    model_idx = {name: i for i, name in enumerate(eff_models)}
+    items: list[tuple[int, int, list[Any]]] = []
+    for (_b_idx, m_name), s in buckets.items():
+        mi = model_idx.get(m_name)
+        if mi is None:
+            mi = len(eff_models)
+            model_idx[m_name] = mi
+            eff_models.append(m_name)
+        items.append((s[0], mi, s))
+    items.sort(key=lambda x: (x[0], x[1]))
+    t0 = items[0][0]
+    prev = t0
+    dt_a, m_a, tok_a, cost_a, tf_a, ta_a, th_a, dur_a, sp_a, ch_a, rc_a = (
+        [], [], [], [], [], [], [], [], [], [], []
+    )
+    for ts, mi, s in items:
+        d = ts - prev
+        if d < 0:
+            d = 0
+        prev += d
+        dt_a.append(d)
+        m_a.append(mi)
+        tok_a.append(s[2])
+        cost_a.append(round(s[3] * 100_000) if s[4] > 0 else -1)
+        tf_a.append(round(s[5] / s[6]) if s[6] > 0 else 0)
+        ta_a.append(round(s[7] / s[8]) if s[8] > 0 else 0)
+        th_a.append(round(s[9] / s[10]) if s[10] > 0 else 0)
+        dur_a.append(round(s[11] / s[12]) if s[12] > 0 else 0)
+        sp_a.append(round(s[13] / (s[14] / 1000.0)) if s[14] > 0 else 0)
+        ch_a.append(round(s[15] * 10_000 / s[16]) if s[16] > 0 else -1)
+        rc_a.append(s[1])
+    return {
+        "mode": "per_request",
+        "bucketed": True,
+        "raw_count": n_raw,
+        "models": eff_models,
+        "t0": t0,
+        "count": len(items),
+        "dt": dt_a, "m": m_a, "tok": tok_a, "cost": cost_a,
+        "tf": tf_a, "ta": ta_a, "th": th_a, "dur": dur_a,
+        "sp": sp_a, "ch": ch_a, "rc": rc_a,
+    }
 
 
 def _build_series(selected_asc: list[dict[str, Any]], model_order: list[str]) -> dict[str, Any]:
@@ -3988,101 +4864,41 @@ def _build_series(selected_asc: list[dict[str, Any]], model_order: list[str]) ->
             "rc": [],
         }
 
-    eff_models = list(model_order)
-    model_idx = {name: i for i, name in enumerate(eff_models)}
-    for r in selected_asc:
-        m = r["model"]
-        if m not in model_idx:
-            model_idx[m] = len(eff_models)
-            eff_models.append(m)
-
     n_raw = len(selected_asc)
     first_ms = selected_asc[0]["ts_ms"]
     last_ms = selected_asc[-1]["ts_ms"]
 
     if n_raw > SERIES_BUCKET_THRESHOLD:
         span_ms = max(60_000.0, float(max(0, last_ms - first_ms)))
-        slot_ms = max(60_000.0, span_ms / float(SERIES_TARGET_TIME_SLOTS))
-        buckets: dict[tuple[int, int], dict[str, Any]] = {}
-        for r in selected_asc:
-            b_idx = int(max(0, r["ts_ms"] - first_ms) // slot_ms) if last_ms > first_ms else 0
-            mi = model_idx[r["model"]]
-            key = (b_idx, mi)
-            s = buckets.get(key)
-            if s is None:
-                s = {
-                    "ts_ms": r["ts_ms"], "mi": mi, "rc": 0, "tok": 0,
-                    "cost": 0.0, "cost_known": 0,
-                    "tf_s": 0, "tf_n": 0, "ta_s": 0, "ta_n": 0,
-                    "th_s": 0, "th_n": 0, "dur_s": 0, "dur_n": 0,
-                    "dec_tok": 0, "dec_ms": 0, "cr": 0, "inp": 0,
-                }
-                buckets[key] = s
-            if r["ts_ms"] > s["ts_ms"]:
-                s["ts_ms"] = r["ts_ms"]
-            s["rc"] += 1
-            s["tok"] += r["tokens"]
-            if r["cost"] is not None:
-                s["cost"] += r["cost"]
-                s["cost_known"] += 1
-            if r["ttft_ms"] > 0:
-                s["tf_s"] += r["ttft_ms"]; s["tf_n"] += 1
-            if r["tt_answer_ms"] > 0:
-                s["ta_s"] += r["tt_answer_ms"]; s["ta_n"] += 1
-            if r["thinking_ms"] > 0:
-                s["th_s"] += r["thinking_ms"]; s["th_n"] += 1
-            if r["duration_ms"] > 0:
-                s["dur_s"] += r["duration_ms"]; s["dur_n"] += 1
-            if r["speed_kind"] == "decode" and r["decode_ms"] > 0:
-                s["dec_tok"] += r["output"]
-                s["dec_ms"] += r["decode_ms"]
-            s["cr"] += r["cache_read"]
-            s["inp"] += r["input_total"]
+        slot_ms = _choose_series_slot_ms(span_ms)
+        buckets: dict[tuple[int, str], list[Any]] = {}
+        _fold_series_buckets(selected_asc, slot_ms, buckets)
+        return _emit_bucketed_series(buckets, model_order, n_raw)
 
-        ordered = sorted(buckets.values(), key=lambda x: (x["ts_ms"], x["mi"]))
-        t0 = ordered[0]["ts_ms"]
-        prev = t0
-        dt_a, m_a, tok_a, cost_a, tf_a, ta_a, th_a, dur_a, sp_a, ch_a, rc_a = (
-            [], [], [], [], [], [], [], [], [], [], []
-        )
-        for s in ordered:
-            d = max(0, s["ts_ms"] - prev)
-            prev += d
-            dt_a.append(d)
-            m_a.append(s["mi"])
-            tok_a.append(s["tok"])
-            cost_a.append(round(s["cost"] * 100_000) if s["cost_known"] > 0 else -1)
-            tf_a.append(round(s["tf_s"] / s["tf_n"]) if s["tf_n"] > 0 else 0)
-            ta_a.append(round(s["ta_s"] / s["ta_n"]) if s["ta_n"] > 0 else 0)
-            th_a.append(round(s["th_s"] / s["th_n"]) if s["th_n"] > 0 else 0)
-            dur_a.append(round(s["dur_s"] / s["dur_n"]) if s["dur_n"] > 0 else 0)
-            sp_a.append(round(s["dec_tok"] / (s["dec_ms"] / 1000.0)) if s["dec_ms"] > 0 else 0)
-            ch_a.append(round(s["cr"] * 10_000 / s["inp"]) if s["inp"] > 0 else -1)
-            rc_a.append(s["rc"])
-        return {
-            "mode": "per_request",
-            "bucketed": True,
-            "raw_count": n_raw,
-            "models": eff_models,
-            "t0": t0,
-            "count": len(ordered),
-            "dt": dt_a, "m": m_a, "tok": tok_a, "cost": cost_a,
-            "tf": tf_a, "ta": ta_a, "th": th_a, "dur": dur_a,
-            "sp": sp_a, "ch": ch_a, "rc": rc_a,
-        }
-
+    eff_models = list(model_order)
+    model_idx = {name: i for i, name in enumerate(eff_models)}
     t0 = first_ms
     prev = t0
     dt_a, m_a, tok_a, cost_a, tf_a, ta_a, th_a, dur_a, sp_a, ch_a, rc_a = (
         [], [], [], [], [], [], [], [], [], [], []
     )
     for r in selected_asc:
-        d = max(0, r["ts_ms"] - prev)
+        ts = r["ts_ms"]
+        d = ts - prev
+        if d < 0:
+            d = 0
         prev += d
         dt_a.append(d)
-        m_a.append(model_idx[r["model"]])
+        m = r["model"]
+        mi = model_idx.get(m)
+        if mi is None:
+            mi = len(eff_models)
+            model_idx[m] = mi
+            eff_models.append(m)
+        m_a.append(mi)
         tok_a.append(r["tokens"])
-        cost_a.append(round(r["cost"] * 100_000) if r["cost"] is not None else -1)
+        c = r["cost"]
+        cost_a.append(round(c * 100_000) if c is not None else -1)
         tf_a.append(r["ttft_ms"])
         ta_a.append(r["tt_answer_ms"])
         th_a.append(r["thinking_ms"])
@@ -4103,6 +4919,77 @@ def _build_series(selected_asc: list[dict[str, Any]], model_order: list[str]) ->
     }
 
 
+def _build_day_counts(records: list[dict[str, Any]]) -> dict[str, list[Any]]:
+    """Aggregate per-day [requests, tokens, cost] compactly."""
+    by_day: dict[str, list[Any]] = {}
+    last_d = ""
+    cell: list[Any] | None = None
+    for r in records:
+        d = r["day"]
+        if d != last_d:
+            cell = by_day.get(d)
+            if cell is None:
+                cell = [0, 0, 0.0]
+                by_day[d] = cell
+            last_d = d
+        assert cell is not None
+        cell[0] += 1
+        cell[1] += r["tokens"]
+        c = r["cost"]
+        if c is not None:
+            cell[2] += c
+    return by_day
+
+
+def _emit_heatmap_from_days(by_day: dict[str, list[Any]], start_d: Any, end_d: Any) -> dict[str, Any]:
+    days = []
+    cur = start_d
+    while cur <= end_d:
+        ds = cur.isoformat()
+        c = by_day.get(ds)
+        days.append(
+            {
+                "day": ds,
+                "requests": c[0] if c else 0,
+                "tokens": c[1] if c else 0,
+                "cost": round(c[2], 4) if c else 0.0,
+            }
+        )
+        cur += timedelta(days=1)
+    return {"start_day": start_d.isoformat(), "end_day": end_d.isoformat(), "days": days}
+
+
+def _build_heatmap_merged(
+    hist_by_day: dict[str, list[Any]],
+    recent_records: list[dict[str, Any]],
+    now_local: datetime,
+) -> dict[str, Any]:
+    end_d = now_local.date()
+    start_d = end_d - timedelta(days=83)
+    rec_by_day = _build_day_counts(recent_records)
+    days = []
+    cur = start_d
+    while cur <= end_d:
+        ds = cur.isoformat()
+        hc = hist_by_day.get(ds)
+        rc = rec_by_day.get(ds)
+        if hc and rc:
+            days.append({
+                "day": ds,
+                "requests": hc[0] + rc[0],
+                "tokens": hc[1] + rc[1],
+                "cost": round(hc[2] + rc[2], 4),
+            })
+        elif hc:
+            days.append({"day": ds, "requests": hc[0], "tokens": hc[1], "cost": round(hc[2], 4)})
+        elif rc:
+            days.append({"day": ds, "requests": rc[0], "tokens": rc[1], "cost": round(rc[2], 4)})
+        else:
+            days.append({"day": ds, "requests": 0, "tokens": 0, "cost": 0.0})
+        cur += timedelta(days=1)
+    return {"start_day": start_d.isoformat(), "end_day": end_d.isoformat(), "days": days}
+
+
 def _build_heatmap(
     all_records: list[dict[str, Any]],
     now_local: datetime,
@@ -4118,32 +5005,8 @@ def _build_heatmap(
         window_recs = all_records[lo:]
     else:
         window_recs = all_records
-    by_day: dict[str, dict[str, Any]] = {}
-    for r in window_recs:
-        d = r["day"]
-        cell = by_day.get(d)
-        if cell is None:
-            cell = {"day": d, "requests": 0, "tokens": 0, "cost": 0.0}
-            by_day[d] = cell
-        cell["requests"] += 1
-        cell["tokens"] += r["tokens"]
-        if r["cost"] is not None:
-            cell["cost"] += r["cost"]
-    days = []
-    cur = start_d
-    while cur <= end_d:
-        ds = cur.isoformat()
-        c = by_day.get(ds)
-        days.append(
-            {
-                "day": ds,
-                "requests": c["requests"] if c else 0,
-                "tokens": c["tokens"] if c else 0,
-                "cost": round(c["cost"], 4) if c else 0.0,
-            }
-        )
-        cur += timedelta(days=1)
-    return {"start_day": start_d.isoformat(), "end_day": end_d.isoformat(), "days": days}
+    by_day = _build_day_counts(window_recs)
+    return _emit_heatmap_from_days(by_day, start_d, end_d)
 
 
 def _format_quota(q: dict[str, Any], *, now_sec: float | None = None) -> dict[str, Any]:

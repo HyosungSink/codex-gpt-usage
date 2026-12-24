@@ -2540,6 +2540,76 @@ console.log("R5_ALL_OK");
             self.assertEqual(res_r5.returncode, 0, f"R5 JS/HTTP test failed:\nSTDOUT:\n{res_r5.stdout}\nSTDERR:\n{res_r5.stderr}")
             self.assertIn("R5_ALL_OK", res_r5.stdout)
 
+    def test_v136_perf_exactness_and_incremental_tail_parser(self) -> None:
+        """Verify O(log N) two-sorted percentiles, 15m timestamp cache, and append-only incremental JSONL tail parser."""
+        # 1) _percentile_two_sorted exact equivalence vs _percentile(sorted(a + b), p)
+        cases = [
+            ([], [500]),
+            ([100, 200], []),
+            ([10, 30, 50, 70, 90], [20, 40, 60, 80, 100]),
+            ([100, 100, 100, 500], [100, 100, 200, 900, 900]),
+            (list(range(1, 500, 3)), list(range(2, 100, 5))),
+        ]
+        for a, b in cases:
+            merged = sorted(a + b)
+            for p in (0.0, 0.25, 0.50, 0.75, 0.95, 1.0):
+                got = module._percentile_two_sorted(a, b, p)
+                exp = module._percentile(merged, p)
+                self.assertAlmostEqual(got, exp, places=9, msg=f"Mismatch for p={p} a={a[:5]} b={b[:5]}")
+
+        # 2) _format_local_ts_day exact match against _safe_local_dt_from_ms across boundaries
+        tz_sig = module._current_tz_sig()
+        for ts_ms in (1700000000_000, 1700000899_999, 1700000900_000, 1798118354_927, 1798156799_500, 1798156800_001):
+            t_fast, d_fast = module._format_local_ts_day(ts_ms, tz_sig)
+            dt_ref = module._safe_local_dt_from_ms(ts_ms)
+            self.assertEqual(t_fast, dt_ref.isoformat(timespec="seconds"))
+            self.assertEqual(d_fast, dt_ref.strftime("%Y-%m-%d"))
+
+        # 3) _parse_rollout_file_incremental: append complete lines, mid-write partial line, and rewrite fallback
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rollout-2026-12-24T12-00-00-11111111-2222-3333-4444-555555555555.jsonl"
+            l1 = json.dumps({"timestamp": "2026-12-24T12:00:00.000Z", "type": "session_meta", "payload": {"id": "sess-inc"}})
+            l2 = json.dumps({"timestamp": "2026-12-24T12:00:01.000Z", "type": "event_msg", "payload": {"type": "task_started"}})
+            l3 = json.dumps({
+                "timestamp": "2026-12-24T12:00:02.500Z",
+                "type": "token_usage_record",
+                "payload": {"response_id": "r_inc_1", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1000, "cached_input_tokens": 500, "output_tokens": 50, "reasoning_output_tokens": 10}},
+            })
+            p.write_text(f"{l1}\n{l2}\n{l3}\n", encoding="utf-8")
+            recs1, _q1, tail1 = module._parse_rollout_file_incremental(p, None)
+            self.assertEqual(len(recs1), 1)
+            self.assertIsNotNone(tail1)
+
+            # Append a half-written line (no trailing '\n' yet): must keep previous record intact without corrupting cursor
+            l4 = json.dumps({
+                "timestamp": "2026-12-24T12:00:05.000Z",
+                "type": "token_usage_record",
+                "payload": {"response_id": "r_inc_2", "model": "gpt-6.3-astra", "usage": {"input_tokens": 2000, "cached_input_tokens": 1000, "output_tokens": 80, "reasoning_output_tokens": 20}},
+            })
+            with p.open("ab") as fh:
+                fh.write(l4[:40].encode("utf-8"))
+            recs_mid, _qm, tail_mid = module._parse_rollout_file_incremental(p, tail1)
+            self.assertEqual(len(recs_mid), 1)
+            self.assertEqual(tail_mid[1], tail1[1])
+
+            # Finish writing the line + '\n': incremental resume picks up r_inc_2 identically to full parse
+            with p.open("ab") as fh:
+                fh.write((l4[40:] + "\n").encode("utf-8"))
+            recs2, _q2, tail2 = module._parse_rollout_file_incremental(p, tail_mid)
+            full_recs, _ = module.parse_rollout_file(p)
+            self.assertEqual(recs2, full_recs)
+            self.assertEqual(len(recs2), 2)
+
+            # Overwrite with different content (same or larger size): tail64 mismatch triggers clean byte-0 fallback
+            l3_alt = json.dumps({
+                "timestamp": "2026-12-24T12:00:03.000Z",
+                "type": "token_usage_record",
+                "payload": {"response_id": "r_alt_only", "model": "gpt-6.2-sol", "usage": {"input_tokens": 3000, "cached_input_tokens": 0, "output_tokens": 90, "reasoning_output_tokens": 0}},
+            })
+            p.write_text(f"{l1}\n{l2}\n{l3_alt}\n" + (" " * 500) + "\n", encoding="utf-8")
+            recs3, _q3, _tail3 = module._parse_rollout_file_incremental(p, tail2)
+            self.assertEqual([r["response_id"] for r in recs3], ["r_alt_only"])
+
 
 if __name__ == "__main__":
     unittest.main()

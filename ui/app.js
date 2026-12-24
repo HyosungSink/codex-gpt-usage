@@ -1007,6 +1007,7 @@
 
     let lastConfirmedSettings = { ...defaultSettings };
     let fetchSeq = 0;
+    let activeFetchCtrl = null;
     let inFlightKind = ""; // "period" | "settings" | "filter" | "silent" | ""
     let searchTimer = null;
     let autoRefreshTimer = null;
@@ -1392,6 +1393,10 @@
       if (inFlightKind === "period" || inFlightKind === "settings") return;
       if (state.loading || silentInFlight) {
         fetchSeq++;
+        if (activeFetchCtrl) {
+          try { activeFetchCtrl.abort(); } catch {}
+          activeFetchCtrl = null;
+        }
         state.loading = false;
         silentInFlight = false;
         inFlightKind = "";
@@ -1402,9 +1407,18 @@
       const seq = ++fetchSeq;
       const reqSettingsEpoch = settingsEpoch;
       inFlightKind = silent ? "silent" : kind;
+      let abortCtrl = null;
       if (silent) {
         silentInFlight = true;
       } else {
+        if (activeFetchCtrl) {
+          try { activeFetchCtrl.abort(); } catch {}
+          activeFetchCtrl = null;
+        }
+        if (typeof AbortController === "function") {
+          abortCtrl = new AbortController();
+          activeFetchCtrl = abortCtrl;
+        }
         clearTimeout(searchTimer);
         searchTimer = null;
         silentInFlight = false;
@@ -1426,7 +1440,9 @@
 
       try {
         const reqUrl = `api/data?${qs.toString()}`;
-        const reqInit = { cache: "no-store", headers: authHeaders() };
+        const reqInit = abortCtrl
+          ? { cache: "no-store", headers: authHeaders(), signal: abortCtrl.signal }
+          : { cache: "no-store", headers: authHeaders() };
         let resp;
         const retryDelays = [600, 1200];
         for (let attempt = 0; ; attempt++) {
@@ -1434,16 +1450,17 @@
             resp = await fetch(reqUrl, reqInit);
             break;
           } catch (netErr) {
-            if (seq !== fetchSeq) return;
+            if (seq !== fetchSeq || netErr?.name === "AbortError") return;
             const msg = String(netErr && netErr.message ? netErr.message : netErr);
             if (attempt < retryDelays.length && /load failed|failed to fetch|networkerror|fetch failed/i.test(msg)) {
               await new Promise((r) => setTimeout(r, retryDelays[attempt]));
-              if (seq !== fetchSeq) return;
+              if (seq !== fetchSeq || abortCtrl?.signal?.aborted) return;
               continue;
             }
             throw netErr;
           }
         }
+        if (activeFetchCtrl === abortCtrl) activeFetchCtrl = null;
         const payload = await resp.json().catch(() => ({}));
         if (resp.status === 401 && payload?.reload_required) {
           if (seq !== fetchSeq) return;
@@ -1529,7 +1546,8 @@
         }
         scheduleAutoRefresh();
       } catch (err) {
-        if (seq !== fetchSeq) return;
+        if (activeFetchCtrl === abortCtrl) activeFetchCtrl = null;
+        if (seq !== fetchSeq || err?.name === "AbortError") return;
         state.loading = false;
         silentInFlight = false;
         inFlightKind = "";
@@ -3990,7 +4008,18 @@
           state.rangeOpen = false;
           state.page = 1;
           state.fetchOffset = 0;
-          void refresh({ keepScroll: false, fresh: true, kind: "period" });
+          // Immediate 0ms visual feedback on the clicked period button before network completes
+          mount.querySelectorAll("[data-period]").forEach((b) => {
+            const isAct = b.getAttribute("data-period") === p;
+            b.classList.toggle("active", isAct);
+            b.setAttribute("aria-pressed", isAct ? "true" : "false");
+          });
+          const custBtn = mount.querySelector("[data-action='toggle-custom']");
+          if (custBtn) {
+            custBtn.classList.remove("active");
+            custBtn.setAttribute("aria-pressed", "false");
+          }
+          void refresh({ keepScroll: false, fresh: false, kind: "period" });
         });
       });
 
@@ -4015,7 +4044,7 @@
         state.rangeOpen = false;
         state.page = 1;
         state.fetchOffset = 0;
-        void refresh({ keepScroll: false, fresh: true, kind: "period" });
+        void refresh({ keepScroll: false, fresh: false, kind: "period" });
       };
 
       const applyBtn = mount.querySelector("[data-action='range-apply']");
@@ -4143,7 +4172,7 @@
           state.rangeOpen = false;
           state.page = 1;
           state.fetchOffset = 0;
-          void refresh({ keepScroll: false, fresh: true, kind: "period" });
+          void refresh({ keepScroll: false, fresh: false, kind: "period" });
         });
       });
 

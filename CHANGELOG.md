@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.3.6] - 2026-12-24
+
+### Performance
+- **深度性能优化（「全部」视图 24 万+ 记录从 ~3.2s 降至 ~30–140ms，零精度损失、零 `~/.codex/` 写盘）**：
+  - **历史不可变层精确预聚合 + `O(log N)` 双有序数组百分位（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：将超出 SQLite 保留期的不可变 `.jsonl.zst` 历史记录一次性预聚合为每模型 `_AggBucket`、按天计数 `_hist_by_day` 与按时钟对齐分桶的 `_hist_series_cache`；切换「全部」或活跃会话增量更新时仅归并近 14 天活跃记录，并通过 `_kth_two_sorted` / `_percentile_two_sorted` 以 `O(log N)` 零拷贝计算与全量排序逐比特一致的精确 P50 / P95（`_aggregate_records` 1,500ms → ~10ms，`_build_series` 579ms → ~6ms，`_build_heatmap` 79ms → ~1.5ms）；
+  - **活跃大 `.jsonl` 会话字节偏移增量尾读（`42 MB` 重解析 409ms → ~1ms）**：新增只读 `_parse_rollout_file_incremental()`，按 `(st_ino, offset, 64B 尾部指纹)` 安全续读追加行（遇轮转/截断自动回退从 0 全量解析、半行未换行自动等待下次补全），并将 `rollout-cache` 落盘节流至 15 秒（停机时保证落盘）；
+  - **热路径与冷启动加速**：`CodexUsageStore.load()` 增量更新以 `O(len(recent))` 查重合并取代 24 万条全量过滤与排序；`_clean_str` C 级 `isascii()` 快路径、15 分钟时区槽位缓存 `_format_local_ts_day`、`_resolve_price_mult` / `_sanitize_tier` 记忆化及 `_enrich_packed_hist_row` 零中间字典直出，冷启动耗时砍半；
+  - **前端即时反馈与防重拉（[`ui/app.js`](ui/app.js)）**：点击周期按钮 0ms 立即切换激活态并改用 `fresh: false` 启用服务端 `inflight` 并发合流与 1 秒微缓存（快速双击/来回切不再排队重复查询）；引入 `AbortController` 立刻取消被覆盖的旧请求。
+
 ## [1.3.5] - 2026-12-24
 
 ### Improved
