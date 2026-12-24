@@ -4,42 +4,47 @@
 
 ```text
 codex-gpt-usage/
-├── package.json              # Magpie 页面插件清单（port: 3499）与 npm 脚本
-├── index.mjs                 # Magpie 插件入口（并发 stop/start 串行锁）
-├── service.mjs               # 本地只读 HTTP 服务与常驻异步 Python Worker 管理
+├── package.json              # Magpie 页面插件清单（port: 3499）、engines 与 npm 脚本
+├── index.mjs                 # Magpie 插件入口（并发 stop/start 串行锁与端口变更回收）
+├── service.mjs               # 本地只读 HTTP 服务、每启沙箱 Token 与有界异步 Python Worker 管理
 ├── page/
-│   ├── index.html            # Magpie WebView 引导页
-│   ├── boot.js               # 桥接握手与回环地址校验跳转脚本
-│   └── icon.svg              # 侧栏图标
+│   ├── index.html            # Magpie WebView 引导页（含本地化加载态与重试按钮）
+│   ├── boot.js               # 桥接握手、回环与 magpie web 同源反代校验跳转脚本
+│   └── icon.svg              # 侧栏与 favicon 图标
 ├── scripts/
-│   ├── codex_usage.py        # 单源只读解析引擎（rollout JSONL + WAL 安全增量 SQLite）
-│   └── build_ui.mjs          # 零依赖原子静态资源构建脚本
+│   ├── codex_usage.py        # 单源只读解析引擎（rollout JSONL + WAL 安全增量 logs_<N>.sqlite）
+│   └── build_ui.mjs          # 零依赖原子静态资源构建脚本（随机独占临时文件）
 ├── ui/
-│   ├── app.js                # 仪表盘前端源码
-│   └── style.css             # 浅色/深色双主题样式源码
-├── static/                   # 预构建静态产物（无需 npm install 即可运行）
+│   ├── app.js                # 仪表盘前端源码（Canvas 图表、客户端/服务端筛选分页与设置队列）
+│   └── style.css             # 浅色/深色双主题（WCAG AA 对比度 + 无障碍焦点环）样式源码
+├── static/                   # 预构建静态产物（app.js / style.css / icon.svg / index.html）
 ├── tests/
-│   └── test_codex_usage.py   # 隐私、WAL 安全、解析精度与服务 E2E 安全测试
+│   └── test_codex_usage.py   # 全栈安全、WAL 零干扰、精度不变量与前后端回归测试套件
 └── docs/
     └── architecture.md       # 本文档
 ```
 
 ## 数据流与关联算法
 
-1. **会话扫描（`~/.codex/sessions/**/*.jsonl`）**：
-   - 按 `(size, mtime_ns)` 做增量文件缓存（存于 `~/.cache/codex-gpt-usage/rollout-cache-v1.json`）；
-   - 仅提取数值与元数据字段（时间戳、模型、推理档位、Token 计数、`item_id`、`response_id`、`item_completed.started_at_ms`、`rate_limits`），立即丢弃全部对话正文与工具输入输出。
-2. **WAL 安全增量日志关联（`~/.codex/logs_2.sqlite`，可选）**：
-   - 增量读取 `WHERE id > last_id AND target IN ('feedback_tags', 'codex_core::stream_events_utils')`，将每次 `endpoint="/responses"` 到各 `Output item`（`reasoning` / `message` / `custom_tool_call`）及 `exec` / `last_model_response_id` 的时间跨度缓存至 `~/.cache/codex-gpt-usage/sqlite-timing-cache-v1.json`（保留 14 天 / 上限 30,000 条）；
-   - 关联优先级：`item_id` 精确匹配 → `response_id` 精确匹配 → `(thread_id, ±3.5s)` 时间戳兜底；
-   - 未启用 SQLite 或超出保留窗口的历史会话自动回退至 `rollout-*.jsonl` 的 `started_at_ms` 近似首字耗时，并在界面区分标注「精确」与「估算」。
+1. **会话扫描（`~/.codex/sessions/**/*.jsonl`，可选 `archived_sessions`）**：
+   - 按相对路径键（绝不把 `$HOME` 或 OS 用户名写入磁盘缓存）与 `(size, mtime_ns)` 做增量文件缓存（`~/.cache/codex-gpt-usage/rollout-cache-v2.json`，损坏自动自愈）；
+   - 扫描顺序严格优先 `sessions/`、再 `archived_sessions/`，并在关闭归档开关时保留归档缓存条目避免重复全量解析；
+   - 单文件内将 `token_usage_record` 与旧版兜底 `event_msg:token_count` 独立收集、互不污染轮次累加器，仅当整文件无 `token_usage_record` 时才启用 `token_count`（支持上下文压缩回滚与 `total_token_usage` 差分）；
+   - 覆盖 `custom_tool_call` / `function_call` / `web_search_call` / `mcp_tool_call` / `local_shell_call` / `computer_call` 及其 `*_output` 与 `CommandExecution` 事件，提取 `service_tier`、推理档位与内嵌 `rate_limits`（按 `limit_id` 分桶并标注是否已过期），同时立即丢弃所有对话正文、思考摘要与工具内容。
+
+2. **WAL 安全增量日志关联（自动发现最高编号 `~/.codex/logs_<N>.sqlite`，可选）**：
+   - 符号链接先 `resolve()` 后同时检测目标同目录 `-wal` / `-shm` / `-journal` 边车文件；
+   - 无活跃边车时使用 `mode=ro&immutable=1` 纯 `pread()`，并在**读前与读后双检** `(st_dev, st_ino, st_size, st_mtime_ns)` 与边车状态，遇竞态变更或 `DatabaseError` 自动丢弃并单次回退 `mode=ro` 重读；
+   - 活跃 WAL 时在单个 `BEGIN DEFERRED` 只读事务中利用 `idx_logs_ts` 索引冷启动跳扫至 14 天内最小 `id`，以 `200,000` 原始行窗和 `450ms` 时间预算分批增量读取，`fetchall()` 结束后**立即关闭 SQLite 连接**，随后在连接外做正则解析、裁剪与缓存落盘（`~/.cache/codex-gpt-usage/sqlite-timing-cache-v2.json`），即使命中 0 行也会持久化游标与轮转重置；
+   - 两阶段独占关联（`consumed_spans` 防重复绑定）：先按唯一 `item_id` / `response_id` 精确匹配，再按 `(thread_id, ±3.5s)` 时间窗口兜底（同时校验 `send_ms <= end_ms` 且 `response_id` 不矛盾）；
+   - `enrich_record` 严格互斥 SQLite 与 rollout 来源（杜绝混源拼接时间），并强制 `0 <= ttft_ms <= tt_answer_ms <= duration_ms`、`thinking_ms <= duration_ms` 与 `2000 tok/s` 异常速度上限。
 
 ## 安全威胁模型与缓解措施
 
 | 风险面 | 缓解措施 |
 | :--- | :--- |
-| **损坏 Codex SQLite WAL / 阻塞回收** | 无 `-wal`/`-shm` 时强制 `mode=ro&immutable=1` 纯 `pread()`；有活跃 WAL 时仅以 `mode=ro` + `PRAGMA query_only=ON` 毫秒级增量查询并在 `finally` 立即 `close()`；设置页提供一键零 SQLite 纯文本模式。 |
-| **凭据与对话隐私泄露** | 绝不读取 `auth.json`、`config.toml` 或 API Key；绝不将任何 prompt/reply/tool 内容写入缓存或响应 JSON；缓存与设置目录使用 `0700`、文件使用 `0600` 权限。 |
-| **DNS Rebinding / 跨站 CSRF** | 仅监听 `127.0.0.1`；强制校验回环 `Host`；`POST /api/settings` 强制校验同源回环 `Origin`、`Sec-Fetch-Site !== cross-site`、精确 MIME essence `application/json` 与 8 KB 请求体上限。 |
-| **XSS / 闭合标签注入 / 恶意跳转** | 前端所有动态文本经 `esc()` 转义；SSR 内联数据转义 `</`、`<!--`、`\u2028`、`\u2029` 并启用严格 CSP（`object-src 'none'; base-uri 'none'`）；`page/boot.js` 仅允许跳转至回环主机（`127.0.0.1` / `localhost` / `[::1]`）。 |
-| **子进程泄漏与重启竞态** | `index.mjs` 同步清理 `starting` 并串行化 `stopping`；`service.mjs` 按 `activeServerGen` 隔离实例生命周期，关闭时 `SIGTERM` → 1.5s `SIGKILL` 清理 Python Worker。 |
+| **损坏 Codex SQLite WAL / 阻塞回收** | 先 `resolve()` 再检查 `-wal`/`-shm`/`-journal`；空闲期 `immutable=1` + 读后 TOCTOU 复核；活跃期 `mode=ro` + `PRAGMA query_only=ON` 限窗读完立即 `conn.close()`；设置页支持一键零 SQLite 纯文本模式。 |
+| **凭据与对话隐私泄露** | 绝不读取 `auth.json`、`config.toml` 或 API Key；绝不将 prompt/reply/tool 内容写入缓存或响应 JSON；缓存键使用相对路径、错误文本脱敏绝对路径；`rate_limits` 仅保留白名单标量字段；应用专用目录 `0700`、原子临时文件 `fchmod(0600)` 且不改动通用父目录权限。 |
+| **Magpie 沙箱隔离与跨站 CSRF** | 仅绑定 `127.0.0.1`；强制校验 RFC 9112 回环 `Host` 与 origin-form URL（拒绝 `//evil`）；Magpie 桌面端与 `magpie web` 在 `<iframe sandbox="allow-scripts">`（不透明 `Origin: null`）中嵌入页面，因此服务端有意**省略 `frame-ancestors`**，改为每次启动生成 192-bit `X-Page-Token` 并通过 `timingSafeEqual` 验证，结合 `OPTIONS` 预检、回环 `Origin` / `Sec-Fetch-Site` 校验、精确 MIME `application/json` 与 8 KB 请求体硬截断（413）防御 CSRF 与跨站读取。 |
+| **DOM XSS / 脚本注入 / 恶意跳转** | 前后端对 `effort`/`service_tier` 执行白名单校验且所有动态文本经 `esc()` 转义；SSR 响应为每次请求生成随机 CSP `nonce`（移除 `script-src` 的 `'unsafe-inline'`），显式放行本机回环 `connect-src`（兼容 macOS WKWebView 不透明源）并启用 `object-src 'none'; base-uri 'none'; form-action 'none'`；转义 `</script`、`<!--`、`<`/`>`/`&`/`\u2028`/`\u2029`；`/icon.svg` 附加 `default-src 'none'`；`page/boot.js` 仅允许跳转至无凭据 `http:` 回环地址或同源 `/_magpie/service/` 反代路径。 |
+| **Worker 崩溃、OOM 与进程泄漏** | Python `--worker` 采用有界 `stdin.buffer.readline(65537)`、`ensure_ascii=True`、有限数/孤立代理清洗；Node `service.mjs` 采用带 `16 MiB` 上限的手动 `StringDecoder` `\n` 拆帧，拒绝 `null`/非对象帧并立即回收异常子进程；`saveSettings` 串行化并加缓存围栏（禁超时盲重试）；`index.mjs` 串行化停启并在端口变更时自动回收旧实例，监听后挂载持久 `server.on("error")` 防宿主崩溃。 |

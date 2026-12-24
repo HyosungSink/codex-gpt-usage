@@ -1,11 +1,14 @@
 {
   "name": "codex-gpt-usage",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Read-only Magpie page plugin for local Codex GPT TTFT (time-to-first-token), thinking latency, true decode speed, cost estimates, and official quota telemetry without proxying traffic",
   "type": "module",
   "main": "./index.mjs",
   "private": false,
   "license": "MIT",
+  "engines": {
+    "node": ">=18.18.0"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/HyosungSink/codex-gpt-usage.git"
@@ -20,16 +23,17 @@
     "page",
     "static",
     "scripts/codex_usage.py",
+    "docs/architecture.md",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
     "build": "node scripts/build_ui.mjs",
-    "lint:syntax": "node --check index.mjs && node --check service.mjs && node --check page/boot.js && node --check scripts/build_ui.mjs && node --check ui/app.js",
+    "lint:syntax": "node --check index.mjs && node --check service.mjs && node --check page/boot.js && node --check scripts/build_ui.mjs && node --check ui/app.js && python3 -B -c \"import ast, pathlib; [ast.parse(pathlib.Path(p).read_text(encoding='utf-8'), filename=p) for p in ('scripts/codex_usage.py', 'tests/test_codex_usage.py')]\"",
     "test": "python3 -m unittest discover -s tests -v",
-    "check": "npm run lint:syntax && npm run build && npm test",
-    "dev": "node -e 'import(\"./service.mjs\").then((m) => m.startServer({ port: Number(process.env.PORT || 3499) })).then((s) => console.log(\"Listening on\", s.url))'"
+    "check": "npm run lint:syntax && npm run build && node --check static/app.js && npm test",
+    "dev": "node -e 'import(\"./service.mjs\").then(async (m) => { const raw = process.env.PORT; const n = raw ? Number(raw) : 3499; const port = Number.isInteger(n) && n > 0 && n < 65536 ? n : 3499; const s = await m.startServer({ port }); console.log(\"Listening on\", s.url); const stop = () => { s.stop().finally(() => process.exit(0)); }; process.once(\"SIGINT\", stop); process.once(\"SIGTERM\", stop); })'"
   },
   "magpie": {
     "name": "Codex GPT 观测 / Usage",

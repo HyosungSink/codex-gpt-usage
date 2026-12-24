@@ -3,7 +3,8 @@
  * Zero-dependency atomic builder that syncs ui/ assets & page/icon.svg into static/
  * so `magpie plugin add` works immediately without requiring `npm install`.
  */
-import { copyFileSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,12 +13,12 @@ const UI_DIR = path.join(ROOT, "ui");
 const STATIC_DIR = path.join(ROOT, "static");
 const ICON_SRC = path.join(ROOT, "page", "icon.svg");
 
-function atomicWriteFile(dst, content) {
+function atomicWriteBuffer(dst, buf) {
   const dir = path.dirname(dst);
   mkdirSync(dir, { recursive: true });
-  const tmp = path.join(dir, `.build-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`);
+  const tmp = path.join(dir, `.build-${process.pid}-${randomBytes(6).toString("hex")}.tmp`);
   try {
-    writeFileSync(tmp, content, "utf8");
+    writeFileSync(tmp, buf, { flag: "wx" });
     renameSync(tmp, dst);
   } catch (err) {
     try { unlinkSync(tmp); } catch {}
@@ -25,33 +26,22 @@ function atomicWriteFile(dst, content) {
   }
 }
 
-function atomicCopyFile(src, dst) {
-  const dir = path.dirname(dst);
-  mkdirSync(dir, { recursive: true });
-  const tmp = path.join(dir, `.build-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`);
-  try {
-    copyFileSync(src, tmp);
-    renameSync(tmp, dst);
-  } catch (err) {
-    try { unlinkSync(tmp); } catch {}
-    throw err;
-  }
-}
+const cssBuf = readFileSync(path.join(UI_DIR, "style.css"));
+const jsBuf = readFileSync(path.join(UI_DIR, "app.js"));
+const iconBuf = readFileSync(ICON_SRC);
 
-const css = readFileSync(path.join(UI_DIR, "style.css"), "utf8");
-const js = readFileSync(path.join(UI_DIR, "app.js"), "utf8");
-
-atomicWriteFile(path.join(STATIC_DIR, "style.css"), css);
-atomicWriteFile(path.join(STATIC_DIR, "app.js"), js);
-atomicCopyFile(ICON_SRC, path.join(STATIC_DIR, "icon.svg"));
-atomicWriteFile(
+atomicWriteBuffer(path.join(STATIC_DIR, "style.css"), cssBuf);
+atomicWriteBuffer(path.join(STATIC_DIR, "app.js"), jsBuf);
+atomicWriteBuffer(path.join(STATIC_DIR, "icon.svg"), iconBuf);
+atomicWriteBuffer(
   path.join(STATIC_DIR, "index.html"),
-  `<!doctype html>
-<html lang="zh-CN">
+  Buffer.from(
+    `<!doctype html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Codex GPT 观测</title>
+<title>Codex GPT Telemetry</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -60,9 +50,11 @@ atomicWriteFile(
 <script src="app.js"></script>
 </body>
 </html>
-`
+`,
+    "utf8"
+  )
 );
 
 console.log(
-  `Built static/app.js (${(Buffer.byteLength(js) / 1024).toFixed(1)} KB) and static/style.css (${(Buffer.byteLength(css) / 1024).toFixed(1)} KB)`
+  `Built static/app.js (${(jsBuf.length / 1024).toFixed(1)} KB), static/style.css (${(cssBuf.length / 1024).toFixed(1)} KB), and static/icon.svg`
 );

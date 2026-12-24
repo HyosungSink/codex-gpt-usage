@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,8 +21,14 @@ assert spec is not None and spec.loader is not None
 spec.loader.exec_module(module)
 
 
-def _create_logs_db(db_path: Path, rows: list[tuple[int, int, int, str, str, str, str]], *, leave_wal_open: bool = False):
-    """Create a realistic Codex logs_2.sqlite in WAL mode."""
+def _create_logs_db(
+    db_path: Path,
+    rows: list[tuple[int, int, int, str, str, str, str]],
+    *,
+    leave_wal_open: bool = False,
+    create_ts_index: bool = True,
+):
+    """Create a realistic Codex logs_<N>.sqlite in WAL mode."""
     conn = sqlite3.connect(str(db_path))
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute(
@@ -42,6 +49,8 @@ def _create_logs_db(db_path: Path, rows: list[tuple[int, int, int, str, str, str
         )
         """
     )
+    if create_ts_index:
+        conn.execute("CREATE INDEX idx_logs_ts ON logs(ts DESC, ts_nanos DESC, id DESC)")
     conn.executemany(
         "INSERT INTO logs (id, ts, ts_nanos, level, target, feedback_log_body, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
         rows,
@@ -51,12 +60,15 @@ def _create_logs_db(db_path: Path, rows: list[tuple[int, int, int, str, str, str
         return conn
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     conn.close()
-    # Ensure clean-closed WAL DB has no -wal or -shm files on disk
-    for suffix in ("-wal", "-shm"):
+    for suffix in ("-wal", "-shm", "-journal"):
         p = Path(str(db_path) + suffix)
         if p.exists():
             p.unlink()
     return None
+
+
+def _iso_ms(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 class CodexUsageTests(unittest.TestCase):
@@ -87,7 +99,6 @@ class CodexUsageTests(unittest.TestCase):
             old_env, codex_home = self._env_sandbox(tmp)
             writer_conn = None
             try:
-                # Place a dummy auth.json with secret sentinel; we assert it is NEVER read or leaked
                 auth_f = codex_home / "auth.json"
                 auth_f.write_text('{"access_token":"SECRET_AUTH_TOKEN_NEVER_READ"}', encoding="utf-8")
 
@@ -96,46 +107,42 @@ class CodexUsageTests(unittest.TestCase):
                 tid = "00000000-0000-4000-8000-000000000122"
                 ts0 = int(t0.timestamp())
 
-                # Write realistic rollout JSONL with:
-                # - Turn 1: reasoning + answer message + custom_tool_call (with secret prompt/reply/tool content)
-                # - Turn 2: pure custom_tool_call (no reasoning, no message)
                 rollout = codex_home / "sessions" / "2026" / "12" / "24" / f"rollout-test-{tid}.jsonl"
-                iso = lambda ms: datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
                 base_ms = ts0 * 1000
                 lines = [
-                    {"timestamp": iso(base_ms), "type": "session_meta", "payload": {"id": tid, "originator": "Codex Desktop"}},
-                    {"timestamp": iso(base_ms + 10), "type": "turn_context", "payload": {"model": "gpt-6.3-astra", "effort": "xhigh"}},
-                    {"timestamp": iso(base_ms + 20), "type": "response_item", "payload": {"type": "message", "role": "user", "content": "SECRET_USER_PROMPT_TEXT"}},
-                    {"timestamp": iso(base_ms + 25), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": base_ms + 25, "completed_at_ms": base_ms + 25, "item": {"type": "UserMessage", "id": "u1"}}},
-                    {"timestamp": iso(base_ms + 4500), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": base_ms + 1500, "completed_at_ms": base_ms + 4500, "item": {"type": "Reasoning", "id": "rs_turn1"}}},
-                    {"timestamp": iso(base_ms + 4505), "type": "response_item", "payload": {"type": "reasoning", "id": "rs_turn1", "summary": "SECRET_THINKING_TEXT"}},
-                    {"timestamp": iso(base_ms + 6500), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": base_ms + 4510, "completed_at_ms": base_ms + 6500, "item": {"type": "AgentMessage", "id": "msg_turn1"}}},
-                    {"timestamp": iso(base_ms + 6505), "type": "response_item", "payload": {"type": "message", "id": "msg_turn1", "role": "assistant", "content": "SECRET_ASSISTANT_REPLY"}},
-                    {"timestamp": iso(base_ms + 9500), "type": "response_item", "payload": {"type": "custom_tool_call", "id": "ctc_turn1", "name": "apply_patch", "input": "SECRET_TOOL_INPUT"}},
-                    {"timestamp": iso(base_ms + 9600), "type": "token_usage_record", "payload": {
+                    {"timestamp": _iso_ms(base_ms), "type": "session_meta", "payload": {"id": tid, "originator": "Codex Desktop"}},
+                    {"timestamp": _iso_ms(base_ms + 10), "type": "turn_context", "payload": {"model": "gpt-6.3-astra", "effort": "xhigh", "service_tier": "priority"}},
+                    {"timestamp": _iso_ms(base_ms + 20), "type": "response_item", "payload": {"type": "message", "role": "user", "content": "SECRET_USER_PROMPT_TEXT"}},
+                    {"timestamp": _iso_ms(base_ms + 25), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": base_ms + 25, "completed_at_ms": base_ms + 25, "item": {"type": "UserMessage", "id": "u1"}}},
+                    {"timestamp": _iso_ms(base_ms + 4500), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": base_ms + 1500, "completed_at_ms": base_ms + 4500, "item": {"type": "Reasoning", "id": "rs_turn1"}}},
+                    {"timestamp": _iso_ms(base_ms + 4505), "type": "response_item", "payload": {"type": "reasoning", "id": "rs_turn1", "summary": "SECRET_THINKING_TEXT"}},
+                    {"timestamp": _iso_ms(base_ms + 6500), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": base_ms + 4510, "completed_at_ms": base_ms + 6500, "item": {"type": "AgentMessage", "id": "msg_turn1"}}},
+                    {"timestamp": _iso_ms(base_ms + 6505), "type": "response_item", "payload": {"type": "message", "id": "msg_turn1", "role": "assistant", "content": "SECRET_ASSISTANT_REPLY"}},
+                    {"timestamp": _iso_ms(base_ms + 9500), "type": "response_item", "payload": {"type": "custom_tool_call", "id": "ctc_turn1", "name": "apply_patch", "input": "SECRET_TOOL_INPUT"}},
+                    {"timestamp": _iso_ms(base_ms + 9600), "type": "token_usage_record", "payload": {
                         "thread_id": tid, "model": "gpt-6.3-astra", "response_id": "resp_turn1",
                         "usage": {"input_tokens": 140000, "cached_input_tokens": 138000, "cache_write_input_tokens": 0, "output_tokens": 400, "reasoning_output_tokens": 150, "total_tokens": 140400},
                     }},
-                    {"timestamp": iso(base_ms + 9650), "type": "response_item", "payload": {"type": "custom_tool_call_output", "id": "ctco1", "output": "SECRET_TOOL_OUTPUT"}},
-                    {"timestamp": iso(base_ms + 9660), "type": "event_msg", "payload": {
+                    {"timestamp": _iso_ms(base_ms + 9650), "type": "response_item", "payload": {"type": "custom_tool_call_output", "id": "ctco1", "output": "SECRET_TOOL_OUTPUT"}},
+                    {"timestamp": _iso_ms(base_ms + 9660), "type": "event_msg", "payload": {
                         "type": "token_count",
                         "rate_limits": {
                             "limit_id": "codex",
                             "plan_type": "prolite",
-                            "primary": {"used_percent": 25.0, "window_minutes": 10080, "resets_at": ts0 + 500000},
-                            "credits": {"has_credits": True, "unlimited": False, "balance": "1234.50"},
+                            "primary": {"used_percent": 25.0, "window_minutes": 10080, "resets_at": ts0 + 500000, "secret_extra": "SECRET_QUOTA_EXTRA"},
+                            "credits": {"has_credits": True, "unlimited": False, "balance": "1234.50", "secret_credit": "SECRET_CREDIT_FIELD"},
                         },
                     }},
-                    # Turn 2: pure custom_tool_call (NO reasoning, NO message -> only logs_2.sqlite knows its TTFT!)
-                    {"timestamp": iso(base_ms + 15650), "type": "response_item", "payload": {"type": "custom_tool_call", "id": "ctc_turn2", "name": "exec", "input": "echo hi"}},
-                    {"timestamp": iso(base_ms + 15700), "type": "token_usage_record", "payload": {
+                    # Turn 2: pure custom_tool_call (reset service_tier to default)
+                    {"timestamp": _iso_ms(base_ms + 9680), "type": "turn_context", "payload": {"model": "gpt-6.3-astra", "effort": "", "service_tier": "default"}},
+                    {"timestamp": _iso_ms(base_ms + 15650), "type": "response_item", "payload": {"type": "custom_tool_call", "id": "ctc_turn2", "name": "exec", "input": "echo hi"}},
+                    {"timestamp": _iso_ms(base_ms + 15700), "type": "token_usage_record", "payload": {
                         "thread_id": tid, "model": "gpt-6.3-astra", "response_id": "resp_turn2",
                         "usage": {"input_tokens": 141000, "cached_input_tokens": 140000, "cache_write_input_tokens": 0, "output_tokens": 200, "reasoning_output_tokens": 0, "total_tokens": 141200},
                     }},
                 ]
                 rollout.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
 
-                # 1. Clean-closed WAL logs_2.sqlite (NO -wal/-shm on disk) -> MUST use immutable=1 and NEVER create -wal/-shm!
                 db_path = codex_home / "logs_2.sqlite"
                 log_rows = [
                     (100, ts0, 40_000_000, "INFO", "feedback_tags", 'model="gpt-6.3-astra" effort=Some(XHigh) tags_json={"service_tier":"priority"}', tid),
@@ -146,7 +153,6 @@ class CodexUsageTests(unittest.TestCase):
                     (105, ts0 + 6, 500_000_000, "DEBUG", "codex_core::stream_events_utils", 'Output item item_type="message" item_id="msg_turn1"', tid),
                     (106, ts0 + 6, 510_000_000, "DEBUG", "codex_core::stream_events_utils", 'Output item item_type="custom_tool_call" item_id="ctc_turn1"', tid),
                     (107, ts0 + 9, 600_000_000, "INFO", "feedback_tags", 'last_model_response_id="resp_turn1"', tid),
-                    # Turn 2 pure tool call: send at +9.700s, tool starts streaming at +11.700s (TTFT = 2.000s!), exec at +15.650s (decode = 3.950s)
                     (108, ts0 + 9, 700_000_000, "INFO", "feedback_tags", 'endpoint="/responses" auth_mode="Chatgpt"', tid),
                     (109, ts0 + 11, 700_000_000, "DEBUG", "codex_core::stream_events_utils", 'Output item item_type="custom_tool_call" item_id="ctc_turn2"', tid),
                     (110, ts0 + 15, 650_000_000, "INFO", "codex_core::stream_events_utils", f"exec thread_id={tid}", tid),
@@ -159,52 +165,58 @@ class CodexUsageTests(unittest.TestCase):
                 store = module.CodexUsageStore()
                 rep = store.query_report(period="all", limit=50)
                 self.assertEqual(rep["sqlite"]["mode"], "immutable_ro")
-                # CRITICAL WAL SAFETY ASSERTION: clean-closed DB MUST NOT get -wal or -shm created!
                 self.assertFalse((codex_home / "logs_2.sqlite-wal").exists(), "immutable read must never create -wal!")
                 self.assertFalse((codex_home / "logs_2.sqlite-shm").exists(), "immutable read must never create -shm!")
 
-                # Verify exact TTFT, answer TTFT, thinking duration, non-exec tool done_ms, priority 2x cost, and official quota!
                 self.assertEqual(rep["totals"]["requests"], 2)
                 self.assertEqual(rep["totals"]["sqlite_ttft_count"], 2)
                 self.assertAlmostEqual(rep["totals"]["ttft_coverage"], 1.0)
-                r2, r1 = rep["requests"][0], rep["requests"][1]  # newest first
-                # Turn 1: send=50ms, first_item=1500ms -> TTFT=1450ms; first_msg=4510ms -> ans=4460ms; think=3000ms; done=9500ms -> dur=9450ms!
+                r2, r1 = rep["requests"][0], rep["requests"][1]
+                # Turn 1: send=50ms, first_item=1500ms -> TTFT=1450ms; first_msg=4510ms -> ans=4460ms; think=3000ms; done=9600ms (sq_span.done_ms) -> dur=9550ms!
                 self.assertEqual(r1["ttft_ms"], 1450)
                 self.assertEqual(r1["tt_answer_ms"], 4460)
                 self.assertEqual(r1["thinking_ms"], 3000)
-                self.assertEqual(r1["duration_ms"], 9450)
-                self.assertEqual(r1["decode_ms"], 8000)
-                self.assertAlmostEqual(r1["speed"], 50.0, places=1)
+                self.assertEqual(r1["duration_ms"], 9550)
+                self.assertEqual(r1["decode_ms"], 8100)
+                self.assertAlmostEqual(r1["speed"], 49.4, places=1)
                 self.assertEqual(r1["service_tier"], "priority")
-                # Priority tier multiplier (2x base gpt-6.3-astra $4/$20/$0.20)
                 expected_p1 = round(((2000 * 4.0 + 138000 * 0.20 + 400 * 20.0) / 1e6) * 2.0, 6)
                 self.assertAlmostEqual(r1["cost"], expected_p1, places=5)
 
-                # Turn 2 pure tool call: send=9700ms, first_item=11700ms -> TTFT=2000ms; done=15650ms -> dur=5950ms, dec=3950ms -> 50.6 tok/s
+                # Turn 2 cleared effort cleanly when turn_context set effort=""; done=15700ms (sq_span.done_ms) -> dur=6000ms, dec=4000ms -> 50.0 tok/s
+                self.assertEqual(r2["effort"], "")
                 self.assertEqual(r2["ttft_ms"], 2000)
-                self.assertEqual(r2["duration_ms"], 5950)
+                self.assertEqual(r2["duration_ms"], 6000)
                 self.assertEqual(r2["timing_source"], "sqlite_log")
                 self.assertEqual(r2["first_item_type"], "custom_tool_call")
-                self.assertAlmostEqual(r2["speed"], 50.6, places=1)
+                self.assertAlmostEqual(r2["speed"], 50.0, places=1)
 
-                # Embedded official quota
+                # Embedded official quota + allowlist sanitization
                 self.assertIsNotNone(rep["quota"])
                 self.assertEqual(rep["quota"]["plan_type"], "prolite")
+                self.assertEqual(rep["quota"]["limit_id"], "codex")
+                self.assertFalse(rep["quota"]["buckets"][0]["expired"])
                 self.assertEqual(rep["quota"]["buckets"][0]["remaining_percent"], 75.0)
                 self.assertEqual(rep["quota"]["credits"]["balance"], 1234.5)
 
-                # Strict ZERO-CONTENT privacy check across report JSON & all cache files
+                # Privacy: zero secret text & zero $HOME / absolute path in cache keys
                 blob_json = json.dumps(rep)
-                for secret in ("SECRET_AUTH_TOKEN_NEVER_READ", "SECRET_USER_PROMPT_TEXT", "SECRET_THINKING_TEXT", "SECRET_ASSISTANT_REPLY", "SECRET_TOOL_INPUT", "SECRET_TOOL_OUTPUT"):
+                secrets = (
+                    "SECRET_AUTH_TOKEN_NEVER_READ", "SECRET_USER_PROMPT_TEXT", "SECRET_THINKING_TEXT",
+                    "SECRET_ASSISTANT_REPLY", "SECRET_TOOL_INPUT", "SECRET_TOOL_OUTPUT",
+                    "SECRET_QUOTA_EXTRA", "SECRET_CREDIT_FIELD", str(codex_home),
+                )
+                for secret in secrets:
                     self.assertNotIn(secret, blob_json)
                 for cf in (tmp / "cache").rglob("*"):
                     if cf.is_file():
+                        # 0600 file permissions check
+                        self.assertEqual(stat.S_IMODE(cf.stat().st_mode), 0o600)
                         txt = cf.read_text(encoding="utf-8", errors="replace")
-                        for secret in ("SECRET_AUTH_TOKEN_NEVER_READ", "SECRET_USER_PROMPT_TEXT", "SECRET_THINKING_TEXT", "SECRET_ASSISTANT_REPLY", "SECRET_TOOL_INPUT", "SECRET_TOOL_OUTPUT"):
+                        for secret in secrets:
                             self.assertNotIn(secret, txt)
 
-                # 2. Active WAL mode test: keep a live writer connection open in WAL mode, append new log rows,
-                #    verify incremental read works AND immediately closes so writer can checkpoint(TRUNCATE) freely!
+                # Active WAL mode test: incremental read closes immediately so writer can checkpoint(TRUNCATE)
                 writer_conn = sqlite3.connect(str(db_path))
                 writer_conn.execute("PRAGMA journal_mode = WAL")
                 writer_conn.execute(
@@ -217,21 +229,19 @@ class CodexUsageTests(unittest.TestCase):
                 rep_wal = store.query_report(period="all", limit=50)
                 self.assertEqual(rep_wal["sqlite"]["mode"], "wal_ro_short")
                 self.assertEqual(rep_wal["sqlite"]["last_id"], 112)
-                # Writer MUST be able to truncate WAL immediately (proving our reader released all locks!)
                 busy, _log, _ckpt = writer_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
                 self.assertEqual(busy, 0, "Reader must never hold open WAL snapshot blocking checkpoint!")
                 writer_conn.close()
                 writer_conn = None
 
-                # 3. Strict Plaintext Zero-SQLite Mode (use_logs_sqlite=False)
+                # Plaintext Zero-SQLite Mode still preserves rollout service_tier ("priority")!
                 module.save_ui_settings({"use_logs_sqlite": False})
                 rep_plain = store.query_report(period="all", limit=50)
                 self.assertEqual(rep_plain["sqlite"]["mode"], "disabled")
                 r2_p, r1_p = rep_plain["requests"][0], rep_plain["requests"][1]
-                # Turn 1 still gets rollout-estimated TTFT from item_completed.started_at_ms!
                 self.assertEqual(r1_p["timing_source"], "rollout")
-                self.assertGreater(r1_p["ttft_ms"], 1000)
-                # Turn 2 pure tool call degrades gracefully to duration-only with 0 TTFT
+                self.assertEqual(r1_p["service_tier"], "priority")
+                self.assertAlmostEqual(r1_p["cost"], expected_p1, places=5)
                 self.assertEqual(r2_p["timing_source"], "rollout_dur_only")
                 self.assertEqual(r2_p["ttft_ms"], 0)
             finally:
@@ -242,7 +252,275 @@ class CodexUsageTests(unittest.TestCase):
                         pass
                 self._restore_env(old_env)
 
-    def test_series_bucketing_above_4000_preserves_exact_sums(self) -> None:
+    def test_mixed_token_count_fallback_compaction_and_archive_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            old_env, codex_home = self._env_sandbox(tmp)
+            try:
+                now_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - 60_000
+                tid = "11111111-2222-7333-8444-555555555555"
+
+                # File 1: token_count BEFORE token_usage_record + empty response_id -> MUST NOT double count or clear item_ids!
+                mixed_file = codex_home / "sessions" / "2026" / "12" / "24" / f"rollout-mixed-{tid}.jsonl"
+                mixed_lines = [
+                    {"timestamp": _iso_ms(now_ms), "type": "turn_context", "payload": {"model": "gpt-6.3-astra", "effort": "high"}},
+                    {"timestamp": _iso_ms(now_ms + 100), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": now_ms + 100, "completed_at_ms": now_ms + 100, "item": {"type": "UserMessage", "id": "u1"}}},
+                    {"timestamp": _iso_ms(now_ms + 1500), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": now_ms + 800, "completed_at_ms": now_ms + 1500, "item": {"type": "AgentMessage", "id": "m1"}}},
+                    {"timestamp": _iso_ms(now_ms + 1550), "type": "event_msg", "payload": {
+                        "type": "token_count",
+                        "info": {"total_token_usage": {"total_tokens": 1100}, "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 100}},
+                    }},
+                    {"timestamp": _iso_ms(now_ms + 1600), "type": "token_usage_record", "payload": {
+                        "model": "gpt-6.3-astra", "response_id": "",
+                        "usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 100, "reasoning_output_tokens": 0},
+                    }},
+                    {"timestamp": _iso_ms(now_ms + 3000), "type": "token_usage_record", "payload": {
+                        "model": "gpt-6.3-astra", "response_id": "resp_2",
+                        "usage": {"input_tokens": 2000, "cached_input_tokens": 1000, "output_tokens": 50, "reasoning_output_tokens": 0},
+                    }},
+                ]
+                mixed_file.write_text("\n".join(json.dumps(x) for x in mixed_lines) + "\n", encoding="utf-8")
+
+                recs, _ = module.parse_rollout_file(mixed_file)
+                self.assertEqual(len(recs), 2, "Mixed token_count + token_usage_record must never double count!")
+                self.assertEqual(recs[0]["thread_id"], tid, "Should extract UUID from filename when session_meta is absent")
+                self.assertIn("m1", recs[0]["item_ids"], "token_count must not wipe token_usage_record turn accumulator!")
+                self.assertEqual(recs[0]["rollout_first_item_ms"], now_ms + 800)
+
+                # File 2: pure token_count-only file with compaction rollback + total_token_usage delta fallback
+                tid2 = "22222222-3333-7444-8555-666666666666"
+                tc_file = codex_home / "sessions" / "2026" / "12" / "24" / f"rollout-legacy-{tid2}.jsonl"
+                tc_lines = [
+                    {"timestamp": _iso_ms(now_ms + 5000), "type": "turn_context", "payload": {"model": "gpt-5.4"}},
+                    {"timestamp": _iso_ms(now_ms + 6000), "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 400, "output_tokens": 100, "total_tokens": 500}, "last_token_usage": {"input_tokens": 400, "output_tokens": 100}}}},
+                    # Compaction drops total_tokens down to 300 -> must still emit!
+                    {"timestamp": _iso_ms(now_ms + 7000), "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 250, "output_tokens": 50, "total_tokens": 300}, "last_token_usage": {"input_tokens": 250, "output_tokens": 50}}}},
+                    # Delta-only (no last_token_usage) -> 700 - 300 = 400 tokens
+                    {"timestamp": _iso_ms(now_ms + 8000), "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 550, "cached_input_tokens": 100, "output_tokens": 150, "total_tokens": 700}}}},
+                ]
+                tc_file.write_text("\n".join(json.dumps(x) for x in tc_lines) + "\n", encoding="utf-8")
+                tc_recs, _ = module.parse_rollout_file(tc_file)
+                self.assertEqual(len(tc_recs), 3)
+                self.assertEqual(tc_recs[2]["input_total"], 550)  # reset prev_totals after compaction
+
+                # Put an older duplicate in archived_sessions with the same empty-response_id record -> active sessions/ must win with 0 dupes!
+                arch_dir = codex_home / "archived_sessions"
+                arch_dir.mkdir(parents=True)
+                (arch_dir / f"rollout-mixed-{tid}.jsonl").write_text(mixed_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+                module.save_ui_settings({"include_archived": True, "use_logs_sqlite": False})
+                store = module.CodexUsageStore()
+                rep = store.query_report(period="all", limit=50)
+                self.assertEqual(rep["totals"]["requests"], 5)  # 2 from mixed + 3 from legacy, NOT 7!
+            finally:
+                self._restore_env(old_env)
+
+    def test_sqlite_discovery_symlink_journal_cold_start_and_cursor_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            old_env, codex_home = self._env_sandbox(tmp)
+            try:
+                now_sec = int(datetime.now(timezone.utc).timestamp())
+                tid = "33333333-4444-7555-8666-777777777777"
+
+                # Create logs_1.sqlite and logs_3.sqlite (symlinked to real_dir/actual.sqlite) -> must pick logs_3.sqlite!
+                _create_logs_db(codex_home / "logs_1.sqlite", [])
+                real_dir = tmp / "real_db"
+                real_dir.mkdir()
+                real_db = real_dir / "actual.sqlite"
+                # Insert 1 old row (30 days ago, id=1) + 1 recent non-matching row (id=500000) -> tests cold-start idx_logs_ts jump & cursor persistence on 0 matches!
+                _create_logs_db(
+                    real_db,
+                    [
+                        (1, now_sec - 30 * 86400, 0, "INFO", "feedback_tags", 'endpoint="/responses"', tid),
+                        (500_000, now_sec - 30, 0, "INFO", "unrelated_target", "noise", tid),
+                    ],
+                )
+                link_db = codex_home / "logs_3.sqlite"
+                link_db.symlink_to(real_db)
+
+                picked = module._find_logs_sqlite(codex_home)
+                self.assertEqual(picked, link_db)
+
+                # Place a -journal beside the RESOLVED real_db -> sidecar check MUST see it!
+                journal = Path(str(real_db) + "-journal")
+                journal.write_bytes(b"active-rollback-journal")
+                self.assertTrue(module._sqlite_sidecars_exist(link_db.resolve()))
+                journal.unlink()
+                self.assertFalse(module._sqlite_sidecars_exist(link_db.resolve()))
+
+                sq = module.SqliteTimingStore()
+                meta1 = sq.sync_incremental(codex_home)
+                self.assertEqual(meta1["mode"], "immutable_ro")
+                self.assertEqual(meta1["last_id"], 500_000)
+
+                # Reload from disk into a fresh SqliteTimingStore -> cursor 500_000 MUST have been persisted even with 0 matching spans!
+                sq2 = module.SqliteTimingStore()
+                sq2._load_cache()
+                self.assertEqual(sq2._state["last_id"], 500_000)
+
+                # Replace DB with a smaller truncated DB (different inode & MAX(id)=10 < 500_000) -> must detect rotation and persist reset!
+                real_db.unlink()
+                _create_logs_db(
+                    real_db,
+                    [(10, now_sec - 10, 0, "INFO", "unrelated_target", "after_rotation", tid)],
+                )
+                meta2 = sq2.sync_incremental(codex_home)
+                self.assertEqual(meta2["last_id"], 10)
+
+                # Deleting DB afterwards -> mode becomes missing and lookup returns None (no stale spans attached!)
+                link_db.unlink()
+                (codex_home / "logs_1.sqlite").unlink()
+                meta3 = sq2.sync_incremental(codex_home)
+                self.assertEqual(meta3["mode"], "missing")
+                self.assertEqual(
+                    sq2.lookup_with_id(item_ids=[], response_id="", thread_id=tid, end_ms=now_sec * 1000),
+                    (None, None),
+                )
+            finally:
+                self._restore_env(old_env)
+
+    def test_nan_surrogates_corrupt_cache_self_healing_and_error_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            old_env, codex_home = self._env_sandbox(tmp)
+            try:
+                # 1. Path redaction
+                red = module._safe_error_text("OperationalError: unable to open /Users/alice/.codex/logs_2.sqlite")
+                self.assertNotIn("/Users/alice", red)
+                self.assertIn("<path>", red)
+
+                # 2. Corrupt disk caches must self-heal cleanly
+                cache_dir = tmp / "cache"
+                cache_dir.mkdir(parents=True)
+                (cache_dir / f"rollout-cache-v{module.CACHE_VERSION}.json").write_text(
+                    json.dumps({"version": module.CACHE_VERSION, "files": {"bad": {"sig": 123, "records": ["corrupt"]}}}),
+                    encoding="utf-8",
+                )
+                (cache_dir / f"sqlite-timing-cache-v{module.CACHE_VERSION}.json").write_text(
+                    json.dumps({"version": module.CACHE_VERSION, "last_id": "nan", "spans": [None, 42], "active_by_thread": None}),
+                    encoding="utf-8",
+                )
+                stale_tmp = cache_dir / ".tmp-rollout-stale.json"
+                stale_tmp.write_text("stale", encoding="utf-8")
+                old_ts = datetime.now(timezone.utc).timestamp() - 600
+                os.utime(stale_tmp, (old_ts, old_ts))
+
+                # 3. Malicious effort, NaN/Infinity, bool float, and lone UTF-16 surrogate in JSONL
+                now_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - 5000
+                f = codex_home / "sessions" / "2026" / "12" / "24" / "rollout-weird.jsonl"
+                raw_lines = [
+                    '{"timestamp":"' + _iso_ms(now_ms) + '","type":"turn_context","payload":{"model":"gpt-6.3-astra\\ud800","effort":"high\\" onclick=\\"alert(1)"}}',
+                    '{"timestamp":"' + _iso_ms(now_ms + 500) + '","type":"event_msg","payload":{"type":"item_completed","started_at_ms":NaN,"completed_at_ms":Infinity,"item":{"type":"Reasoning","id":"r1"}}}',
+                    '{"timestamp":"' + _iso_ms(now_ms + 600) + '","type":"event_msg","payload":{"type":"item_completed","started_at_ms":true,"completed_at_ms":false,"item":{"type":"AgentMessage","id":"m1"}}}',
+                    '{"timestamp":"' + _iso_ms(now_ms + 900) + '","type":"token_usage_record","payload":{"model":"gpt-6.3-astra\\ud800","response_id":"resp_nan","usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":0}}}',
+                ]
+                f.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+
+                store = module.CodexUsageStore()
+                rep = store.query_report(period="all", limit=20)
+                self.assertEqual(rep["totals"]["requests"], 1)
+                self.assertEqual(rep["requests"][0]["effort"], "", "Malicious XSS effort must be rejected")
+                self.assertFalse(stale_tmp.exists(), "Stale .tmp-* file must be swept on cache load")
+                # IPC dump must be strictly valid ASCII JSON with zero surrogates/NaN
+                ipc_str = module._dump_ipc_line({"ok": True, "data": rep, "extra": (float("nan"), float("inf"), "ok\ud800")})
+                parsed = json.loads(ipc_str)
+                self.assertEqual(parsed["extra"][0], None)
+                self.assertEqual(parsed["extra"][1], None)
+                self.assertNotIn("\ud800", parsed["extra"][2])
+            finally:
+                self._restore_env(old_env)
+
+    def test_enrich_invariants_tools_pricing_iso_dates_and_quota(self) -> None:
+        # 1. Strict pricing & tier multipliers (P1-B5)
+        self.assertAlmostEqual(module.estimate_cost("o3-pro", 1_000_000, 0, 0, 1_000_000), 100.0, places=4)
+        self.assertAlmostEqual(module.estimate_cost("gpt-5-pro", 1_000_000, 0, 0, 1_000_000), 135.0, places=4)
+        self.assertIsNone(module.estimate_cost("gpt-5.7", 1_000_000, 0, 0, 1_000_000), "Unknown future minor model must return None")
+        self.assertIsNone(module.estimate_cost("o3-super", 1_000_000, 0, 0, 1_000_000))
+        self.assertIsNotNone(module.estimate_cost("gpt-5-2026-01-01", 1000, 0, 0, 100))
+        base_c = module.estimate_cost("gpt-5.4", 1_000_000, 0, 0, 1_000_000, service_tier="default")
+        flex_c = module.estimate_cost("gpt-5.4", 1_000_000, 0, 0, 1_000_000, service_tier="flex")
+        self.assertAlmostEqual(flex_c, base_c * 0.5, places=4)
+
+        # 2. _safe_float rejects bool (P3-B1)
+        self.assertEqual(module._safe_float(True, -1.0), -1.0)
+        self.assertEqual(module._safe_float(False, -1.0), -1.0)
+
+        # 3. Py3.9 parse_iso_ms variants (P2-B2)
+        self.assertIsNotNone(module.parse_iso_ms("2026-12-24 10:00:00.123456789z"))
+        self.assertIsNotNone(module.parse_iso_ms("2026-12-24t10:00:00.123456789+0000"))
+        self.assertIsNotNone(module.parse_iso_ms("2026-12-24T10:00:00+08"))
+        self.assertIsNone(module.parse_local_date("2026-02-31"))
+
+        # 4. enrich_record invariants: no cross-source bleed + tt_answer_ms <= duration_ms + speed cap (P1-B3)
+        raw = {
+            "thread_id": "t1", "step": 1, "ts_ms": 1798000010_000, "response_id": "r1",
+            "model": "gpt-6.3-astra", "raw_model": "gpt-6.3-astra", "effort": "high",
+            "service_tier": "default", "originator": "Codex",
+            "input_total": 1000, "cache_read": 900, "cache_write": 0, "output": 50000, "reasoning_tokens": 0,
+            "prev_boundary_ms": 1798000000_000, "prev_boundary_kind": "user_msg",
+            "rollout_first_item_ms": 1798000002_000, "rollout_first_item_type": "message",
+            "rollout_first_msg_ms": 1798000009_500, "rollout_reasoning_ms": 999_999,
+            "rollout_last_item_done_ms": 1798000008_000, "has_tool_call": False, "has_message": True,
+        }
+        # SQLite span missing first_item_ms -> must cleanly fall back to rollout without keeping SQLite's thinking_ms=7777
+        sq_partial = {"send_ms": 1798000001_000, "first_item_ms": None, "reasoning_ms": 7777, "first_msg_ms": 1798000005_000}
+        en = module.enrich_record(raw, sq_partial)
+        self.assertEqual(en["timing_source"], "rollout")
+        self.assertLessEqual(en["ttft_ms"], en["tt_answer_ms"])
+        self.assertLessEqual(en["tt_answer_ms"], en["duration_ms"])
+        self.assertLessEqual(en["thinking_ms"], en["duration_ms"])
+        # 50,000 tokens in 6s = 8,333 tok/s > 2000 tok/s cap -> speed rejected cleanly!
+        self.assertEqual(en["speed"], 0.0)
+        self.assertEqual(en["speed_kind"], "none")
+
+        # 5. Quota expired + millisecond resets_at + clamped percent (P1-B7, P3-B2)
+        now_s = 1798000000.0
+        q_fmt = module._format_quota(
+            {
+                "ts_ms": int((now_s - 60) * 1000),
+                "plan_type": "pro",
+                "limit_id": "codex",
+                "primary": {"used_percent": 120.0, "window_minutes": 300, "resets_at": int((now_s - 10) * 1000)},
+            },
+            now_sec=now_s,
+        )
+        self.assertEqual(q_fmt["buckets"][0]["used_percent"], 100.0)
+        self.assertEqual(q_fmt["buckets"][0]["remaining_percent"], 0.0)
+        self.assertTrue(q_fmt["buckets"][0]["expired"])
+        self.assertEqual(q_fmt["buckets"][0]["resets_at"], int(now_s - 10))
+
+        # 6. New tool calls (web_search_call, mcp_tool_call, CommandExecution, ms task_started, duplicate Reasoning)
+        with tempfile.TemporaryDirectory() as tmp_str:
+            f = Path(tmp_str) / "tools.jsonl"
+            b = 1798000000_000
+            tlines = [
+                {"timestamp": _iso_ms(b), "type": "event_msg", "payload": {"type": "task_started", "started_at": b}},
+                {"timestamp": _iso_ms(b + 2000), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": b + 500, "completed_at_ms": b + 2000, "item": {"type": "Reasoning", "id": "rs1"}}},
+                # Duplicate reasoning completed event with same id -> must NOT double count reasoning_ms!
+                {"timestamp": _iso_ms(b + 2010), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": b + 500, "completed_at_ms": b + 2000, "item": {"type": "Reasoning", "id": "rs1"}}},
+                {"timestamp": _iso_ms(b + 2500), "type": "response_item", "payload": {"type": "web_search_call", "id": "ws1"}},
+                {"timestamp": _iso_ms(b + 2600), "type": "token_usage_record", "payload": {"model": "gpt-6.3-astra", "response_id": "r_ws", "usage": {"input_tokens": 100, "output_tokens": 50}}},
+                {"timestamp": _iso_ms(b + 5000), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": b + 2600, "completed_at_ms": b + 5000, "item": {"type": "CommandExecution", "id": "cmd1"}}},
+                {"timestamp": _iso_ms(b + 6000), "type": "response_item", "payload": {"type": "mcp_tool_call", "id": "mcp1"}},
+                {"timestamp": _iso_ms(b + 6100), "type": "token_usage_record", "payload": {"model": "gpt-6.3-astra", "response_id": "r_mcp", "usage": {"input_tokens": 100, "output_tokens": 50}}},
+            ]
+            f.write_text("\n".join(json.dumps(x) for x in tlines) + "\n", encoding="utf-8")
+            recs, _ = module.parse_rollout_file(f)
+            self.assertEqual(len(recs), 2)
+            self.assertEqual(recs[0]["prev_boundary_ms"], b)
+            self.assertEqual(recs[0]["rollout_reasoning_ms"], 1500)
+            self.assertTrue(recs[0]["has_tool_call"])
+            self.assertIn("ws1", recs[0]["item_ids"])
+            # CommandExecution updated boundary for turn 2 to b + 5000!
+            self.assertEqual(recs[1]["prev_boundary_ms"], b + 5000)
+            self.assertIn("mcp1", recs[1]["item_ids"])
+
+    def test_series_bucketing_above_4000_preserves_exact_sums_and_weighted_speed(self) -> None:
+        # Empty series still emits rc
+        empty_ser = module._build_series([], [])
+        self.assertEqual(empty_ser["rc"], [])
+
         base_ms = 1798000000_000
         recs = []
         tok_sum = 0
@@ -262,12 +540,14 @@ class CodexUsageTests(unittest.TestCase):
                 "tokens": tok,
                 "input_total": inp,
                 "cache_read": cr,
+                "output": out,
+                "decode_ms": 2000,
                 "cost": cost,
                 "ttft_ms": 1800,
                 "tt_answer_ms": 3200,
                 "thinking_ms": 1400,
                 "duration_ms": 5000,
-                "speed": 52.0,
+                "speed": round(out / 2.0, 1),
                 "speed_kind": "decode",
                 "cache_hit": cr / inp,
             })
@@ -278,8 +558,16 @@ class CodexUsageTests(unittest.TestCase):
         self.assertEqual(sum(ser["rc"]), 4500)
         self.assertEqual(sum(ser["tok"]), tok_sum)
         self.assertAlmostEqual(sum(ser["cost"]) / 100_000.0, cost_sum, places=2)
+        self.assertTrue(all(v > 0 for v in ser["sp"]))
 
-    def test_magpie_service_security_restart_and_boot_sandbox(self) -> None:
+        # Same-timestamp > 4,000 records must still bucket (P2-B3)
+        same_ts_recs = [{**recs[0], "ts_ms": base_ms} for _ in range(4100)]
+        ser_same = module._build_series(same_ts_recs, ["gpt-6.3-astra"])
+        self.assertTrue(ser_same["bucketed"])
+        self.assertEqual(ser_same["count"], 1)
+        self.assertEqual(ser_same["rc"], [4100])
+
+    def test_worker_stdin_guards_service_security_boot_and_frontend_vm(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             (tmp / "home").mkdir()
@@ -292,9 +580,32 @@ class CodexUsageTests(unittest.TestCase):
                 "CODEX_USAGE_SETTINGS_PATH": str(tmp / "config" / "settings.json"),
             }
 
+            # 0. Python --worker resilience against non-dict JSON, invalid UTF-8, oversized line, unknown cmd
+            w_proc = subprocess.Popen(
+                [sys.executable, str(SCRIPT), "--worker"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            assert w_proc.stdin is not None and w_proc.stdout is not None
+            payload_bytes = (
+                b"null\n"
+                b"[]\n"
+                b"\xff\xfeinvalid-utf8\n"
+                + (b'{"id":99,"cmd":"' + b"x" * 70_000 + b'"}\n')
+                + b'{"id":7,"cmd":"get_settings"}\n'
+            )
+            out_b, err_b = w_proc.communicate(payload_bytes, timeout=15)
+            self.assertEqual(w_proc.returncode, 0, f"Worker crashed: {err_b.decode('utf-8', 'replace')}")
+            out_lines = [json.loads(ln) for ln in out_b.decode("ascii").splitlines() if ln.strip()]
+            self.assertTrue(any(m.get("id") == 7 and m.get("ok") is True for m in out_lines))
+
+            # 1. Magpie Service E2E security, CSP nonce, HEAD /, icon.svg, HTTP boundaries & strict reset
             e2e_js = r"""
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 import plugin from "./index.mjs";
 
 const getFreePort = async () => {
@@ -315,7 +626,7 @@ await stopP;
 assert.notEqual(s1, s2);
 
 try {
-  // 1. Health + Security headers + SSR CSP
+  // Health + Security headers + SSR CSP nonce (no 'unsafe-inline' in script-src!)
   const hRes = await fetch(`http://127.0.0.1:${s2.port}/api/health`);
   assert.equal(hRes.status, 200);
   assert.equal(hRes.headers.get("x-content-type-options"), "nosniff");
@@ -325,21 +636,42 @@ try {
   assert.equal(idxRes.status, 200);
   const csp = idxRes.headers.get("content-security-policy") || "";
   assert.ok(csp.includes("object-src 'none'"));
+  assert.ok(csp.includes("form-action 'none'"));
   assert.ok(!csp.includes("frame-ancestors"), "CSP must not block Magpie native desktop window embedding");
-  assert.ok(csp.includes(`connect-src 'self' http://127.0.0.1:${s2.port}`), "CSP must allow sandboxed WKWebView connect-src to explicit loopback origin");
+  assert.ok(csp.includes(`connect-src 'self' http://127.0.0.1:${s2.port}`), "CSP must allow sandboxed WKWebView connect-src");
+  const scriptSrcMatch = csp.match(/script-src ([^;]+)/);
+  assert.ok(scriptSrcMatch && scriptSrcMatch[1].includes("'nonce-"), "script-src must use per-request nonce");
+  assert.ok(!scriptSrcMatch[1].includes("'unsafe-inline'"), "script-src must not allow unsafe-inline");
   const idxHtml = await idxRes.text();
   const tokMatch = idxHtml.match(/window\.__PAGE_TOKEN__="([a-f0-9]+)"/);
   assert.ok(tokMatch && tokMatch[1].length >= 32, "Hydrated index must inject per-boot page token");
   const pageToken = tokMatch[1];
 
-  // 1b. Magpie sandboxed iframe (Origin: null) CORS preflight + token-gated GET/POST
+  // HEAD / short-circuits cleanly
+  const headIdx = await fetch(`http://127.0.0.1:${s2.port}/`, { method: "HEAD" });
+  assert.equal(headIdx.status, 200);
+  assert.equal(await headIdx.text(), "");
+
+  // /icon.svg served with strict SVG CSP
+  const iconRes = await fetch(`http://127.0.0.1:${s2.port}/icon.svg`);
+  assert.equal(iconRes.status, 200);
+  assert.equal(iconRes.headers.get("content-type"), "image/svg+xml");
+  assert.ok((iconRes.headers.get("content-security-policy") || "").includes("default-src 'none'"));
+
+  // Magpie sandboxed iframe (Origin: null) & cross-loopback OPTIONS CORS preflight
   const optNull = await fetch(`http://127.0.0.1:${s2.port}/api/data`, {
     method: "OPTIONS",
     headers: { Origin: "null", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "x-page-token" },
   });
   assert.equal(optNull.status, 204);
   assert.equal(optNull.headers.get("access-control-allow-origin"), "null");
-  assert.ok((optNull.headers.get("access-control-allow-headers") || "").includes("X-Page-Token"));
+
+  const optLoop = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
+    method: "OPTIONS",
+    headers: { Origin: `http://localhost:${s2.port}`, "Access-Control-Request-Method": "POST" },
+  });
+  assert.equal(optLoop.status, 204);
+  assert.equal(optLoop.headers.get("access-control-allow-origin"), `http://localhost:${s2.port}`);
 
   const optEvil = await fetch(`http://127.0.0.1:${s2.port}/api/data`, {
     method: "OPTIONS",
@@ -347,9 +679,7 @@ try {
   });
   assert.equal(optEvil.status, 403);
 
-  const nullGetNoTok = await fetch(`http://127.0.0.1:${s2.port}/api/data?period=today`, {
-    headers: { Origin: "null" },
-  });
+  const nullGetNoTok = await fetch(`http://127.0.0.1:${s2.port}/api/data?period=today`, { headers: { Origin: "null" } });
   assert.equal(nullGetNoTok.headers.get("access-control-allow-origin"), null);
 
   const nullGetWithTok = await fetch(`http://127.0.0.1:${s2.port}/api/data?period=today`, {
@@ -365,24 +695,31 @@ try {
   });
   assert.equal(nullPostNoTok.status, 403);
 
-  const nullPostWithTok = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
+  // Strict reset === true: {"reset":"false"} must NOT reset settings!
+  const nonReset = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Origin: "null", "X-Page-Token": pageToken },
-    body: JSON.stringify({ rows_per_page: 25 }),
+    body: JSON.stringify({ reset: "false", rows_per_page: 33 }),
   });
-  assert.equal(nullPostWithTok.status, 200);
-  assert.equal(nullPostWithTok.headers.get("access-control-allow-origin"), "null");
+  assert.equal(nonReset.status, 200);
+  assert.equal((await nonReset.json()).rows_per_page, 33);
 
-  // 2. Host header DNS rebinding defense -> 403
-  const badHost = await new Promise((resolve, reject) => {
-    const req = http.request({ host: "127.0.0.1", port: s2.port, path: "/api/health", headers: { Host: "evil.example", Connection: "close" } }, (res) => {
-      res.resume(); res.on("end", () => resolve(res.statusCode));
+  // Raw TCP checks: Host DNS rebinding (403), HTTP/1.1 missing Host (400), protocol-relative //evil URL (400)
+  const rawReq = (payload) => new Promise((resolve, reject) => {
+    const sock = net.connect(s2.port, "127.0.0.1", () => sock.write(payload));
+    let data = "";
+    sock.on("data", (c) => { data += c.toString("latin1"); });
+    sock.on("end", () => {
+      const m = data.match(/^HTTP\/1\.\d (\d{3})/);
+      resolve(m ? Number(m[1]) : 0);
     });
-    req.on("error", reject); req.end();
+    sock.on("error", reject);
   });
-  assert.equal(badHost, 403);
+  assert.equal(await rawReq("GET /api/health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"), 403);
+  assert.equal(await rawReq("GET /api/health HTTP/1.1\r\nConnection: close\r\n\r\n"), 400);
+  assert.equal(await rawReq(`GET //evil.example/api/health HTTP/1.1\r\nHost: 127.0.0.1:${s2.port}\r\nConnection: close\r\n\r\n`), 400);
 
-  // 3. Cross-origin CSRF + cross-site Sec-Fetch-Site -> 403
+  // CSRF: cross-origin, same-site without Origin, invalid MIME, oversized body
   const badOrigin = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
@@ -390,14 +727,13 @@ try {
   });
   assert.equal(badOrigin.status, 403);
 
-  const badSite = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
+  const badSameSite = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "Sec-Fetch-Site": "cross-site" },
+    headers: { "Content-Type": "application/json", "Sec-Fetch-Site": "same-site" },
     body: JSON.stringify({ use_logs_sqlite: false }),
   });
-  assert.equal(badSite.status, 403);
+  assert.equal(badSameSite.status, 403);
 
-  // 4. Strict MIME essence -> 415
   const badMime = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
     headers: { "Content-Type": "text/plain; x=application/json" },
@@ -405,7 +741,6 @@ try {
   });
   assert.equal(badMime.status, 415);
 
-  // 5. Oversized payload -> 413
   const tooBig = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -413,7 +748,7 @@ try {
   });
   assert.equal(tooBig.status, 413);
 
-  // 6. Valid loopback POST (even inside Magpie cross-scheme iframe) + GET /api/data reflects saved setting
+  // Valid loopback POST + GET /api/data reflects saved settings
   const okSave = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
     headers: { "Content-Type": "application/json; charset=utf-8", Origin: `http://[::1]:${s2.port}`, "Sec-Fetch-Site": "cross-site" },
@@ -443,18 +778,18 @@ console.log("SERVICE_E2E_OK");
             self.assertEqual(res.returncode, 0, f"Service E2E failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
             self.assertIn("SERVICE_E2E_OK", res.stdout)
 
-            # Boot.js sandbox check: sync throw + non-loopback rejection
+            # 2. page/boot.js sandbox check: boolean port, https loopback/credentials rejected, magpie web reverse proxy allowed
             boot_js = r"""
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 
 const src = fs.readFileSync("./page/boot.js", "utf8");
-const runBoot = (magpieObj) => new Promise((resolve) => {
+const runBoot = (magpieObj, href = "http://127.0.0.1:3499/boot.html") => new Promise((resolve) => {
   const ctx = vm.createContext({
-    URL, Promise, Number, String, setTimeout,
+    URL, Promise, Number, String, setTimeout, clearTimeout,
     navigator: { language: "en-US" },
-    location: { href: "http://127.0.0.1:3499/boot.html", replace: (u) => resolve(u) },
+    location: { href, replace: (u) => resolve(u), reload: () => {} },
     window: { magpie: magpieObj },
   });
   vm.runInContext(src, ctx);
@@ -462,7 +797,7 @@ const runBoot = (magpieObj) => new Promise((resolve) => {
 
 const u1 = await runBoot({
   ready: Promise.resolve({ lang: "zh-CN", theme: "dark" }),
-  options: { get() { throw new Error("sync boom"); } },
+  options: { get: () => Promise.resolve({ port: true }) },
   service: "https://evil.example/phish",
 });
 assert.equal(u1, "http://127.0.0.1:3499/?lang=zh&theme=dark");
@@ -470,9 +805,19 @@ assert.equal(u1, "http://127.0.0.1:3499/?lang=zh&theme=dark");
 const u2 = await runBoot({
   ready: Promise.resolve({ lang: "en", theme: "light" }),
   options: { get: () => Promise.resolve({ port: 4123 }) },
-  service: "http://localhost:4123/",
+  service: "http://user:pass@localhost:4123/",
 });
-assert.equal(u2, "http://localhost:4123/?lang=en&theme=light");
+assert.equal(u2, "http://127.0.0.1:4123/?lang=en&theme=light");
+
+const u3 = await runBoot(
+  {
+    ready: Promise.resolve({ lang: "en" }),
+    options: { get: () => Promise.resolve({}) },
+    service: "https://magpie.local/_magpie/service/codex-gpt-usage/",
+  },
+  "https://magpie.local/_magpie/page/codex-gpt-usage/index.html"
+);
+assert.equal(u3, "https://magpie.local/_magpie/service/codex-gpt-usage/?lang=en");
 console.log("BOOT_OK");
 """
             res_b = subprocess.run(
@@ -486,9 +831,67 @@ console.log("BOOT_OK");
             self.assertEqual(res_b.returncode, 0, f"boot.js test failed:\n{res_b.stdout}\n{res_b.stderr}")
             self.assertIn("BOOT_OK", res_b.stdout)
 
-            # Built static assets parity
+            # 3. Frontend ui/app.js regression check via Node vm (XSS effort allowlist, client filtering, money(null), fmtSec, parseRowsInput)
+            fe_js = r"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const src = fs.readFileSync("./ui/app.js", "utf8");
+// Expose pure helpers inside isolated vm for unit verification without modifying production code
+const instrumented = src.replace(
+  '  if (document.readyState === "loading") {',
+  '  globalThis.__TEST__ = { esc, money, fmtAggCost, fmtSec, parseRowsInput, filterClientRequests, SAFE_EFFORT_CLASSES };\n  if (document.readyState === "loading") {'
+);
+const ctx = vm.createContext({
+  document: { readyState: "complete", getElementById: () => null, addEventListener: () => {} },
+  window: {},
+  navigator: { language: "zh-CN" },
+  location: { search: "" },
+  URLSearchParams,
+});
+vm.runInContext(instrumented, ctx);
+const T = ctx.__TEST__;
+
+assert.equal(T.money(null), "—");
+assert.equal(T.money(undefined), "—");
+assert.equal(T.money(""), "—");
+assert.equal(T.money(0), "$0.000");
+assert.equal(T.fmtAggCost({ cost: 0, cost_known: 0, cost_unknown: 3 }), "—");
+assert.equal(T.fmtAggCost({ cost: 1.5, cost_known: 2, cost_unknown: 1 }), "$1.50+");
+assert.equal(T.fmtSec(999.8, "zh"), "1.00 秒");
+assert.equal(T.fmtSec(59990, "zh"), "1分0秒");
+assert.equal(T.fmtSec(119600, "en"), "2m 0s");
+assert.equal(T.parseRowsInput("0"), 1);
+assert.equal(T.parseRowsInput("999"), 500);
+assert.equal(T.parseRowsInput("abc"), 20);
+assert.equal(T.SAFE_EFFORT_CLASSES.has('high" onclick="alert(1)'), false);
+assert.equal(T.SAFE_EFFORT_CLASSES.has("xhigh"), true);
+
+const sample = [
+  { model: "gpt-6.3-astra", raw_model: "gpt-6.3-astra", effort: "xhigh", service_tier: "priority", session_id: "s1", timing_source: "sqlite_log", first_item_type: "reasoning", call_kind: "tool" },
+  { model: "gpt-5.4", raw_model: "gpt-5.4", effort: "low", service_tier: "default", session_id: "s2", timing_source: "rollout", first_item_type: "message", call_kind: "message" },
+];
+assert.equal(T.filterClientRequests(sample, "gpt-5.4", "").length, 1);
+assert.equal(T.filterClientRequests(sample, "", "priority").length, 1);
+assert.equal(T.filterClientRequests(sample, "gpt-6.3-astra", "s2").length, 0);
+console.log("FRONTEND_VM_OK");
+"""
+            res_fe = subprocess.run(
+                ["node", "--input-type=module", "-e", fe_js],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_fe.returncode, 0, f"Frontend VM test failed:\n{res_fe.stdout}\n{res_fe.stderr}")
+            self.assertIn("FRONTEND_VM_OK", res_fe.stdout)
+
+            # 4. Built static assets parity
             self.assertEqual((ROOT / "ui" / "app.js").read_bytes(), (ROOT / "static" / "app.js").read_bytes())
             self.assertEqual((ROOT / "ui" / "style.css").read_bytes(), (ROOT / "static" / "style.css").read_bytes())
+            self.assertEqual((ROOT / "page" / "icon.svg").read_bytes(), (ROOT / "static" / "icon.svg").read_bytes())
 
 
 if __name__ == "__main__":
