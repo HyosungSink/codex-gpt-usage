@@ -718,6 +718,22 @@ button { cursor: pointer; }
   font-weight: 550;
 }
 
+.chart-meta-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+
+.chart-meta-dot.inst {
+  background: var(--indigo);
+}
+
+.seg-btn.icon-only {
+  padding: 4px 7px;
+}
+
 .analytics-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 248px;

@@ -841,7 +841,7 @@ const src = fs.readFileSync("./ui/app.js", "utf8");
 // Expose pure helpers inside isolated vm for unit verification without modifying production code
 const instrumented = src.replace(
   '  if (document.readyState === "loading") {',
-  '  globalThis.__TEST__ = { esc, money, fmtAggCost, fmtSec, parseRowsInput, filterClientRequests, SAFE_EFFORT_CLASSES };\n  if (document.readyState === "loading") {'
+  '  globalThis.__TEST__ = { esc, money, fmtAggCost, fmtSec, parseRowsInput, filterClientRequests, SAFE_EFFORT_CLASSES, computeNiceYAxis, decimatePixelColumns, nearestSortedIndex, formatAxisTickLabels };\n  if (document.readyState === "loading") {'
 );
 const ctx = vm.createContext({
   document: { readyState: "complete", getElementById: () => null, addEventListener: () => {} },
@@ -867,6 +867,33 @@ assert.equal(T.parseRowsInput("999"), 500);
 assert.equal(T.parseRowsInput("abc"), 20);
 assert.equal(T.SAFE_EFFORT_CLASSES.has('high" onclick="alert(1)'), false);
 assert.equal(T.SAFE_EFFORT_CLASSES.has("xhigh"), true);
+
+// Ported Gemini chart helpers: nice Y-axis, pixel-column min-max decimation, binary search, dedup X labels
+const niceLatency = T.computeNiceYAxis(6900);
+assert.equal(niceLatency.yMax, 7500);
+assert.equal(niceLatency.yTicks, 3);
+const niceLatency2 = T.computeNiceYAxis(7600);
+assert.equal(niceLatency2.yMax, 8000);
+assert.equal(niceLatency2.yTicks, 4);
+const niceInt = T.computeNiceYAxis(3, { integerOnly: true });
+assert.equal(niceInt.yMax % niceInt.yTicks, 0);
+assert.ok(niceInt.yMax >= 3);
+
+const pxArr = new Float64Array(2000);
+const yArr = new Float64Array(2000);
+for (let i = 0; i < 2000; i++) {
+  pxArr[i] = 50 + (i / 2000) * 200;
+  yArr[i] = i === 777 ? 9999 : i === 888 ? 1 : 500 + (i % 40);
+}
+const decRes = T.decimatePixelColumns(pxArr, yArr, 200);
+assert.equal(decRes.decimated, true);
+assert.ok(decRes.len < 1000);
+assert.ok(Array.from(decRes.val).includes(9999), "Decimation must preserve exact peak");
+assert.ok(Array.from(decRes.val).includes(1), "Decimation must preserve exact valley");
+assert.equal(T.nearestSortedIndex(Float64Array.from([10, 20, 35, 90]), 33), 2);
+const baseT = Date.UTC(2026, 11, 24, 10, 0, 0);
+const xLbls = T.formatAxisTickLabels([baseT, baseT + 10000, baseT + 20000], 2 * 3600 * 1000);
+assert.equal(new Set(xLbls).size, 3, "Duplicate HH:mm labels must promote to HH:mm:ss");
 
 const sample = [
   { model: "gpt-6.3-astra", raw_model: "gpt-6.3-astra", effort: "xhigh", service_tier: "priority", session_id: "s1", timing_source: "sqlite_log", first_item_type: "reasoning", call_kind: "tool" },

@@ -22,6 +22,21 @@
       p95Clipped: "P95 裁顶",
       bucketCalls: "桶内请求数",
       perCallAvg: "单次均值",
+      chartArea: "曲线图",
+      chartBar: "柱状图",
+      axisTtftLeft: "首字耗时 (左轴)",
+      axisTtftLeftShort: "首字(左)",
+      axisTtftNone: "首字耗时 (无样本)",
+      axisDurRight: "总耗时 (右轴)",
+      axisDurRightShort: "耗时(右)",
+      avgRef: (v) => `均值 ${v}`,
+      avgRefTtft: (v) => `均首字 ${v}`,
+      avgRefDur: (v) => `均耗时 ${v}`,
+      tipThisCall: "本次新增",
+      tipCallIndex: (n) => `累计第 ${n} 次`,
+      tipCalls: "次调用",
+      tipDecode: "净解码耗时",
+      emptySlot: "该时段无请求",
       periods: { "1h": "近 1 小时", today: "今天", "7d": "近 7 天", "30d": "近 30 天", all: "全部", custom: "自定义" },
       rangeStart: "起始",
       rangeEnd: "截止",
@@ -220,6 +235,21 @@
       p95Clipped: "P95 clipped",
       bucketCalls: "Calls in slot",
       perCallAvg: "Avg / call",
+      chartArea: "Line chart",
+      chartBar: "Bar chart",
+      axisTtftLeft: "TTFT (L)",
+      axisTtftLeftShort: "TTFT(L)",
+      axisTtftNone: "TTFT (none)",
+      axisDurRight: "Duration (R)",
+      axisDurRightShort: "Dur(R)",
+      avgRef: (v) => `Avg ${v}`,
+      avgRefTtft: (v) => `Avg TTFT ${v}`,
+      avgRefDur: (v) => `Avg Dur ${v}`,
+      tipThisCall: "This call",
+      tipCallIndex: (n) => `Call #${n}`,
+      tipCalls: "calls",
+      tipDecode: "Net decode",
+      emptySlot: "No calls in slot",
       periods: { "1h": "1H", today: "Today", "7d": "7D", "30d": "30D", all: "All", custom: "Custom" },
       rangeStart: "From",
       rangeEnd: "To",
@@ -409,6 +439,8 @@
     moon: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M12.8 9.9A5.4 5.4 0 0 1 6.1 3.2a5.5 5.5 0 1 0 6.7 6.7Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>`,
     search: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" stroke-width="1.4"/><path d="M11 11l3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
     cal: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M2 6.5h12M5.5 1.8v2.4M10.5 1.8v2.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
+    area: `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 14 7.5 9.5 11.5 12 17 5.5"/></svg>`,
+    bar: `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="5" y1="16" x2="5" y2="10"/><line x1="10" y1="16" x2="10" y2="5"/><line x1="15" y1="16" x2="15" y2="8"/></svg>`,
   };
 
   const PALETTE_LIGHT = ["#059669", "#4338ca", "#b45309", "#0369a1", "#7e22ce", "#be123c", "#0f766e", "#c2410c"];
@@ -540,6 +572,212 @@
     });
   }
 
+  function computeNiceYAxis(rawMax, { integerOnly = false, fixedTicks = null } = {}) {
+    const defaultTicks = fixedTicks || 4;
+    if (!rawMax || rawMax <= 0) return { yMax: defaultTicks, yTicks: defaultTicks };
+    const target = rawMax * 1.04;
+    const bases = fixedTicks ? [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8] : [1, 1.5, 2, 2.5, 5];
+    const tickPrefs = fixedTicks ? [fixedTicks] : [4, 5, 3];
+    const expCenter = Math.floor(Math.log10(Math.max(1e-6, target / defaultTicks)));
+    const expMin = integerOnly ? Math.max(0, expCenter - 1) : expCenter - 1;
+    const expMax = Math.max(expCenter + 2, integerOnly ? 1 : expCenter + 2);
+    let best = null;
+    for (let exp = expMin; exp <= expMax; exp++) {
+      const pow = Math.pow(10, exp);
+      for (const b of bases) {
+        const step = b * pow;
+        if (integerOnly && Math.abs(step - Math.round(step)) > 1e-6) continue;
+        for (const ticks of tickPrefs) {
+          const yMax = step * ticks;
+          if (yMax < target - 1e-9) continue;
+          const waste = (yMax - rawMax) / rawMax;
+          const stepPenalty = (b === 1 || b === 2 || b === 2.5 || b === 5) ? 0 : b === 1.5 ? 0.03 : 0.045;
+          const tickPenalty = ticks === 3 ? 0.02 : ticks === 5 ? 0.01 : 0;
+          const score = waste + stepPenalty + tickPenalty;
+          if (!best || score < best.score) {
+            best = { yMax, yTicks: ticks, score };
+          }
+        }
+      }
+    }
+    return best ? { yMax: best.yMax, yTicks: best.yTicks } : { yMax: target, yTicks: defaultTicks };
+  }
+
+  /** Pixel-exact min-max decimation on precomputed pixel X coords: preserves 100% of peaks/valleys. */
+  function decimatePixelColumns(pxArr, ys, maxCols) {
+    const n = pxArr.length;
+    if (n <= maxCols * 2) {
+      return { px: pxArr, val: ys, len: n, decimated: false };
+    }
+    const outX = [];
+    const outY = [];
+    let bucketCol = Math.floor(pxArr[0]);
+    let firstIdx = 0;
+    let minIdx = 0;
+    let maxIdx = 0;
+    let lastIdx = 0;
+
+    const flush = () => {
+      const chosen = [firstIdx];
+      if (minIdx !== firstIdx) chosen.push(minIdx);
+      if (maxIdx !== firstIdx && maxIdx !== minIdx) chosen.push(maxIdx);
+      if (lastIdx !== firstIdx && lastIdx !== minIdx && lastIdx !== maxIdx) chosen.push(lastIdx);
+      chosen.sort((a, b) => a - b);
+      for (let k = 0; k < chosen.length; k++) {
+        const idx = chosen[k];
+        outX.push(pxArr[idx]);
+        outY.push(ys[idx]);
+      }
+    };
+
+    for (let i = 1; i < n; i++) {
+      const col = Math.floor(pxArr[i]);
+      if (col === bucketCol) {
+        if (ys[i] < ys[minIdx]) minIdx = i;
+        if (ys[i] > ys[maxIdx]) maxIdx = i;
+        lastIdx = i;
+      } else {
+        flush();
+        bucketCol = col;
+        firstIdx = minIdx = maxIdx = lastIdx = i;
+      }
+    }
+    flush();
+    return { px: Float64Array.from(outX), val: Float64Array.from(outY), len: outX.length, decimated: true };
+  }
+
+  /** O(log N) binary search returning index of element in sorted array closest to target. */
+  function nearestSortedIndex(arr, target) {
+    let lo = 0;
+    let hi = arr.length - 1;
+    if (hi <= 0) return 0;
+    if (target <= arr[0]) return 0;
+    if (target >= arr[hi]) return hi;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const v = arr[mid];
+      if (v === target) return mid;
+      if (v < target) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return Math.abs(arr[lo] - target) < Math.abs(arr[hi] - target) ? lo : hi;
+  }
+
+  /** Fritsch-Carlson monotone cubic spline onto Canvas2D path (never overshoots below baseline). */
+  function traceMonotoneCanvas(ctx, px, py, len, baseY, topY) {
+    if (len === 0) return;
+    ctx.moveTo(px[0], py[0]);
+    if (len === 1) return;
+    if (len > 420) {
+      for (let i = 1; i < len; i++) ctx.lineTo(px[i], py[i]);
+      return;
+    }
+    const dx = new Float64Array(len - 1);
+    const m = new Float64Array(len - 1);
+    for (let i = 0; i < len - 1; i++) {
+      const d = px[i + 1] - px[i];
+      dx[i] = d > 1e-6 ? d : 1e-6;
+      m[i] = (py[i + 1] - py[i]) / dx[i];
+    }
+    const t = new Float64Array(len);
+    t[0] = m[0];
+    t[len - 1] = m[len - 2];
+    for (let i = 1; i < len - 1; i++) {
+      if (m[i - 1] * m[i] <= 0) {
+        t[i] = 0;
+      } else {
+        const w1 = 2 * dx[i] + dx[i - 1];
+        const w2 = dx[i] + 2 * dx[i - 1];
+        t[i] = (w1 + w2) / (w1 / m[i - 1] + w2 / m[i]);
+      }
+    }
+    for (let i = 0; i < len - 1; i++) {
+      if (Math.abs(m[i]) < 1e-9) {
+        t[i] = 0;
+        t[i + 1] = 0;
+      } else {
+        const a = t[i] / m[i];
+        const b = t[i + 1] / m[i];
+        const h = Math.hypot(a, b);
+        if (h > 3) {
+          const s = 3 / h;
+          t[i] = s * a * m[i];
+          t[i + 1] = s * b * m[i];
+        }
+      }
+    }
+    const clampY = (y) => (y < topY ? topY : y > baseY ? baseY : y);
+    for (let i = 0; i < len - 1; i++) {
+      const h = dx[i] / 3;
+      ctx.bezierCurveTo(
+        px[i] + h,
+        clampY(py[i] + t[i] * h),
+        px[i + 1] - h,
+        clampY(py[i + 1] - t[i + 1] * h),
+        px[i + 1],
+        py[i + 1]
+      );
+    }
+  }
+
+  function formatAxisTime(ms, spanMs) {
+    const d = new Date(ms);
+    const mo = String(d.getMonth() + 1).padStart(2, "0");
+    const da = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    if (spanMs <= 12 * 60 * 1000) return `${hh}:${mm}:${ss}`;
+    if (spanMs <= 26 * 3600 * 1000) return `${hh}:${mm}`;
+    if (spanMs <= 4 * 86400 * 1000) return `${mo}/${da} ${hh}:${mm}`;
+    return `${mo}/${da}`;
+  }
+
+  function formatAxisTickLabels(tickTimes, spanMs) {
+    const fmt = (ms, mode) => {
+      const d = new Date(ms);
+      const mo = String(d.getMonth() + 1).padStart(2, "0");
+      const da = String(d.getDate()).padStart(2, "0");
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      const ss = String(d.getSeconds()).padStart(2, "0");
+      if (mode === "hms") return `${hh}:${mm}:${ss}`;
+      if (mode === "mdhm") return `${mo}/${da} ${hh}:${mm}`;
+      if (mode === "mdhms") return `${mo}/${da} ${hh}:${mm}:${ss}`;
+      return formatAxisTime(ms, spanMs);
+    };
+    let labels = tickTimes.map((ms) => fmt(ms, "auto"));
+    const hasDup = (arr) => arr.some((v, i) => i > 0 && v === arr[i - 1]);
+    if (hasDup(labels)) {
+      const mode = spanMs <= 26 * 3600 * 1000 ? "hms" : "mdhm";
+      labels = tickTimes.map((ms) => fmt(ms, mode));
+      if (hasDup(labels)) {
+        labels = tickTimes.map((ms) => fmt(ms, "mdhms"));
+      }
+    }
+    return labels;
+  }
+
+  function formatFullTipTime(ms) {
+    const d = new Date(ms);
+    const mo = String(d.getMonth() + 1).padStart(2, "0");
+    const da = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${mo}-${da} ${hh}:${mm}:${ss}`;
+  }
+
+  function formatChartMetricVal(metric, value, lang) {
+    if (metric === "tokens") return compact(value);
+    if (metric === "cost") return money(value);
+    if (metric === "requests") return String(Math.round(Number(value) || 0));
+    if (metric === "cache_hit") return `${(Number(value) || 0).toFixed(1)}%`;
+    if (metric === "speed") return fmtSpeed(value, "decode", lang);
+    if (metric === "ttft") return fmtSec(value, lang);
+    return String(value ?? "");
+  }
+
   function decodeSeries(raw) {
     if (!raw || !raw.count) return null;
     const n = raw.count;
@@ -608,6 +846,7 @@
       customEnd: params.get("end") || "",
       rangeOpen: params.get("period") === "custom",
       metric: "ttft",
+      chartType: "area",
       ttftMode: "dual",
       xScale: "active",
       additiveMode: "cumulative",
@@ -643,6 +882,7 @@
     let pendingSearchRender = false;
     let tooltipEl = null;
     let chartResizeObserver = null;
+    let hoverRafId = 0;
     let settingsInFlight = false;
     let queuedPatch = null;
     let queuedReset = false;
@@ -1266,7 +1506,7 @@
         subModeHtml = `<div class="seg">${["dual", "ttft", "answer", "thinking", "duration"].map((m) =>
           `<button class="seg-btn${state.ttftMode === m ? " active" : ""}" data-ttft-mode="${m}" type="button">${esc(tr.ttftModes[m])}</button>`
         ).join("")}</div>`;
-      } else if (state.metric === "tokens" || state.metric === "cost") {
+      } else if ((state.metric === "tokens" || state.metric === "cost") && state.chartType === "area") {
         subModeHtml = `<div class="seg">
           <button class="seg-btn${state.additiveMode === "cumulative" ? " active" : ""}" data-add="cumulative" type="button">${esc(tr.cumMode)}</button>
           <button class="seg-btn${state.additiveMode === "per_call" ? " active" : ""}" data-add="per_call" type="button">${esc(tr.perCallMode)}</button>
@@ -1277,6 +1517,11 @@
           <button class="seg-btn${!state.cacheZoom ? " active" : ""}" data-czoom="0" type="button">${esc(tr.cacheLinear)}</button>
         </div>`;
       }
+
+      const chartTypeSeg = `<div class="seg">
+        <button class="seg-btn icon-only${state.chartType === "area" ? " active" : ""}" data-chart-type="area" title="${esc(tr.chartArea)}" aria-label="${esc(tr.chartArea)}" type="button">${ICONS.area}</button>
+        <button class="seg-btn icon-only${state.chartType === "bar" ? " active" : ""}" data-chart-type="bar" title="${esc(tr.chartBar)}" aria-label="${esc(tr.chartBar)}" type="button">${ICONS.bar}</button>
+      </div>`;
 
       const maxModTok = models.reduce((mx, m) => Math.max(mx, m.tokens || 0), 1);
       const breakdownHtml = models.length
@@ -1306,8 +1551,9 @@
                 <button class="seg-btn${state.xScale === "active" ? " active" : ""}" data-xscale="active" type="button">${esc(tr.scaleActive)}</button>
                 <button class="seg-btn${state.xScale === "linear" ? " active" : ""}" data-xscale="linear" type="button">${esc(tr.scaleLinear)}</button>
               </div>
+              ${chartTypeSeg}
             </div>
-            <span class="chart-meta-pill num" id="chart-meta-pill">${esc(modeBadge.label)}</span>
+            <span class="chart-meta-pill num" id="chart-meta-pill"><span class="chart-meta-dot"></span>${esc(modeBadge.label)}</span>
           </div>
           <div class="analytics-body">
             <div class="chart-stage" id="chart-stage"></div>
@@ -1317,6 +1563,10 @@
     }
 
     function drawChart() {
+      if (hoverRafId) {
+        cancelAnimationFrame(hoverRafId);
+        hoverRafId = 0;
+      }
       const stage = mount.querySelector("#chart-stage");
       if (!stage || !state.data) return;
       const rect = stage.getBoundingClientRect();
@@ -1331,182 +1581,387 @@
 
       const metric = state.metric;
       const isDual = metric === "ttft" && state.ttftMode === "dual";
-      const isCum = ((metric === "tokens" || metric === "cost") && state.additiveMode === "cumulative") || metric === "requests";
-      const isPerCallAvg = dec.bucketed && (metric === "tokens" || metric === "cost") && state.additiveMode === "per_call";
+      const isInstant = metric === "ttft" || metric === "speed" || metric === "cache_hit";
+      const isCum = !isInstant && state.chartType === "area" && (metric === "requests" || state.additiveMode === "cumulative");
+      const isPerCallAvg = dec.bucketed && state.chartType === "area" && (metric === "tokens" || metric === "cost") && state.additiveMode === "per_call";
+      const isActiveScale = state.xScale === "active";
 
-      let allowed;
+      const allowedIndices = [];
       if (state.selectedModel) {
         const selIdx = dec.models.indexOf(state.selectedModel);
-        allowed = selIdx >= 0 ? new Set([selIdx]) : new Set();
+        if (selIdx >= 0) allowedIndices.push(selIdx);
       } else {
-        allowed = new Set(dec.models.slice(0, 8).map((_, i) => i));
+        for (let i = 0; i < Math.min(dec.models.length, 8); i++) allowedIndices.push(i);
+      }
+      const allowedSet = new Set(allowedIndices);
+
+      // Single O(N) pass: collect global visible points & per-model typed buckets
+      const globalTsList = [];
+      const bucketsByModel = new Map();
+      for (const mi of allowedIndices) {
+        bucketsByModel.set(mi, { gIdx: [], xs: [], incs: [], incs2: [], toks: [], rcs: [] });
       }
 
-      const pts = [];
-      const byM = new Map();
-      for (const mi of allowed) byM.set(mi, []);
-
-      let reqTotal = 0;
+      let visibleReqTotal = 0;
       for (let i = 0; i < dec.n; i++) {
         const mi = dec.m[i];
-        if (!allowed.has(mi)) continue;
-        const rc = dec.rc ? dec.rc[i] : 1;
+        if (!allowedSet.has(mi)) continue;
+        const ptRc = dec.rc ? dec.rc[i] : 1;
         let v1 = NaN;
         let v2 = NaN;
         if (metric === "ttft") {
           if (state.ttftMode === "dual") {
-            v1 = dec.tf[i];
-            v2 = dec.dur[i];
+            v1 = Number.isFinite(dec.tf[i]) && dec.tf[i] > 0 ? dec.tf[i] : NaN;
+            v2 = Number.isFinite(dec.dur[i]) && dec.dur[i] > 0 ? dec.dur[i] : NaN;
             if (Number.isNaN(v1) && Number.isNaN(v2)) continue;
           } else if (state.ttftMode === "ttft") v1 = dec.tf[i];
           else if (state.ttftMode === "answer") v1 = dec.ta[i];
           else if (state.ttftMode === "thinking") v1 = dec.th[i];
           else v1 = dec.dur[i];
         } else if (metric === "speed") v1 = dec.sp[i];
-        else if (metric === "tokens") v1 = isPerCallAvg ? dec.tok[i] / rc : dec.tok[i];
-        else if (metric === "cost") v1 = isPerCallAvg && Number.isFinite(dec.cost[i]) ? dec.cost[i] / rc : dec.cost[i];
+        else if (metric === "tokens") v1 = isPerCallAvg ? dec.tok[i] / ptRc : dec.tok[i];
+        else if (metric === "cost") v1 = isPerCallAvg && Number.isFinite(dec.cost[i]) ? dec.cost[i] / ptRc : dec.cost[i];
         else if (metric === "cache_hit") v1 = dec.ch[i];
-        else if (metric === "requests") v1 = rc;
+        else if (metric === "requests") v1 = ptRc;
 
-        if (!isDual && Number.isNaN(v1)) continue;
-        reqTotal += rc;
-        const idx = pts.length;
-        const pt = { idx, ts: dec.ts[i], mi, v1, v2, tok: dec.tok[i], rc };
-        pts.push(pt);
-        byM.get(mi).push(pt);
+        if (!isDual) {
+          if (Number.isNaN(v1)) continue;
+          if ((metric === "speed" || metric === "ttft") && v1 <= 0) continue;
+        }
+
+        visibleReqTotal += ptRc;
+        const tMs = dec.ts[i];
+        const gIdx = globalTsList.length;
+        globalTsList.push(tMs);
+        const b = bucketsByModel.get(mi);
+        b.gIdx.push(gIdx);
+        b.xs.push(tMs);
+        b.incs.push(v1);
+        if (isDual) b.incs2.push(v2);
+        b.toks.push(dec.tok[i]);
+        b.rcs.push(ptRc);
       }
 
-      if (!pts.length) {
-        const pill = mount.querySelector("#chart-meta-pill");
-        if (pill) pill.textContent = `0 ${tr.ptsUnit}`;
+      const M = globalTsList.length;
+      const pill = mount.querySelector("#chart-meta-pill");
+      if (!M) {
+        if (pill) pill.innerHTML = `<span class="chart-meta-dot${isInstant ? " inst" : ""}"></span>${esc(`0 ${tr.ptsUnit}`)}`;
         stage.innerHTML = `<div class="chart-empty">${esc(tr.noData)}</div>`;
         return;
       }
 
-      const seriesList = [];
-      for (const mi of allowed) {
-        const arr = byM.get(mi);
-        if (!arr.length) continue;
-        let sum = 0;
-        const ys = arr.map((p) => {
-          if (isCum) {
-            if (Number.isFinite(p.v1)) sum += p.v1;
-            return sum;
-          }
-          return p.v1;
-        });
-        const ys2 = isDual ? arr.map((p) => p.v2) : null;
-        seriesList.push({
-          key: dec.models[mi] || "unknown",
-          mi,
-          color: hashColor(dec.models[mi] || "unknown"),
-          arr,
-          ys,
-          ys2,
-        });
-      }
+      const globalTs = Float64Array.from(globalTsList);
+      const minTs = globalTs[0];
+      const maxTs = globalTs[M - 1];
+      const rawSpanMs = Math.max(0, maxTs - minTs);
 
       const W = Math.max(240, Math.round(rect.width));
       const H = Math.max(220, Math.round(rect.height));
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const padL = metric === "cost" ? 58 : 48;
+      const padL = metric === "cost" ? 56 : 48;
       const padR = isDual ? 50 : 16;
-      const padT = isDual ? 24 : 14;
-      const padB = 26;
+      const padT = isDual ? 26 : 16;
+      const padB = 28;
       const plotW = Math.max(60, W - padL - padR);
       const plotH = Math.max(80, H - padT - padB);
       const baseY = padT + plotH;
 
-      // X coordinates (overflow-safe active time compression or linear)
-      const M = pts.length;
-      const gx = new Float64Array(M);
-      const minTs = pts[0].ts;
-      const maxTs = pts[M - 1].ts;
-      const spanMs = Math.max(1000, maxTs - minTs);
-      if (M === 1) {
-        gx[0] = padL + plotW / 2;
-      } else if (state.xScale === "active") {
-        const idleThresh = spanMs >= 6 * 3600e3 ? 30 * 60e3 : 10 * 60e3;
-        let breaks = 0;
-        let wSum = 0;
-        for (let i = 1; i < M; i++) {
-          const dt = Math.max(0, pts[i].ts - pts[i - 1].ts);
-          if (dt > idleThresh) breaks++;
-          else wSum += 0.72 + 0.28 * Math.sqrt(dt / idleThresh);
+      // Shared X pixel coordinates (Gemini overflow-safe active compression with idle-break seams)
+      const globalPx = new Float64Array(M);
+      const idleThresholdMs = rawSpanMs >= 6 * 3600e3 ? 30 * 60e3 : rawSpanMs >= 60 * 60e3 ? 10 * 60e3 : 3 * 60e3;
+      const breaks = [];
+      let domainStart = minTs;
+      let domainEnd = maxTs;
+      let spanMs = rawSpanMs;
+
+      if (isActiveScale && M >= 2) {
+        const marginPx = 6;
+        const innerW = Math.max(40, plotW - marginPx * 2);
+        let breakCount = 0;
+        let activeWeightSum = 0;
+        for (let g = 1; g < M; g++) {
+          const dt = Math.max(0, globalTs[g] - globalTs[g - 1]);
+          if (dt > idleThresholdMs) breakCount++;
+          else activeWeightSum += 0.72 + 0.28 * Math.sqrt(dt / idleThresholdMs);
         }
-        const innerW = Math.max(40, plotW - 12);
-        if (wSum <= 0) {
-          const step = innerW / (M - 1);
-          for (let i = 0; i < M; i++) gx[i] = padL + 6 + i * step;
-        } else {
-          const breakPx = breaks > 0 ? Math.min(12, (innerW * 0.35) / breaks) : 0;
-          const activeW = Math.max(20, innerW - breaks * breakPx);
-          const scale = activeW / wSum;
-          let x = padL + 6;
-          gx[0] = x;
-          for (let i = 1; i < M; i++) {
-            const dt = Math.max(0, pts[i].ts - pts[i - 1].ts);
-            x += dt > idleThresh ? breakPx : (0.72 + 0.28 * Math.sqrt(dt / idleThresh)) * scale;
-            gx[i] = x;
+        const maxTotalBreakPx = innerW * 0.35;
+        const breakPx = breakCount > 0
+          ? (activeWeightSum > 0
+              ? Math.min(14, maxTotalBreakPx / breakCount)
+              : innerW / breakCount)
+          : 0;
+        const totalBreakPx = breakCount * breakPx;
+        const activePxBudget = Math.max(20, innerW - totalBreakPx);
+        const weightScale = activeWeightSum > 0 ? activePxBudget / activeWeightSum : 0;
+
+        let curX = padL + marginPx;
+        globalPx[0] = curX;
+        for (let g = 1; g < M; g++) {
+          const dt = Math.max(0, globalTs[g] - globalTs[g - 1]);
+          if (dt > idleThresholdMs) {
+            breaks.push({ x0: curX, x1: curX + breakPx, dt, fromTs: globalTs[g - 1], toTs: globalTs[g] });
+            curX += breakPx;
+          } else {
+            curX += (0.72 + 0.28 * Math.sqrt(dt / idleThresholdMs)) * weightScale;
           }
+          globalPx[g] = curX;
         }
+      } else if (M === 1) {
+        globalPx[0] = padL + plotW / 2;
+        domainStart = minTs - 60000;
+        domainEnd = maxTs + 60000;
+        spanMs = domainEnd - domainStart;
       } else {
-        for (let i = 0; i < M; i++) {
-          gx[i] = padL + ((pts[i].ts - minTs) / spanMs) * plotW;
+        if (spanMs < 1000) {
+          domainStart = minTs - 60000;
+          domainEnd = maxTs + 60000;
+          spanMs = domainEnd - domainStart;
+        } else {
+          const padMs = spanMs * 0.025;
+          domainStart -= padMs;
+          domainEnd += padMs;
+          spanMs = domainEnd - domainStart;
+        }
+        for (let g = 0; g < M; g++) {
+          globalPx[g] = padL + ((globalTs[g] - domainStart) / spanMs) * plotW;
         }
       }
 
-      // Y axis scaling (with P95 outlier clip + zero-TTFT dual guard)
-      const vals1 = [];
-      const vals2 = [];
-      let rawMax1 = 0;
-      let rawMax2 = 0;
-      for (const s of seriesList) {
-        for (let j = 0; j < s.ys.length; j++) {
-          if (Number.isFinite(s.ys[j])) {
-            vals1.push(s.ys[j]);
-            if (s.ys[j] > rawMax1) rawMax1 = s.ys[j];
+      // Build per-model typed series
+      const seriesList = [];
+      for (const mi of allowedIndices) {
+        const b = bucketsByModel.get(mi);
+        const len = b.xs.length;
+        if (!len) continue;
+        const xs = Float64Array.from(b.xs);
+        const px = new Float64Array(len);
+        const incs = Float64Array.from(b.incs);
+        const toks = Float64Array.from(b.toks);
+        const rcs = Uint32Array.from(b.rcs);
+        const ys = new Float64Array(len);
+        const ys2 = isDual ? Float64Array.from(b.incs2) : null;
+        for (let j = 0; j < len; j++) px[j] = globalPx[b.gIdx[j]];
+        if (isCum) {
+          let sum = 0;
+          for (let j = 0; j < len; j++) {
+            if (Number.isFinite(incs[j])) sum += incs[j];
+            ys[j] = sum;
           }
-          if (isDual && Number.isFinite(s.ys2[j])) {
-            vals2.push(s.ys2[j]);
-            if (s.ys2[j] > rawMax2) rawMax2 = s.ys2[j];
-          }
+        } else {
+          for (let j = 0; j < len; j++) ys[j] = incs[j];
         }
+        seriesList.push({
+          key: dec.models[mi] || "unknown",
+          color: hashColor(dec.models[mi] || "unknown"),
+          xs,
+          px,
+          ys,
+          ys2,
+          incs,
+          toks,
+          rcs,
+          len,
+        });
       }
-      const hasVals1 = vals1.length > 0 && rawMax1 > 0;
-      const clipCeil = (vals, mx) => {
-        if (metric !== "ttft" && metric !== "speed") return mx || 1;
-        if (vals.length < 15 || mx <= 0) return mx || 1;
-        const s = [...vals].sort((a, b) => a - b);
-        const p95 = s[Math.floor(s.length * 0.95)] || mx;
-        return mx > p95 * 2.4 ? p95 * 1.45 : mx;
+
+      const dark = isDark();
+      const rightAccentDefault = dark ? "#fbbf24" : "#b45309";
+      const getDurColor = (s) => {
+        if (seriesList.length === 1) {
+          const c = String(s.color || "").toLowerCase();
+          if (c === "#b45309" || c === "#d97706" || c === "#fbbf24" || c === "#c2410c" || c === "#fb923c") {
+            return dark ? "#818cf8" : "#4338ca";
+          }
+          return rightAccentDefault;
+        }
+        return s.color;
       };
-      const ceil1 = clipCeil(vals1, rawMax1);
-      const ceil2 = isDual ? clipCeil(vals2, rawMax2) : 1;
-      const yMax1 = metric === "cache_hit"
-        ? 100
-        : metric === "requests"
-          ? Math.max(4, Math.ceil(rawMax1 / 4) * 4)
-          : Math.max(1e-6, ceil1 * 1.12);
-      const yMax2 = isDual ? Math.max(1e-6, ceil2 * 1.12) : 1;
-      const clipped = (hasVals1 && rawMax1 > yMax1 * 1.01) || (isDual && rawMax2 > yMax2 * 1.01);
 
-      const pill = mount.querySelector("#chart-meta-pill");
-      if (pill) {
-        const baseCount = `${metric === "requests" || dec.bucketed ? reqTotal : pts.length} ${tr.ptsUnit}`;
-        pill.textContent = clipped ? `${baseCount} · ${tr.p95Clipped}` : baseCount;
+      // Bar-slot aggregation when Bar mode is dense or metric === "requests"
+      let barSlots = null;
+      let rawMax = 0;
+      let rawMaxR = 0;
+      let leftValCount = 0;
+
+      if (state.chartType === "bar" && (metric === "requests" || M > 110)) {
+        const slotCount = Math.max(20, Math.min(72, Math.floor(plotW / 10)));
+        const slotPx = plotW / slotCount;
+        const slots = Array.from({ length: slotCount }, (_, si) => ({
+          cx: padL + (si + 0.5) * slotPx,
+          tStart: Infinity,
+          tEnd: -Infinity,
+          perSeries: seriesList.map(() => ({ sum: 0, cnt: 0, sum2: 0, cnt2: 0, reqCnt: 0 })),
+        }));
+        seriesList.forEach((s, si) => {
+          for (let j = 0; j < s.len; j++) {
+            let idx = Math.floor(((s.px[j] - padL) / plotW) * slotCount);
+            if (idx < 0) idx = 0;
+            if (idx >= slotCount) idx = slotCount - 1;
+            const slot = slots[idx];
+            if (s.xs[j] < slot.tStart) slot.tStart = s.xs[j];
+            if (s.xs[j] > slot.tEnd) slot.tEnd = s.xs[j];
+            const cell = slot.perSeries[si];
+            cell.reqCnt += s.rcs[j];
+            const v1 = s.incs[j];
+            if (!Number.isNaN(v1)) {
+              cell.sum += v1;
+              cell.cnt += 1;
+              leftValCount++;
+            }
+            if (isDual && s.ys2) {
+              const v2 = s.ys2[j];
+              if (!Number.isNaN(v2)) {
+                cell.sum2 += v2;
+                cell.cnt2 += 1;
+              }
+            }
+          }
+        });
+        for (const slot of slots) {
+          if (!isInstant) {
+            let stackSum = 0;
+            for (const c of slot.perSeries) stackSum += c.sum;
+            if (stackSum > rawMax) rawMax = stackSum;
+          } else {
+            for (const c of slot.perSeries) {
+              if (c.cnt > 0) {
+                const avg = c.sum / c.cnt;
+                if (avg > rawMax) rawMax = avg;
+              }
+              if (isDual && c.cnt2 > 0) {
+                const avg2 = c.sum2 / c.cnt2;
+                if (avg2 > rawMaxR) rawMaxR = avg2;
+              }
+            }
+          }
+        }
+        barSlots = { slots, slotCount, slotPx };
+      } else {
+        for (const s of seriesList) {
+          for (let j = 0; j < s.len; j++) {
+            const v1 = s.ys[j];
+            if (!Number.isNaN(v1)) {
+              leftValCount++;
+              if (v1 > rawMax) rawMax = v1;
+            }
+            if (isDual && s.ys2) {
+              const v2 = s.ys2[j];
+              if (!Number.isNaN(v2) && v2 > rawMaxR) rawMaxR = v2;
+            }
+          }
+        }
+      }
+      const hasVals1 = leftValCount > 0 && rawMax > 0;
+
+      // Reference averages for instantaneous metrics (matching Gemini plugin)
+      let refAvg = 0;
+      let refAvgR = 0;
+      if (isInstant) {
+        const mInfo = state.selectedModel
+          ? (state.data.models || []).find((m) => m.model === state.selectedModel)
+          : null;
+        const refSrc = state.selectedModel ? mInfo : state.data.totals;
+        if (metric === "speed") refAvg = refSrc?.avg_speed || 0;
+        else if (metric === "cache_hit") refAvg = (refSrc?.cache_hit || 0) * 100;
+        else if (isDual) {
+          refAvg = refSrc?.avg_ttft_ms || 0;
+          refAvgR = refSrc?.avg_duration_ms || 0;
+        } else if (state.ttftMode === "ttft") refAvg = refSrc?.avg_ttft_ms || 0;
+        else if (state.ttftMode === "answer") refAvg = refSrc?.avg_tt_answer_ms || 0;
+        else if (state.ttftMode === "thinking") refAvg = refSrc?.avg_thinking_ms || 0;
+        else refAvg = refSrc?.avg_duration_ms || 0;
+
+        if (refAvg > rawMax) rawMax = refAvg;
+        if (isDual && refAvgR > rawMaxR) rawMaxR = refAvgR;
+      }
+
+      const computeClippedCeiling = (maxVal, refVal, vals) => {
+        if (vals.length >= 10 && maxVal > 0) {
+          vals.sort((a, b) => a - b);
+          const p95 = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.95))] || maxVal;
+          if (maxVal > p95 * 2.2) {
+            return { ceiling: Math.max(p95 * 1.35, refVal * 1.8), clipped: true };
+          }
+        }
+        return { ceiling: maxVal, clipped: false };
+      };
+
+      let yCeilingRaw = rawMax;
+      let yClipped = false;
+      let yCeilingRawR = rawMaxR;
+      let yClippedR = false;
+      if (isInstant && metric !== "cache_hit" && M >= 20) {
+        const allVals = [];
+        const allValsR = [];
+        if (barSlots) {
+          for (const slot of barSlots.slots) {
+            for (const c of slot.perSeries) {
+              if (c.cnt > 0) allVals.push(c.sum / c.cnt);
+              if (isDual && c.cnt2 > 0) allValsR.push(c.sum2 / c.cnt2);
+            }
+          }
+        } else {
+          for (const s of seriesList) {
+            for (let j = 0; j < s.len; j++) {
+              if (!Number.isNaN(s.ys[j])) allVals.push(s.ys[j]);
+              if (isDual && s.ys2 && !Number.isNaN(s.ys2[j])) allValsR.push(s.ys2[j]);
+            }
+          }
+        }
+        const leftRes = computeClippedCeiling(rawMax, refAvg, allVals);
+        yCeilingRaw = leftRes.ceiling;
+        yClipped = leftRes.clipped;
+        if (isDual) {
+          const rightRes = computeClippedCeiling(rawMaxR, refAvgR, allValsR);
+          yCeilingRawR = rightRes.ceiling;
+          yClippedR = rightRes.clipped;
+        }
       }
 
       const isCacheZoom = metric === "cache_hit" && state.cacheZoom;
-      const yFor1 = (v) => {
-        const c = Math.max(0, Math.min(yMax1, v));
+      const CACHE_ZOOM_STOPS = [
+        { v: 0, p: 0.0 },
+        { v: 90, p: 0.2 },
+        { v: 95, p: 0.4 },
+        { v: 98, p: 0.6 },
+        { v: 99, p: 0.8 },
+        { v: 100, p: 1.0 },
+      ];
+      const primaryCeiling = isDual && yCeilingRaw <= 0 ? yCeilingRawR : yCeilingRaw;
+      const { yMax, yTicks } = metric === "cache_hit"
+        ? { yMax: 100, yTicks: isCacheZoom ? 5 : 4 }
+        : computeNiceYAxis(primaryCeiling, { integerOnly: metric === "requests" });
+      const yMaxR = isDual
+        ? computeNiceYAxis(yCeilingRawR > 0 ? yCeilingRawR : yMax, { fixedTicks: yTicks }).yMax
+        : 0;
+      const yTickValues = isCacheZoom
+        ? CACHE_ZOOM_STOPS.map((s) => s.v)
+        : Array.from({ length: yTicks + 1 }, (_, i) => (yMax / yTicks) * i);
+
+      const clippedAny = (yClipped && rawMax > yMax) || (yClippedR && rawMaxR > yMaxR);
+      if (pill) {
+        const baseCount = `${metric === "requests" || dec.bucketed ? visibleReqTotal : M} ${tr.ptsUnit}`;
+        const pillText = clippedAny ? `${baseCount} · ${tr.p95Clipped}` : baseCount;
+        pill.innerHTML = `<span class="chart-meta-dot${isInstant ? " inst" : ""}"></span>${esc(pillText)}`;
+      }
+
+      const yFor = (v) => {
+        const clamped = Math.min(yMax, Math.max(0, v));
         if (isCacheZoom) {
-          const p = c <= 90 ? (c / 90) * 0.2 : 0.2 + ((c - 90) / 10) * 0.8;
+          let p = 0;
+          for (let k = 1; k < CACHE_ZOOM_STOPS.length; k++) {
+            const a = CACHE_ZOOM_STOPS[k - 1];
+            const b = CACHE_ZOOM_STOPS[k];
+            if (clamped <= b.v) {
+              p = a.p + ((clamped - a.v) / (b.v - a.v)) * (b.p - a.p);
+              break;
+            }
+          }
           return baseY - p * plotH;
         }
-        return baseY - (c / yMax1) * plotH;
+        return baseY - (clamped / yMax) * plotH;
       };
-      const yFor2 = (v) => baseY - (Math.max(0, Math.min(yMax2, v)) / yMax2) * plotH;
+      const yForR = (v) => baseY - (Math.min(yMaxR, Math.max(0, v)) / yMaxR) * plotH;
 
       let baseCanvas = stage.querySelector("#c-base");
       let overCanvas = stage.querySelector("#c-over");
@@ -1526,270 +1981,841 @@
       const cGrid = cs.getPropertyValue("--grid-line").trim() || "rgba(100,116,139,0.16)";
       const cMuted = cs.getPropertyValue("--text-muted").trim() || "#556275";
       const cSurface = cs.getPropertyValue("--surface").trim() || "#ffffff";
-      const cRight = isDark() ? "#fbbf24" : "#b45309";
+      const cFont = cs.getPropertyValue("--font-sans").trim() || "-apple-system, BlinkMacSystemFont, sans-serif";
 
       const ctx = baseCanvas.getContext("2d");
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, W, H);
 
-      const fmtY = (v, axisMax = yMax1) => {
+      const fmtTickY = (v, axisMax = yMax) => {
         if (metric === "cache_hit") return `${Math.round(v)}%`;
-        if (metric === "ttft") return v >= 1000 ? `${(v / 1000).toFixed(v < 10000 ? 1 : 0)}s` : `${Math.round(v)}ms`;
-        if (metric === "speed") return `${Math.round(v)}`;
+        if (v === 0) return "0";
+        if (metric === "tokens" || metric === "requests") return compact(v);
         if (metric === "cost") {
           if (axisMax < 0.05) return `$${v.toFixed(4)}`;
           if (axisMax < 1) return `$${v.toFixed(3)}`;
-          if (axisMax < 10) return `$${v.toFixed(2)}`;
-          return `$${v.toFixed(1)}`;
+          if (axisMax >= 100) return `$${Math.round(v)}`;
+          if (Math.abs(v - Math.round(v)) < 1e-6) return `$${Math.round(v)}`;
+          return `$${v.toFixed(axisMax < 10 ? 2 : 1)}`;
         }
-        if (metric === "requests") return String(Math.round(v));
-        return compact(v);
+        if (metric === "speed") return `${Math.round(v)}`;
+        if (metric === "ttft") {
+          if (axisMax < 1000) return `${Math.round(v)}ms`;
+          const sec = v / 1000;
+          return Math.abs(sec - Math.round(sec)) < 1e-6 ? `${Math.round(sec)}s` : `${sec.toFixed(1)}s`;
+        }
+        return String(v);
       };
 
-      // Grid + Y ticks
-      ctx.font = `11px -apple-system, BlinkMacSystemFont, sans-serif`;
-      ctx.textBaseline = "middle";
-      const ticks = isCacheZoom ? [0, 90, 95, 98, 100] : [0, 0.25, 0.5, 0.75, 1].map((r) => r * yMax1);
-      for (let i = 0; i < ticks.length; i++) {
-        const y = Math.round(yFor1(ticks[i])) + 0.5;
+      // 1. Subtle Idle-Break Seam Bands + '//' baseline notches (compressed active-time axis)
+      if (isActiveScale && breaks.length > 0) {
+        const topBreaks = [...breaks]
+          .sort((a, b) => b.dt - a.dt)
+          .slice(0, 10)
+          .sort((a, b) => a.x0 - b.x0);
+        let lastDrawnX = -100;
+        for (const br of topBreaks) {
+          const midX = (br.x0 + br.x1) / 2;
+          if (midX - lastDrawnX < 28) continue;
+          lastDrawnX = midX;
+          const seamW = Math.max(4, br.x1 - br.x0);
+          ctx.save();
+          ctx.fillStyle = "rgba(128, 138, 160, 0.065)";
+          ctx.fillRect(midX - seamW / 2, padT, seamW, plotH);
+          ctx.strokeStyle = colorToRgba(cMuted, 0.45);
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(midX - 2.5, baseY + 3);
+          ctx.lineTo(midX - 0.5, baseY - 3);
+          ctx.moveTo(midX + 0.5, baseY + 3);
+          ctx.lineTo(midX + 2.5, baseY - 3);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // 2. Horizontal gridlines + nice Y ticks + Cache Hit 90% scale-break shading
+      if (isCacheZoom) {
+        const y90 = Math.round(yFor(90)) + 0.5;
         ctx.save();
-        ctx.strokeStyle = cGrid;
+        ctx.fillStyle = "rgba(128, 138, 160, 0.048)";
+        ctx.fillRect(padL, y90, plotW, baseY - y90);
+        const midBreakY = (y90 + baseY) / 2;
+        ctx.strokeStyle = colorToRgba(cMuted, 0.5);
         ctx.lineWidth = 1;
-        if (i > 0) ctx.setLineDash([3, 3]);
         ctx.beginPath();
+        ctx.moveTo(padL - 5, midBreakY - 0.5);
+        ctx.lineTo(padL + 1, midBreakY - 3.5);
+        ctx.moveTo(padL - 5, midBreakY + 3.5);
+        ctx.lineTo(padL + 1, midBreakY + 0.5);
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.font = `11px ${cFont}`;
+      ctx.textBaseline = "middle";
+      const rightHeaderColor = seriesList.length === 1 ? getDurColor(seriesList[0]) : cMuted;
+      const leftHeaderColor = seriesList.length === 1 && isDual ? seriesList[0].color : cMuted;
+
+      for (let i = 0; i < yTickValues.length; i++) {
+        const val = yTickValues[i];
+        const y = Math.round(yFor(val)) + 0.5;
+        ctx.save();
+        ctx.beginPath();
+        ctx.strokeStyle = isCacheZoom && i === 1 ? colorToRgba(cMuted, 0.32) : cGrid;
+        ctx.lineWidth = 1;
+        if (i > 0) ctx.setLineDash(isCacheZoom && i === 1 ? [4, 3] : [3, 3]);
         ctx.moveTo(padL, y);
         ctx.lineTo(W - padR, y);
         ctx.stroke();
         ctx.restore();
+
         if (!isDual || hasVals1) {
           ctx.fillStyle = cMuted;
           ctx.textAlign = "right";
-          ctx.fillText(fmtY(ticks[i], yMax1), padL - 7, y);
+          ctx.fillText(fmtTickY(val, yMax), padL - 8, y);
         } else if (i === 0) {
           ctx.fillStyle = cMuted;
           ctx.textAlign = "right";
-          ctx.fillText("—", padL - 7, y);
+          ctx.fillText("—", padL - 8, y);
         }
         if (isDual) {
-          ctx.fillStyle = cRight;
+          const valR = (yMaxR / yTicks) * i;
+          ctx.fillStyle = seriesList.length === 1 ? colorToRgba(rightHeaderColor, 0.85) : cMuted;
           ctx.textAlign = "left";
-          ctx.fillText(fmtY((yMax2 / (ticks.length - 1)) * i, yMax2), W - padR + 7, y);
+          ctx.fillText(fmtTickY(valR, yMaxR), W - padR + 8, y);
         }
       }
 
       if (isDual) {
         const shortDual = plotW < 280;
         ctx.save();
-        ctx.font = `600 10.5px -apple-system, BlinkMacSystemFont, sans-serif`;
-        ctx.fillStyle = seriesList[0]?.color || "#059669";
+        ctx.font = `600 10.5px ${cFont}`;
+        ctx.textBaseline = "middle";
+        const headerY = 10;
+        ctx.strokeStyle = leftHeaderColor;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(padL, headerY);
+        ctx.lineTo(padL + 12, headerY);
+        ctx.stroke();
+        ctx.fillStyle = leftHeaderColor;
         ctx.textAlign = "left";
-        const leftLbl = state.lang === "zh"
-          ? (shortDual ? "— 首字(左)" : (hasVals1 ? "— 首字耗时 (左轴)" : "— 首字耗时 (无样本)"))
-          : (shortDual ? "— TTFT(L)" : (hasVals1 ? "— TTFT (L)" : "— TTFT (none)"));
-        ctx.fillText(leftLbl, padL, 10);
-        ctx.fillStyle = cRight;
+        const leftLbl = !hasVals1 ? tr.axisTtftNone : (shortDual ? tr.axisTtftLeftShort : tr.axisTtftLeft);
+        ctx.fillText(leftLbl, padL + 16, headerY);
+
+        ctx.fillStyle = rightHeaderColor;
         ctx.textAlign = "right";
-        const rightLbl = state.lang === "zh"
-          ? (shortDual ? "--- 耗时(右)" : "--- 总耗时 (右轴)")
-          : (shortDual ? "--- Dur(R)" : "--- Duration (R)");
-        ctx.fillText(rightLbl, W - padR, 10);
+        const rightLbl = shortDual ? tr.axisDurRightShort : tr.axisDurRight;
+        ctx.fillText(rightLbl, W - padR - 17, headerY);
+        ctx.strokeStyle = rightHeaderColor;
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([4, 2.5]);
+        ctx.beginPath();
+        ctx.moveTo(W - padR - 13, headerY);
+        ctx.lineTo(W - padR, headerY);
+        ctx.stroke();
         ctx.restore();
       }
 
-      // X ticks (adaptive density for narrow viewports)
-      ctx.fillStyle = cMuted;
+      // 3. Smart deduplicated X-Axis Ticks
+      const xTickCount = Math.max(2, Math.min(7, Math.floor(plotW / 115)));
       ctx.textBaseline = "top";
-      const minTickSpacing = spanMs > 86400e3 ? 130 : 90;
-      const xTicks = Math.max(2, Math.min(6, Math.floor(plotW / minTickSpacing)));
-      const p2 = (x) => String(x).padStart(2, "0");
-      for (let i = 0; i <= xTicks; i++) {
-        const idx = M === 1 ? 0 : Math.min(M - 1, Math.round((i / xTicks) * (M - 1)));
-        const d = new Date(pts[idx].ts);
-        const lbl = spanMs > 86400e3
-          ? `${p2(d.getMonth() + 1)}/${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`
-          : `${p2(d.getHours())}:${p2(d.getMinutes())}`;
-        ctx.textAlign = i === 0 ? "left" : i === xTicks ? "right" : "center";
-        ctx.fillText(lbl, i === 0 ? padL : i === xTicks ? W - padR : gx[idx], baseY + 7);
-        if (M === 1) break;
-      }
+      ctx.fillStyle = cMuted;
+      if (isActiveScale && M >= 2) {
+        const tickItems = [];
+        for (let i = 0; i <= xTickCount; i++) {
+          const targetX = padL + 6 + (i / xTickCount) * (plotW - 12);
+          const gIdx = nearestSortedIndex(globalPx, targetX);
+          tickItems.push({ i, x: globalPx[gIdx], ts: globalTs[gIdx] });
+        }
+        const dayKeys = tickItems.map((it) => {
+          const d = new Date(it.ts);
+          return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+        });
+        const uniqueDays = new Set(dayKeys);
+        const sameSingleDay = uniqueDays.size === 1;
+        const hasRepeatedDay = uniqueDays.size < tickItems.length;
 
-      // Plot series (breaks on NaN holes + markers for isolated/1-point series)
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(padL - 4, padT - 4, plotW + 8, plotH + 8);
-      ctx.clip();
-
-      const drawContiguousSegments = (arr, vals, yFn, strokeColor, lineWidth, dashed, fillArea) => {
-        let seg = [];
-        const flushSeg = () => {
-          if (!seg.length) return;
-          if (seg.length === 1) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.arc(seg[0].x, seg[0].y, dashed ? 3.2 : 3.6, 0, Math.PI * 2);
-            ctx.fillStyle = strokeColor;
-            ctx.fill();
-            ctx.strokeStyle = cSurface;
-            ctx.lineWidth = 1.4;
-            ctx.stroke();
-            ctx.restore();
-            seg = [];
-            return;
-          }
-          ctx.save();
-          ctx.strokeStyle = strokeColor;
-          ctx.lineWidth = lineWidth;
-          if (dashed) ctx.setLineDash([4, 3]);
-          ctx.beginPath();
-          ctx.moveTo(seg[0].x, seg[0].y);
-          for (let k = 1; k < seg.length; k++) ctx.lineTo(seg[k].x, seg[k].y);
-          ctx.stroke();
-          if (fillArea) {
-            ctx.lineTo(seg[seg.length - 1].x, baseY);
-            ctx.lineTo(seg[0].x, baseY);
-            ctx.closePath();
-            const grad = ctx.createLinearGradient(0, padT, 0, baseY);
-            grad.addColorStop(0, colorToRgba(strokeColor, 0.18));
-            grad.addColorStop(1, colorToRgba(strokeColor, 0.0));
-            ctx.fillStyle = grad;
-            ctx.fill();
-          }
-          ctx.restore();
-          seg = [];
+        const fmtCompressedTick = (ms) => {
+          const d = new Date(ms);
+          const mo = String(d.getMonth() + 1).padStart(2, "0");
+          const da = String(d.getDate()).padStart(2, "0");
+          const hh = String(d.getHours()).padStart(2, "0");
+          const mm = String(d.getMinutes()).padStart(2, "0");
+          const ss = String(d.getSeconds()).padStart(2, "0");
+          if (sameSingleDay) return rawSpanMs <= 12 * 60e3 ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`;
+          if (hasRepeatedDay || rawSpanMs <= 4 * 86400e3) return `${mo}/${da} ${hh}:${mm}`;
+          return `${mo}/${da}`;
         };
 
-        for (let j = 0; j < arr.length; j++) {
-          const v = vals[j];
-          if (!Number.isFinite(v)) {
-            flushSeg();
-            continue;
-          }
-          seg.push({ x: gx[arr[j].idx], y: yFn(v) });
+        let prevLabel = "";
+        let prevLabelX = -100;
+        for (const it of tickItems) {
+          const lbl = fmtCompressedTick(it.ts);
+          if (lbl === prevLabel || (it.i > 0 && it.x - prevLabelX < 58)) continue;
+          ctx.textAlign = it.i === 0 ? "left" : it.i === xTickCount ? "right" : "center";
+          const drawX = it.i === 0 ? padL : it.i === xTickCount ? W - padR : it.x;
+          ctx.fillText(lbl, drawX, baseY + 9);
+          prevLabel = lbl;
+          prevLabelX = drawX;
         }
-        flushSeg();
+      } else if (M === 1) {
+        ctx.textAlign = "center";
+        ctx.fillText(formatAxisTime(globalTs[0], 60000), globalPx[0], baseY + 9);
+      } else {
+        const linTimes = [];
+        for (let i = 0; i <= xTickCount; i++) {
+          linTimes.push(domainStart + (i / xTickCount) * spanMs);
+        }
+        const linLabels = formatAxisTickLabels(linTimes, spanMs);
+        for (let i = 0; i <= xTickCount; i++) {
+          const x = padL + (i / xTickCount) * plotW;
+          ctx.textAlign = i === 0 ? "left" : i === xTickCount ? "right" : "center";
+          ctx.fillText(linLabels[i], x, baseY + 9);
+        }
+      }
+
+      // 4. Series Geometry (Gemini Area/Monotone/Decimated/Gap-Break + Bar-Slot Modes)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL - 2, padT - 4, plotW + 4, plotH + 6);
+      ctx.clip();
+
+      if (state.chartType === "area") {
+        const drawOrder = [...seriesList].reverse();
+        const gapBreakMs = isActiveScale ? idleThresholdMs : Math.max(60000, spanMs * 0.22);
+
+        const drawInstantCurve = (xsRaw, pxRaw, ysRaw, rawLen, yFn, yMaxVal, clippedFlag, color, opts = {}) => {
+          const { dashed = false, hollowDots = false, areaFill = true, alpha = 1, denseAlpha = 0.78 } = opts;
+          let validCount = 0;
+          for (let j = 0; j < rawLen; j++) {
+            if (!Number.isNaN(ysRaw[j])) validCount++;
+          }
+          if (!validCount) return;
+          let xs = xsRaw;
+          let px = pxRaw;
+          let ys = ysRaw;
+          let len = rawLen;
+          if (validCount < rawLen) {
+            xs = new Float64Array(validCount);
+            px = new Float64Array(validCount);
+            ys = new Float64Array(validCount);
+            let w = 0;
+            for (let j = 0; j < rawLen; j++) {
+              if (!Number.isNaN(ysRaw[j])) {
+                xs[w] = xsRaw[j];
+                px[w] = pxRaw[j];
+                ys[w] = ysRaw[j];
+                w++;
+              }
+            }
+            len = validCount;
+          }
+
+          const drawDot = (ox, oy, r) => {
+            ctx.beginPath();
+            ctx.arc(ox, oy, r, 0, Math.PI * 2);
+            if (hollowDots) {
+              ctx.fillStyle = cSurface;
+              ctx.fill();
+              ctx.strokeStyle = colorToRgba(color, alpha);
+              ctx.lineWidth = Math.max(1.3, r * 0.55);
+              ctx.stroke();
+            } else {
+              ctx.fillStyle = colorToRgba(color, alpha);
+              ctx.fill();
+              if (r >= 2.4) {
+                ctx.strokeStyle = cSurface;
+                ctx.lineWidth = 1.2;
+                ctx.stroke();
+              }
+            }
+          };
+
+          const drawClipTriangle = (ox) => {
+            const oy = padT + 4;
+            ctx.beginPath();
+            ctx.moveTo(ox, oy - 3.5);
+            ctx.lineTo(ox + 3, oy + 2);
+            ctx.lineTo(ox - 3, oy + 2);
+            ctx.closePath();
+            ctx.fill();
+          };
+
+          if (len === 1) {
+            drawDot(px[0], yFn(ys[0]), hollowDots ? 3.6 : 4);
+            if (clippedFlag && ys[0] > yMaxVal) {
+              ctx.fillStyle = colorToRgba(color, alpha);
+              drawClipTriangle(px[0]);
+            }
+            return;
+          }
+
+          const maxColsTotal = Math.max(300, Math.round(plotW));
+          const overallDec = decimatePixelColumns(px, ys, maxColsTotal);
+
+          let segStart = 0;
+          const drawSeg = (from, to) => {
+            if (to < from) return;
+            if (to === from) {
+              const ox = px[from];
+              const oy = yFn(ys[from]);
+              drawDot(ox, oy, hollowDots ? 3 : 3.4);
+              if (clippedFlag && ys[from] > yMaxVal) {
+                ctx.fillStyle = colorToRgba(color, alpha);
+                drawClipTriangle(ox);
+              }
+              return;
+            }
+            const segPxRaw = px.subarray(from, to + 1);
+            const segYsRaw = ys.subarray(from, to + 1);
+            const segWidthCols = Math.max(16, Math.round(segPxRaw[segPxRaw.length - 1] - segPxRaw[0]));
+            const segDec = decimatePixelColumns(segPxRaw, segYsRaw, Math.min(maxColsTotal, segWidthCols));
+            const spx = segDec.px;
+            const spy = new Float64Array(segDec.len);
+            for (let k = 0; k < segDec.len; k++) spy[k] = yFn(segDec.val[k]);
+
+            if (!segDec.decimated && !overallDec.decimated) {
+              if (areaFill) {
+                const grad = ctx.createLinearGradient(0, padT, 0, baseY);
+                grad.addColorStop(0, colorToRgba(color, 0.14));
+                grad.addColorStop(1, colorToRgba(color, 0.0));
+                ctx.beginPath();
+                traceMonotoneCanvas(ctx, spx, spy, segDec.len, baseY, padT);
+                ctx.lineTo(spx[segDec.len - 1], baseY);
+                ctx.lineTo(spx[0], baseY);
+                ctx.closePath();
+                ctx.fillStyle = grad;
+                ctx.fill();
+              }
+
+              ctx.save();
+              ctx.beginPath();
+              traceMonotoneCanvas(ctx, spx, spy, segDec.len, baseY, padT);
+              ctx.strokeStyle = colorToRgba(color, alpha);
+              ctx.lineWidth = dashed ? 1.65 : 1.8;
+              ctx.lineJoin = "round";
+              ctx.lineCap = "round";
+              if (dashed) ctx.setLineDash([5, 3.5]);
+              ctx.stroke();
+              ctx.restore();
+            } else {
+              // Dense mode: crisp thin decimated strokes, NO area fill wash
+              ctx.save();
+              ctx.beginPath();
+              ctx.moveTo(spx[0], spy[0]);
+              for (let k = 1; k < segDec.len; k++) ctx.lineTo(spx[k], spy[k]);
+              ctx.strokeStyle = colorToRgba(color, denseAlpha);
+              ctx.lineWidth = dashed ? 1.15 : 1.25;
+              ctx.lineJoin = "round";
+              if (dashed) ctx.setLineDash([4, 3]);
+              ctx.stroke();
+              ctx.restore();
+            }
+
+            if (clippedFlag) {
+              ctx.fillStyle = colorToRgba(color, alpha);
+              for (let k = 0; k < segDec.len; k++) {
+                if (segDec.val[k] > yMaxVal) drawClipTriangle(spx[k]);
+              }
+            }
+          };
+
+          for (let j = 1; j < len; j++) {
+            if (xs[j] - xs[j - 1] > gapBreakMs) {
+              drawSeg(segStart, j - 1);
+              if (!isActiveScale) {
+                ctx.save();
+                ctx.beginPath();
+                ctx.setLineDash([3, 4]);
+                ctx.strokeStyle = colorToRgba(color, 0.28);
+                ctx.lineWidth = 1.2;
+                ctx.moveTo(px[j - 1], yFn(ys[j - 1]));
+                ctx.lineTo(px[j], yFn(ys[j]));
+                ctx.stroke();
+                ctx.restore();
+              }
+              segStart = j;
+            }
+          }
+          drawSeg(segStart, len - 1);
+
+          if (len <= 200) {
+            const r = len <= 45 ? 3.1 : len <= 110 ? 2.4 : 1.8;
+            for (let j = 0; j < len; j++) {
+              drawDot(px[j], yFn(ys[j]), hollowDots ? Math.max(1.8, r - 0.3) : r);
+            }
+          }
+        };
+
+        if (isDual) {
+          // Pass 1: Right-axis Total Duration curves underneath (dashed + hollow dots)
+          for (const s of drawOrder) {
+            const durColor = getDurColor(s);
+            const isSolo = seriesList.length === 1;
+            drawInstantCurve(s.xs, s.px, s.ys2, s.len, yForR, yMaxR, yClippedR, durColor, {
+              dashed: true,
+              hollowDots: true,
+              areaFill: false,
+              alpha: isSolo ? 0.92 : 0.62,
+              denseAlpha: isSolo ? 0.8 : 0.48,
+            });
+          }
+          // Pass 2: Left-axis TTFT curves on top (solid + filled dots; area fill ONLY when solo)
+          for (const s of drawOrder) {
+            drawInstantCurve(s.xs, s.px, s.ys, s.len, yFor, yMax, yClipped, s.color, {
+              dashed: false,
+              hollowDots: false,
+              areaFill: seriesList.length === 1,
+              alpha: 1,
+              denseAlpha: 0.85,
+            });
+          }
+        } else {
+          for (const s of drawOrder) {
+            if (isCum) {
+              const decCum = decimatePixelColumns(s.px, s.ys, Math.max(300, Math.round(plotW)));
+              const px = decCum.px;
+              const py = new Float64Array(decCum.len);
+              for (let j = 0; j < decCum.len; j++) py[j] = yFor(decCum.val[j]);
+              if (decCum.len >= 2) {
+                const grad = ctx.createLinearGradient(0, padT, 0, baseY);
+                grad.addColorStop(0, colorToRgba(s.color, 0.22));
+                grad.addColorStop(1, colorToRgba(s.color, 0.01));
+                ctx.beginPath();
+                traceMonotoneCanvas(ctx, px, py, decCum.len, baseY, padT);
+                ctx.lineTo(px[decCum.len - 1], baseY);
+                ctx.lineTo(px[0], baseY);
+                ctx.closePath();
+                ctx.fillStyle = grad;
+                ctx.fill();
+
+                ctx.beginPath();
+                traceMonotoneCanvas(ctx, px, py, decCum.len, baseY, padT);
+                ctx.strokeStyle = s.color;
+                ctx.lineWidth = 2;
+                ctx.lineJoin = "round";
+                ctx.lineCap = "round";
+                ctx.stroke();
+              } else if (decCum.len === 1) {
+                ctx.beginPath();
+                ctx.arc(px[0], py[0], 3.5, 0, Math.PI * 2);
+                ctx.fillStyle = s.color;
+                ctx.fill();
+              }
+              if (s.len <= 90) {
+                for (let j = 0; j < s.len; j++) {
+                  ctx.beginPath();
+                  ctx.arc(s.px[j], yFor(s.ys[j]), s.len <= 25 ? 3 : 2.1, 0, Math.PI * 2);
+                  ctx.fillStyle = s.color;
+                  ctx.fill();
+                }
+              }
+            } else {
+              drawInstantCurve(s.xs, s.px, s.ys, s.len, yFor, yMax, yClipped, s.color, {
+                areaFill: seriesList.length === 1,
+                alpha: 1,
+                denseAlpha: 0.82,
+              });
+            }
+          }
+        }
+      } else if (barSlots) {
+        const { slots, slotCount, slotPx } = barSlots;
+        const barW = Math.max(2.5, Math.min(18, slotPx * 0.72));
+        for (let i = 0; i < slotCount; i++) {
+          const slot = slots[i];
+          const cx = slot.cx;
+          if (!isInstant) {
+            let stack = 0;
+            for (let si = seriesList.length - 1; si >= 0; si--) {
+              const val = slot.perSeries[si].sum;
+              if (val <= 0) continue;
+              const yTop = yFor(stack + val);
+              const yBot = yFor(stack);
+              const h = Math.max(1.5, yBot - yTop);
+              ctx.fillStyle = colorToRgba(seriesList[si].color, 0.88);
+              ctx.fillRect(cx - barW / 2, yTop, barW, h);
+              stack += val;
+            }
+          } else if (isDual) {
+            const active = [];
+            for (let si = 0; si < seriesList.length; si++) {
+              const c = slot.perSeries[si];
+              if (c.cnt > 0 || c.cnt2 > 0) {
+                active.push({
+                  si,
+                  valL: c.cnt > 0 ? c.sum / c.cnt : NaN,
+                  valR: c.cnt2 > 0 ? c.sum2 / c.cnt2 : NaN,
+                });
+              }
+            }
+            if (active.length) {
+              const groupW = Math.max(3, (barW - (active.length - 1)) / active.length);
+              const halfW = Math.max(1.5, (groupW - 1) / 2);
+              active.forEach((item, ai) => {
+                const s = seriesList[item.si];
+                const gx = cx - barW / 2 + ai * (groupW + 1);
+                if (!Number.isNaN(item.valL)) {
+                  const yTop = yFor(item.valL);
+                  const h = Math.max(2, baseY - yTop);
+                  ctx.fillStyle = colorToRgba(s.color, 0.88);
+                  ctx.fillRect(gx, baseY - h, halfW, h);
+                }
+                if (!Number.isNaN(item.valR)) {
+                  const durCol = getDurColor(s);
+                  const yTopR = yForR(item.valR);
+                  const hR = Math.max(2, baseY - yTopR);
+                  ctx.fillStyle = colorToRgba(durCol, 0.34);
+                  ctx.fillRect(gx + halfW + 1, baseY - hR, halfW, hR);
+                  ctx.strokeStyle = colorToRgba(durCol, 0.85);
+                  ctx.lineWidth = 0.8;
+                  ctx.strokeRect(gx + halfW + 1 + 0.4, baseY - hR + 0.4, Math.max(0.5, halfW - 0.8), Math.max(0.5, hR - 0.8));
+                }
+              });
+            }
+          } else {
+            const active = [];
+            for (let si = 0; si < seriesList.length; si++) {
+              const c = slot.perSeries[si];
+              if (c.cnt > 0) active.push({ si, val: c.sum / c.cnt });
+            }
+            if (active.length) {
+              const subW = Math.max(2, (barW - (active.length - 1)) / active.length);
+              active.forEach((item, ai) => {
+                const yTop = yFor(item.val);
+                const h = Math.max(2, baseY - yTop);
+                const x = cx - barW / 2 + ai * (subW + 1);
+                ctx.fillStyle = colorToRgba(seriesList[item.si].color, 0.88);
+                ctx.fillRect(x, baseY - h, subW, h);
+                if (yClipped && item.val > yMax) {
+                  const ox = x + subW / 2;
+                  const oy = padT + 4;
+                  ctx.fillStyle = seriesList[item.si].color;
+                  ctx.beginPath();
+                  ctx.moveTo(ox, oy - 3.5);
+                  ctx.lineTo(ox + 3, oy + 2);
+                  ctx.lineTo(ox - 3, oy + 2);
+                  ctx.closePath();
+                  ctx.fill();
+                }
+              });
+            }
+          }
+        }
+      } else {
+        const barW = Math.max(3, Math.min(10, (plotW / Math.max(12, M)) * 0.65));
+        for (const s of [...seriesList].reverse()) {
+          const durCol = isDual ? getDurColor(s) : s.color;
+          for (let j = 0; j < s.len; j++) {
+            if (isDual) {
+              const hw = Math.max(2, barW / 2);
+              if (!Number.isNaN(s.ys[j])) {
+                const yTop = yFor(s.ys[j]);
+                const h = Math.max(2, baseY - yTop);
+                ctx.fillStyle = colorToRgba(s.color, 0.86);
+                ctx.fillRect(s.px[j] - hw - 0.5, baseY - h, hw, h);
+              }
+              if (s.ys2 && !Number.isNaN(s.ys2[j])) {
+                const yTopR = yForR(s.ys2[j]);
+                const hR = Math.max(2, baseY - yTopR);
+                ctx.fillStyle = colorToRgba(durCol, 0.34);
+                ctx.fillRect(s.px[j] + 0.5, baseY - hR, hw, hR);
+                ctx.strokeStyle = colorToRgba(durCol, 0.85);
+                ctx.lineWidth = 0.8;
+                ctx.strokeRect(s.px[j] + 0.9, baseY - hR + 0.4, Math.max(0.5, hw - 0.8), Math.max(0.5, hR - 0.8));
+              }
+            } else if (!Number.isNaN(s.ys[j])) {
+              ctx.fillStyle = colorToRgba(s.color, 0.86);
+              const x = s.px[j] - barW / 2;
+              const yTop = yFor(s.ys[j]);
+              const h = Math.max(2, baseY - yTop);
+              ctx.fillRect(x, baseY - h, barW, h);
+              if (yClipped && s.ys[j] > yMax) {
+                const ox = s.px[j];
+                const oy = padT + 4;
+                ctx.fillStyle = s.color;
+                ctx.beginPath();
+                ctx.moveTo(ox, oy - 3.5);
+                ctx.lineTo(ox + 3, oy + 2);
+                ctx.lineTo(ox - 3, oy + 2);
+                ctx.closePath();
+                ctx.fill();
+              }
+            }
+          }
+        }
+      }
+
+      // 5. Average Reference Line(s) for instantaneous metrics
+      const drawRefLine = (yPos, label, align, strokeColor, dash) => {
+        const refY = Math.round(yPos) + 0.5;
+        ctx.save();
+        ctx.beginPath();
+        ctx.setLineDash(dash);
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = 1.2;
+        ctx.moveTo(padL, refY);
+        ctx.lineTo(W - padR, refY);
+        ctx.stroke();
+        ctx.font = `600 10.5px ${cFont}`;
+        const tw = ctx.measureText(label).width;
+        const bx = align === "left" ? padL + 6 : W - padR - tw - 12;
+        const by = refY - 19 >= padT + 2 ? refY - 19 : Math.min(baseY - 18, refY + 4);
+        ctx.fillStyle = colorToRgba(cSurface, 0.9);
+        ctx.fillRect(bx, by, tw + 10, 16);
+        ctx.fillStyle = strokeColor;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, bx + 5, by + 8);
+        ctx.restore();
       };
 
-      for (const s of seriesList) {
-        if (isDual && s.ys2) {
-          const durColor = seriesList.length > 1 ? colorToRgba(s.color, 0.65) : colorToRgba(cRight, 0.78);
-          drawContiguousSegments(s.arr, s.ys2, yFor2, durColor, 1.4, true, false);
+      if (isDual) {
+        if (refAvg > 0 && hasVals1) {
+          drawRefLine(
+            yFor(refAvg),
+            tr.avgRefTtft(fmtSec(refAvg, state.lang)),
+            "left",
+            seriesList.length === 1 ? colorToRgba(leftHeaderColor, 0.82) : colorToRgba(cMuted, 0.72),
+            [5, 4]
+          );
         }
-        drawContiguousSegments(s.arr, s.ys, yFor1, s.color, 2, false, seriesList.length <= 3);
+        if (refAvgR > 0) {
+          drawRefLine(
+            yForR(refAvgR),
+            tr.avgRefDur(fmtSec(refAvgR, state.lang)),
+            "right",
+            seriesList.length === 1 ? colorToRgba(rightHeaderColor, 0.85) : colorToRgba(cMuted, 0.65),
+            [2, 3]
+          );
+        }
+      } else if (isInstant && (refAvg > 0 || metric === "cache_hit")) {
+        const refText = metric === "speed"
+          ? fmtSpeed(refAvg, "decode", state.lang)
+          : metric === "cache_hit"
+            ? `${refAvg.toFixed(1)}%`
+            : fmtSec(refAvg, state.lang);
+        drawRefLine(yFor(refAvg), tr.avgRef(refText), "right", colorToRgba(cMuted, 0.68), [5, 4]);
       }
+
       ctx.restore();
 
-      // Interactive hover (mouse + pointer/touch, scaled to actual canvas CSS width, multi-model slot support)
+      // 6. O(log N) Overlay Hover Layer (rAF throttled, bar-slot & 2D nearest-point support)
       const octx = overCanvas.getContext("2d");
       octx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      const handlePointer = (ev) => {
+      octx.clearRect(0, 0, W, H);
+
+      const drawHover = (clientX, clientY) => {
+        if (!overCanvas.isConnected) return;
         const box = overCanvas.getBoundingClientRect();
-        if (!box.width) return;
-        const mx = (ev.clientX - box.left) * (W / box.width);
-        if (mx < padL - 6 || mx > W - padR + 6) {
+        if (!box.width || !box.height) return;
+        const mx = (clientX - box.left) * (W / box.width);
+        const my = (clientY - box.top) * (H / box.height);
+        if (mx < padL - 6 || mx > W - padR + 6 || my < padT - 6 || my > baseY + 6) {
           octx.clearRect(0, 0, W, H);
           hideTooltip();
           return;
         }
-        let lo = 0;
-        let hi = M - 1;
-        while (lo < hi) {
-          const mid = (lo + hi) >> 1;
-          if (gx[mid] < mx) lo = mid + 1; else hi = mid;
-        }
-        let best = lo;
-        if (lo > 0 && Math.abs(gx[lo - 1] - mx) < Math.abs(gx[lo] - mx)) best = lo - 1;
-        const bx = gx[best];
-
-        // Collect co-located points from distinct models at the same time slot
-        const matchedPts = [pts[best]];
-        const seenModels = new Set([pts[best].mi]);
-        for (let k = best - 1; k >= 0 && Math.abs(gx[k] - bx) <= 2.5; k--) {
-          if (!seenModels.has(pts[k].mi)) {
-            seenModels.add(pts[k].mi);
-            matchedPts.push(pts[k]);
-          }
-        }
-        for (let k = best + 1; k < M && Math.abs(gx[k] - bx) <= 2.5; k++) {
-          if (!seenModels.has(pts[k].mi)) {
-            seenModels.add(pts[k].mi);
-            matchedPts.push(pts[k]);
-          }
-        }
 
         octx.clearRect(0, 0, W, H);
-        octx.strokeStyle = colorToRgba(cMuted, 0.45);
-        octx.lineWidth = 1;
-        octx.beginPath();
-        octx.moveTo(bx, padT);
-        octx.lineTo(bx, baseY);
-        octx.stroke();
 
-        const p0 = pts[best];
-        const d = new Date(p0.ts);
-        const tsStr = `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
-        const headerRight = matchedPts.length === 1 ? (dec.models[p0.mi] || "") : `${matchedPts.length} ${state.lang === "zh" ? "模型" : "models"}`;
-        let html = `<div class="tip-title"><span>${esc(tsStr)}</span><span>${esc(headerRight)}</span></div>`;
+        if (barSlots) {
+          const { slots, slotCount } = barSlots;
+          let idx = Math.floor(((mx - padL) / plotW) * slotCount);
+          if (idx < 0) idx = 0;
+          if (idx >= slotCount) idx = slotCount - 1;
+          const slot = slots[idx];
+          const cx = slot.cx;
+          octx.save();
+          octx.beginPath();
+          octx.setLineDash([3, 3]);
+          octx.strokeStyle = cMuted;
+          octx.lineWidth = 1;
+          octx.moveTo(cx, padT);
+          octx.lineTo(cx, baseY);
+          octx.stroke();
+          octx.restore();
 
-        for (const p of matchedPts) {
-          const mName = dec.models[p.mi] || "";
-          const mColor = hashColor(mName);
-          const sObj = seriesList.find((s) => s.mi === p.mi);
-          const jIdx = sObj ? sObj.arr.indexOf(p) : -1;
-          const yVal = sObj && jIdx >= 0 ? sObj.ys[jIdx] : p.v1;
-
-          if (Number.isFinite(yVal)) {
-            const py = yFor1(yVal);
-            octx.beginPath();
-            octx.arc(gx[p.idx], py, 4.5, 0, Math.PI * 2);
-            octx.fillStyle = mColor;
-            octx.fill();
-            octx.strokeStyle = cSurface;
-            octx.lineWidth = 2;
-            octx.stroke();
-          }
-          if (isDual && Number.isFinite(p.v2)) {
-            const py2 = yFor2(p.v2);
-            const durCol = seriesList.length > 1 ? mColor : cRight;
-            octx.beginPath();
-            octx.arc(gx[p.idx], py2, 4, 0, Math.PI * 2);
-            octx.fillStyle = durCol;
-            octx.fill();
-            octx.strokeStyle = cSurface;
-            octx.lineWidth = 1.6;
-            octx.stroke();
-          }
-
-          const prefixName = matchedPts.length > 1 ? `${mName} · ` : "";
-          if (metric === "ttft") {
-            if (Number.isFinite(p.v1)) {
-              html += `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${mColor}"></span>${esc(prefixName + (state.ttftMode === "dual" ? tr.ttftModes.ttft : tr.ttftModes[state.ttftMode]))}</span><span class="tip-val num">${esc(fmtSec(p.v1, state.lang))}</span></div>`;
+          const rows = [];
+          let sum = 0;
+          let totalCnt = 0;
+          seriesList.forEach((s, si) => {
+            const cell = slot.perSeries[si];
+            if (isDual) {
+              if (!cell.cnt && !cell.cnt2) return;
+              const valL = cell.cnt > 0 ? cell.sum / cell.cnt : 0;
+              const valR = cell.cnt2 > 0 ? cell.sum2 / cell.cnt2 : 0;
+              totalCnt += cell.reqCnt;
+              rows.push({ key: s.key, color: s.color, val: valR || valL, valL, valR });
+              return;
             }
-            if (isDual && Number.isFinite(p.v2)) {
-              const durCol = seriesList.length > 1 ? mColor : cRight;
-              html += `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${durCol}"></span>${esc(prefixName + tr.cols.duration)}</span><span class="tip-val num">${esc(fmtSec(p.v2, state.lang))}</span></div>`;
+            if (!cell.cnt) return;
+            const val = isInstant ? cell.sum / cell.cnt : cell.sum;
+            sum += val;
+            totalCnt += cell.reqCnt;
+            rows.push({ key: s.key, color: s.color, val });
+          });
+          rows.sort((a, b) => b.val - a.val);
+          let title = "—";
+          if (Number.isFinite(slot.tStart)) {
+            if (slot.tStart === slot.tEnd) {
+              title = formatFullTipTime(slot.tStart);
+            } else {
+              const tS = formatAxisTime(slot.tStart, rawSpanMs);
+              const tE = formatAxisTime(slot.tEnd, rawSpanMs);
+              title = tS === tE
+                ? `${formatFullTipTime(slot.tStart)} – ${formatFullTipTime(slot.tEnd)}`
+                : `${tS} – ${tE}`;
             }
-          } else if (metric === "speed") {
-            html += `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${mColor}"></span>${esc(prefixName + tr.cols.speed)}</span><span class="tip-val num">${esc(fmtSpeed(yVal, "decode", state.lang))}</span></div>`;
-          } else if (metric === "cache_hit") {
-            html += `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${mColor}"></span>${esc(prefixName + tr.cols.cacheHit)}</span><span class="tip-val num">${yVal.toFixed(1)}%</span></div>`;
-          } else if (metric === "cost") {
-            const modeTag = isCum ? tr.cumMode : (isPerCallAvg ? tr.perCallAvg : tr.perCallMode);
-            html += `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${mColor}"></span>${esc(`${prefixName}${tr.cols.cost} (${modeTag})`)}</span><span class="tip-val num">${esc(money(yVal))}</span></div>`;
-          } else if (metric === "requests") {
-            html += `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${mColor}"></span>${esc(`${prefixName}${tr.metrics.requests} (${tr.cumMode})`)}</span><span class="tip-val num">${Math.round(yVal)}</span></div>`;
-          } else {
-            const modeTag = isCum ? tr.cumMode : (isPerCallAvg ? tr.perCallAvg : tr.perCallMode);
-            html += `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${mColor}"></span>${esc(`${prefixName}${tr.metrics.tokens} (${modeTag})`)}</span><span class="tip-val num">${esc(compact(yVal))}</span></div>`;
           }
-          if (dec.bucketed && p.rc > 1) {
-            html += `<div class="tip-row"><span class="tip-name">${esc(tr.bucketCalls)}</span><span class="tip-val num">${p.rc}</span></div>`;
+          const totalTag = !isInstant && rows.length > 1
+            ? `<span class="tip-val num">${esc(formatChartMetricVal(metric, sum, state.lang))}</span>`
+            : (totalCnt ? `<span class="tip-val num">${totalCnt} ${esc(tr.tipCalls)}</span>` : "");
+          const rowsHtml = rows.length
+            ? rows
+                .map((r) => {
+                  if (isDual) {
+                    const lTxt = r.valL > 0 ? fmtSec(r.valL, state.lang) : "—";
+                    const rTxt = r.valR > 0 ? fmtSec(r.valR, state.lang) : "—";
+                    return `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${r.color}"></span>${esc(r.key)}</span><span class="tip-val num">${esc(`${lTxt} / ${rTxt}`)}</span></div>`;
+                  }
+                  return `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${r.color}"></span>${esc(r.key)}</span><span class="tip-val num">${esc(formatChartMetricVal(metric, r.val, state.lang))}</span></div>`;
+                })
+                .join("")
+            : `<div class="tip-row"><span class="tip-name">${esc(tr.emptySlot)}</span></div>`;
+          showTooltip(`<div class="tip-title"><span>${esc(title)}</span>${totalTag}</div>${rowsHtml}`, clientX, clientY);
+          return;
+        }
+
+        // Per-request O(log N) binary search directly on pixel X coordinates s.px
+        let best = null;
+        let bestScore = Infinity;
+        for (const s of seriesList) {
+          const idx = nearestSortedIndex(s.px, mx);
+          const px = s.px[idx];
+          const py1 = !Number.isNaN(s.ys[idx]) ? yFor(s.ys[idx]) : NaN;
+          const py2 = isDual && s.ys2 && !Number.isNaN(s.ys2[idx]) ? yForR(s.ys2[idx]) : NaN;
+          const dxPx = Math.abs(px - mx);
+          let dyPx = 0;
+          if (!Number.isNaN(py1) && !Number.isNaN(py2)) dyPx = Math.min(Math.abs(py1 - my), Math.abs(py2 - my));
+          else if (!Number.isNaN(py1)) dyPx = Math.abs(py1 - my);
+          else if (!Number.isNaN(py2)) dyPx = Math.abs(py2 - my);
+          const score = dxPx * 2.2 + dyPx * 0.45;
+          if (score < bestScore) {
+            bestScore = score;
+            best = { s, idx, px, py1, py2 };
           }
         }
-        showTooltip(html, ev.clientX, ev.clientY);
+        if (!best) {
+          hideTooltip();
+          return;
+        }
+
+        const { s, idx, px, py1, py2 } = best;
+        octx.save();
+        octx.beginPath();
+        octx.setLineDash([3, 3]);
+        octx.strokeStyle = cMuted;
+        octx.lineWidth = 1;
+        octx.moveTo(Math.round(px) + 0.5, padT);
+        octx.lineTo(Math.round(px) + 0.5, baseY);
+        octx.stroke();
+
+        if (isDual && !Number.isNaN(py2)) {
+          const durCol = getDurColor(s);
+          octx.beginPath();
+          octx.arc(px, py2, 7.5, 0, Math.PI * 2);
+          octx.fillStyle = colorToRgba(durCol, 0.2);
+          octx.fill();
+          octx.beginPath();
+          octx.arc(px, py2, 4.2, 0, Math.PI * 2);
+          octx.fillStyle = cSurface;
+          octx.fill();
+          octx.strokeStyle = durCol;
+          octx.lineWidth = 2.2;
+          octx.stroke();
+        }
+        if (!Number.isNaN(py1)) {
+          octx.beginPath();
+          octx.arc(px, py1, 7.5, 0, Math.PI * 2);
+          octx.fillStyle = colorToRgba(s.color, 0.22);
+          octx.fill();
+          octx.beginPath();
+          octx.arc(px, py1, 4.2, 0, Math.PI * 2);
+          octx.fillStyle = s.color;
+          octx.fill();
+          octx.strokeStyle = cSurface;
+          octx.lineWidth = 2;
+          octx.stroke();
+        }
+        octx.restore();
+
+        const timeStr = formatFullTipTime(s.xs[idx]);
+        const ptRc = s.rcs[idx] || 1;
+        let detailRows = "";
+        if (isDual) {
+          const tfMs = s.ys[idx];
+          const durMs = s.ys2 ? s.ys2[idx] : NaN;
+          const durCol = getDurColor(s);
+          const tfStr = !Number.isNaN(tfMs) && tfMs > 0 ? fmtSec(tfMs, state.lang) : "—";
+          const durStr = !Number.isNaN(durMs) && durMs > 0 ? fmtSec(durMs, state.lang) : "—";
+          const decMs = !Number.isNaN(tfMs) && !Number.isNaN(durMs) && durMs > tfMs ? durMs - tfMs : 0;
+          detailRows =
+            `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span></div>` +
+            `<div class="tip-row"><span class="tip-name">${esc(tr.cols.ttft)}</span><span class="tip-val num">${esc(tfStr)}</span></div>` +
+            `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${durCol};opacity:0.85"></span>${esc(tr.cols.duration)}</span><span class="tip-val num">${esc(durStr)}</span></div>` +
+            (decMs > 0 ? `<div class="tip-row"><span class="tip-name">${esc(tr.tipDecode)}</span><span class="tip-val num">${esc(fmtSec(decMs, state.lang))}</span></div>` : "") +
+            `<div class="tip-row"><span class="tip-name">${esc(tr.metrics.tokens)}</span><span class="tip-val num">${esc(compact(s.toks[idx]))}</span></div>`;
+        } else if (isInstant) {
+          const mainVal = metric === "speed"
+            ? fmtSpeed(s.ys[idx], "decode", state.lang)
+            : metric === "cache_hit"
+              ? `${s.ys[idx].toFixed(2)}%`
+              : fmtSec(s.ys[idx], state.lang);
+          detailRows =
+            `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val num">${esc(mainVal)}</span></div>` +
+            `<div class="tip-row"><span class="tip-name">${esc(tr.metrics.tokens)}</span><span class="tip-val num">${esc(compact(s.toks[idx]))}</span></div>`;
+        } else if (metric === "requests") {
+          detailRows =
+            `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val num">${esc(tr.tipCallIndex(Math.round(s.ys[idx])))}</span></div>` +
+            `<div class="tip-row"><span class="tip-name">${esc(tr.metrics.tokens)}</span><span class="tip-val num">${esc(compact(s.toks[idx]))}</span></div>`;
+        } else if (isCum) {
+          const cumText = formatChartMetricVal(metric, s.ys[idx], state.lang);
+          const incText = `+${formatChartMetricVal(metric, s.incs[idx], state.lang)}`;
+          detailRows =
+            `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.key)}</span><span class="tip-val num">${esc(cumText)}</span></div>` +
+            `<div class="tip-row"><span class="tip-name">${esc(tr.tipThisCall)}</span><span class="tip-val num">${esc(incText)}</span></div>`;
+        } else {
+          const modeTag = isPerCallAvg ? tr.perCallAvg : tr.perCallMode;
+          const singleText = formatChartMetricVal(metric, s.ys[idx], state.lang);
+          detailRows =
+            `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${s.color}"></span>${esc(`${s.key} (${modeTag})`)}</span><span class="tip-val num">${esc(singleText)}</span></div>`;
+        }
+        if (dec.bucketed && ptRc > 1) {
+          detailRows += `<div class="tip-row"><span class="tip-name">${esc(tr.bucketCalls)}</span><span class="tip-val num">${ptRc}</span></div>`;
+        }
+        showTooltip(`<div class="tip-title"><span>${esc(timeStr)}</span></div>${detailRows}`, clientX, clientY);
       };
-      overCanvas.onpointermove = handlePointer;
-      overCanvas.onpointerdown = handlePointer;
+
+      let hoverPendingX = 0;
+      let hoverPendingY = 0;
+      const scheduleHover = (ev) => {
+        hoverPendingX = ev.clientX;
+        hoverPendingY = ev.clientY;
+        if (hoverRafId) return;
+        hoverRafId = requestAnimationFrame(() => {
+          hoverRafId = 0;
+          drawHover(hoverPendingX, hoverPendingY);
+        });
+      };
+      overCanvas.onpointermove = scheduleHover;
+      overCanvas.onpointerdown = scheduleHover;
       overCanvas.onpointerleave = () => {
+        if (hoverRafId) {
+          cancelAnimationFrame(hoverRafId);
+          hoverRafId = 0;
+        }
         octx.clearRect(0, 0, W, H);
         hideTooltip();
       };
@@ -2091,6 +3117,10 @@
     }
 
     function render() {
+      if (hoverRafId) {
+        cancelAnimationFrame(hoverRafId);
+        hoverRafId = 0;
+      }
       hideTooltip();
       syncDocumentMeta();
       searchComposing = false;
@@ -2344,6 +3374,15 @@
         btn.addEventListener("click", () => {
           state.cacheZoom = btn.getAttribute("data-czoom") === "1";
           render();
+        });
+      });
+      mount.querySelectorAll("[data-chart-type]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const next = btn.getAttribute("data-chart-type");
+          if (next === "area" || next === "bar") {
+            state.chartType = next;
+            render();
+          }
         });
       });
 
