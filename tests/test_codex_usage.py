@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import gzip
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -762,6 +765,8 @@ try {
   const dataRes = await (await fetch(`http://127.0.0.1:${s2.port}/api/data?period=today`)).json();
   assert.equal(dataRes.sqlite.mode, "disabled");
   assert.equal(dataRes.settings.rows_per_page, 35);
+  assert.equal(typeof dataRes.zst, "object");
+  assert.equal(dataRes.zst.enabled, true);
 } finally {
   await s2.stop();
 }
@@ -919,6 +924,315 @@ console.log("FRONTEND_VM_OK");
             self.assertEqual((ROOT / "ui" / "app.js").read_bytes(), (ROOT / "static" / "app.js").read_bytes())
             self.assertEqual((ROOT / "ui" / "style.css").read_bytes(), (ROOT / "static" / "style.css").read_bytes())
             self.assertEqual((ROOT / "page" / "icon.svg").read_bytes(), (ROOT / "static" / "icon.svg").read_bytes())
+
+    def test_zst_streaming_sharded_cache_fast_path_privacy_and_bg_worker(self) -> None:
+        zstd_bin = shutil.which("zstd") or (
+            "/opt/homebrew/bin/zstd" if Path("/opt/homebrew/bin/zstd").is_file() else None
+        )
+        if not zstd_bin:
+            self.skipTest("zstd binary unavailable for test fixture generation")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex_home = root / "codex_home"
+            cache_dir = root / "cache"
+            settings_path = root / "cfg" / "settings.json"
+            sess_dir = codex_home / "sessions" / "2026" / "10" / "01"
+            sess_dir.mkdir(parents=True)
+
+            # Build realistic Codex rollout with optional "ordinal", huge >10KB response_item & item_completed
+            # carrying sentinel secrets, token_usage_record, and rate_limits.
+            t0_ms = int(datetime(2026, 10, 1, 10, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+            huge_tool_secret = "ZST_SUPER_SECRET_TOOL_OUTPUT_" + ("A" * 12000)
+            huge_cmd_secret = "ZST_SUPER_SECRET_CMD_STDOUT_" + ("B" * 12000)
+            huge_msg_secret = "ZST_SUPER_SECRET_PROMPT_" + ("C" * 10000)
+
+            lines = [
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-01T10:00:00.000Z",
+                        "ordinal": 0,
+                        "type": "session_meta",
+                        "payload": {"id": "sess-zst-001", "originator": "codex_cli_rs"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-01T10:00:00.100Z",
+                        "ordinal": 1,
+                        "type": "turn_context",
+                        "payload": {"model": "gpt-6.3-astra", "effort": "high", "service_tier": "priority"},
+                    }
+                ),
+                # Irrelevant large event skipped at byte prefilter
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-01T10:00:00.150Z",
+                        "ordinal": 2,
+                        "type": "world_state",
+                        "payload": {"blob": huge_msg_secret},
+                    }
+                ),
+                # Huge >10KB event_msg:item_completed CommandExecution (exercises fast-path regex extraction)
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-01T10:00:00.200Z",
+                        "ordinal": 3,
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "item_completed",
+                            "item": {
+                                "type": "CommandExecution",
+                                "id": "cmd_zst_001",
+                                "aggregated_output": huge_cmd_secret,
+                            },
+                            "started_at_ms": t0_ms + 100,
+                            "completed_at_ms": t0_ms + 200,
+                        },
+                    }
+                ),
+                # Reasoning item_completed at +1200ms..+2000ms
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-01T10:00:02.000Z",
+                        "ordinal": 4,
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "item_completed",
+                            "item": {
+                                "type": "Reasoning",
+                                "id": "rs_zst_001",
+                                "summary": [{"type": "summary_text", "text": "ZST_SUPER_SECRET_THINKING"}],
+                            },
+                            "started_at_ms": t0_ms + 1200,
+                            "completed_at_ms": t0_ms + 2000,
+                        },
+                    }
+                ),
+                # Huge >10KB event_msg:item_completed AgentMessage at +2200ms..+4100ms (exercises fast-path)
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-01T10:00:04.100Z",
+                        "ordinal": 5,
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "item_completed",
+                            "item": {
+                                "type": "AgentMessage",
+                                "id": "msg_zst_001",
+                                "text": huge_msg_secret,
+                            },
+                            "started_at_ms": t0_ms + 2200,
+                            "completed_at_ms": t0_ms + 4100,
+                        },
+                    }
+                ),
+                # Huge >10KB response_item message (exercises >4KB response_item fast-path)
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-01T10:00:04.120Z",
+                        "ordinal": 6,
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "id": "msg_zst_001",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": huge_msg_secret}],
+                        },
+                    }
+                ),
+                # Huge >10KB custom_tool_call_output (never deserialized)
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-01T10:00:04.150Z",
+                        "ordinal": 7,
+                        "type": "response_item",
+                        "payload": {
+                            "type": "custom_tool_call_output",
+                            "call_id": "call_zst_001",
+                            "output": huge_tool_secret,
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-01T10:00:04.200Z",
+                        "ordinal": 8,
+                        "type": "token_usage_record",
+                        "payload": {
+                            "response_id": "resp_zst_001",
+                            "model": "gpt-6.3-astra",
+                            "service_tier": "priority",
+                            "usage": {
+                                "input_tokens": 20000,
+                                "cached_input_tokens": 18000,
+                                "output_tokens": 300,
+                                "reasoning_output_tokens": 100,
+                            },
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-10-01T10:00:04.250Z",
+                        "ordinal": 9,
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "rate_limits": {
+                                "limit_id": "codex",
+                                "plan_type": "prolite",
+                                "primary": {"used_percent": 22.0, "window_minutes": 10080, "resets_at": 1893456000},
+                            },
+                        },
+                    }
+                ),
+            ]
+            raw_jsonl_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+            plain_ref = root / "plain_ref.jsonl"
+            plain_ref.write_bytes(raw_jsonl_bytes)
+
+            zst_path = sess_dir / "rollout-2026-10-01T10-00-00-sess-zst-001.jsonl.zst"
+            comp = subprocess.run(
+                [zstd_bin, "-q", "-f", "-o", str(zst_path), str(plain_ref)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(comp.returncode, 0, f"zstd compress failed: {comp.stderr}")
+            zst_stat_before = zst_path.stat()
+
+            # Corrupt .jsonl.zst file must be gracefully skipped without crashing
+            bad_zst = sess_dir / "rollout-2026-10-01T09-00-00-corrupt.jsonl.zst"
+            bad_zst.write_bytes(b"not-valid-zstd-frame-bytes-1234567890")
+            codex_files_before = sorted(str(p.relative_to(codex_home)) for p in codex_home.rglob("*"))
+
+            # 1. Parity check: .jsonl.zst fast-path streaming matches plain .jsonl
+            recs_plain, q_plain = module.parse_rollout_file(plain_ref)
+            recs_zst, q_zst = module.parse_rollout_file(zst_path)
+            self.assertEqual(len(recs_plain), 1)
+            self.assertEqual(len(recs_zst), 1)
+            self.assertEqual(recs_zst[0]["model"], "gpt-6.3-astra")
+            self.assertEqual(recs_zst[0]["service_tier"], "priority")
+            self.assertEqual(recs_zst[0]["input_total"], 20000)
+            self.assertEqual(recs_zst[0]["cache_read"], 18000)
+            self.assertEqual(recs_zst[0]["output"], 300)
+            self.assertEqual(recs_zst[0]["prev_boundary_ms"], recs_plain[0]["prev_boundary_ms"])
+            self.assertEqual(recs_zst[0]["rollout_first_item_ms"], recs_plain[0]["rollout_first_item_ms"])
+            self.assertEqual(recs_zst[0]["rollout_first_msg_ms"], recs_plain[0]["rollout_first_msg_ms"])
+            self.assertEqual(recs_zst[0]["rollout_first_item_type"], "reasoning")
+            self.assertEqual(recs_zst, recs_plain)
+            self.assertEqual(q_zst, q_plain)
+            self.assertIn("codex", q_zst)
+
+            # 2. Sharded cache + privacy + zero-damage check via CodexUsageStore
+            old_env = {
+                k: os.environ.get(k)
+                for k in ("CODEX_HOME", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_SETTINGS_PATH")
+            }
+            os.environ["CODEX_HOME"] = str(codex_home)
+            os.environ["CODEX_USAGE_CACHE_DIR"] = str(cache_dir)
+            os.environ["CODEX_USAGE_SETTINGS_PATH"] = str(settings_path)
+            try:
+                store = module.CodexUsageStore(allow_bg_zst=False)
+                st_idx = store.index_zst_now(include_archived=False, budget_sec=10.0)
+                self.assertEqual(st_idx["total_files"], 2)
+                self.assertEqual(st_idx["indexed_files"], 1)
+                self.assertEqual(st_idx["failed_files"], 1)
+                self.assertEqual(st_idx["pending_files"], 0)
+                self.assertNotEqual(st_idx["backend"], "unavailable")
+
+                # Monthly compact gzipped shard written with 0600 permissions, relative key only, ZERO secrets
+                shard_path = cache_dir / f"zst-cache-v{module.CACHE_VERSION}" / "2026-10.json.gz"
+                self.assertTrue(shard_path.is_file(), f"Missing shard {shard_path}")
+                self.assertEqual(stat.S_IMODE(shard_path.stat().st_mode), 0o600)
+                shard_txt = gzip.decompress(shard_path.read_bytes()).decode("utf-8")
+                self.assertNotIn("ZST_SUPER_SECRET", shard_txt)
+                self.assertNotIn(str(codex_home), shard_txt)
+                shard_obj = json.loads(shard_txt)
+                self.assertIn("sessions/2026/10/01/rollout-2026-10-01T10-00-00-sess-zst-001.jsonl.zst", shard_obj["files"])
+
+                # Round-trip reload from compact gzipped shard in a fresh store instance
+                store2 = module.CodexUsageStore(allow_bg_zst=False)
+                rep2 = store2.query_report(period="all")
+                self.assertEqual(rep2["totals"]["requests"], 1)
+                self.assertEqual(rep2["requests"][0]["ttft_ms"], 1000)
+                self.assertEqual(rep2["requests"][0]["tt_answer_ms"], 2000)
+                self.assertEqual(rep2["requests"][0]["duration_ms"], 3920)
+
+                # Query report returns indexed .zst record with accurate TTFT & zero secrets
+                rep = store.query_report(period="all")
+                self.assertEqual(rep["totals"]["requests"], 1)
+                self.assertEqual(rep["zst"]["indexed_files"], 1)
+                self.assertEqual(rep["requests"][0]["ttft_ms"], 1000)
+                self.assertEqual(rep["requests"][0]["tt_answer_ms"], 2000)
+                self.assertEqual(rep["requests"][0]["duration_ms"], 3920)
+                self.assertNotIn("ZST_SUPER_SECRET", json.dumps(rep))
+
+                # Disabling include_zst hides .zst records immediately without touching cache
+                module.save_ui_settings({"include_zst": False})
+                rep_off = store.query_report(period="all")
+                self.assertEqual(rep_off["totals"]["requests"], 0)
+                self.assertFalse(rep_off["zst"]["enabled"])
+
+                # Re-enabling restores instantly from disk shard
+                module.save_ui_settings({"include_zst": True})
+                rep_on = store.query_report(period="all")
+                self.assertEqual(rep_on["totals"]["requests"], 1)
+
+                # Zero-damage: CODEX_HOME untouched
+                zst_stat_after = zst_path.stat()
+                self.assertEqual(zst_stat_after.st_mtime_ns, zst_stat_before.st_mtime_ns)
+                self.assertEqual(zst_stat_after.st_size, zst_stat_before.st_size)
+                codex_files_after = sorted(str(p.relative_to(codex_home)) for p in codex_home.rglob("*"))
+                self.assertEqual(codex_files_after, codex_files_before)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            # 3. Live --worker non-blocking background indexing with fresh empty cache dir
+            bg_cache = root / "bg_cache"
+            env_w = dict(os.environ)
+            env_w["CODEX_HOME"] = str(codex_home)
+            env_w["CODEX_USAGE_CACHE_DIR"] = str(bg_cache)
+            env_w["CODEX_USAGE_SETTINGS_PATH"] = str(root / "bg_cfg" / "settings.json")
+            proc = subprocess.Popen(
+                [sys.executable, str(SCRIPT), "--worker"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env_w,
+                text=True,
+            )
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                indexed = False
+                for i in range(1, 25):
+                    proc.stdin.write(json.dumps({"id": i, "cmd": "query", "period": "all"}) + "\n")
+                    proc.stdin.flush()
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, "Worker closed unexpectedly")
+                    resp = json.loads(line)
+                    self.assertTrue(resp.get("ok"), f"Worker error: {resp}")
+                    z = resp["data"]["zst"]
+                    if z["indexed_files"] == 1 and z["pending_files"] == 0:
+                        self.assertEqual(resp["data"]["totals"]["requests"], 1)
+                        self.assertEqual(z["failed_files"], 1)
+                        indexed = True
+                        break
+                    time.sleep(0.08)
+                self.assertTrue(indexed, "Background worker did not finish indexing .jsonl.zst in time")
+            finally:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

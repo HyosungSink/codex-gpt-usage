@@ -10,7 +10,7 @@
 
 本插件无需修改 `~/.codex/config.toml`，也无需把官方订阅流量切入任何本地代理，直接通过只读解析本机 Codex 落盘的两份本地遥测文件还原毫秒级首字耗时：
 
-1. **`~/.codex/sessions/**/*.jsonl`**（纯文本追加日志）：提取 Token 用量、模型、推理档位、服务档位、`item_completed.started_at_ms` 近似首字时间以及内嵌的官方 `rate_limits` 剩余额度与重置时间；
+1. **`~/.codex/sessions/**/*.jsonl` 与 `*.jsonl.zst`**（纯文本与 Codex 自动压缩的历史 Zstandard 归档）：提取 Token 用量、模型、推理档位、服务档位、`item_completed.started_at_ms` 近似首字时间以及内嵌的官方 `rate_limits` 剩余额度与重置时间；`.jsonl.zst` 采用进程内 `libzstd` 流式解压 + 按月分片缓存 + 单后台低负载节流索引，绝不阻塞前台查询且永不写入 `~/.codex/`；
 2. **`~/.codex/logs_<N>.sqlite`**（自动识别最高编号，如 `logs_2.sqlite`，默认开启且可在设置页一键关闭为「纯文本零 SQLite 模式」）：采用 **WAL 安全只读短连接增量查询** 提取精确请求发出时刻（`endpoint="/responses"`）与首个流式输出项到达时刻，连**纯工具调用回合**（含 `custom_tool_call`、`web_search_call`、`mcp_tool_call` 等）也能精准测出毫秒级 TTFT 与真实解码速度。
 
 ---
@@ -22,7 +22,8 @@
 - **高精度双轴趋势图与柱状图**：与 Gemini 观测插件同源的 Canvas 高性能图表引擎，支持「曲线 / 柱状（按槽聚合）」切换、跨空闲时段自动断段、像素列保峰抽稀与密集态自动降噪、Fritsch-Carlson 单调平滑曲线、规整刻度（`computeNiceYAxis`）、压缩空闲断轴缝、水平均值参考线与顶部 P95 裁顶提示，一键切换「双轴 / 仅首字 / 正文首字 / 思考时长 / 仅总耗时 / 解码速度 / Token / 估算费用 / 缓存命中率（90%+ 展开）/ 请求数」；
 - **请求明细与展开诊断**：支持前端即时筛选与服务端分页、模型胶囊筛选、IME 安全中文搜索与键盘无障碍展开；点击单行可查看会话 ID、Response ID、首到达项类型、推理/正文 Token 拆分、净解码耗时与服务档位（`default` / `priority` / `fast` / `ultrafast` / `flex` / `batch`）；
 - **零外部 CLI 展示官方剩余额度**：直接读取会话中内嵌的 `rate_limits` 展示主/次窗口剩余比例、重置时间与过期状态（过期窗口自动弱化为「已重置」，不误报红）；
-- **双模式安全开关与无障碍双主题**：在「设置」页可随时切换「WAL 安全精确模式」与「纯文本零 SQLite 模式」，支持浅色 / 深色（WCAG AA 对比度 + 跟随系统实时重绘）与中英双语。
+- **高性能历史 `.jsonl.zst` 归档回溯**：自动只读流式解析 Codex 历史压缩会话（覆盖近数月完整历史），采用字节级快筛跳过数 MB 工具输出、按 `YYYY-MM` 分片持久化缓存与单线程低 CPU 后台由新到旧索引，零前台卡顿、零磁盘写放大；
+- **双模式安全开关与无障碍双主题**：在「设置」页可随时切换「WAL 安全精确模式」、「解析历史压缩归档（`*.jsonl.zst`）」与「纯文本零 SQLite 模式」，支持浅色 / 深色（WCAG AA 对比度 + 跟随系统实时重绘）与中英双语。
 
 ---
 
@@ -49,6 +50,7 @@ magpie plugin add ./codex-gpt-usage
 ```sh
 python3 scripts/codex_usage.py --period today
 python3 scripts/codex_usage.py --period 7d --json
+python3 scripts/codex_usage.py --period all --index-zst --index-zst-budget 15  # 可选：离线预热 .jsonl.zst 历史分片缓存
 ```
 
 ---

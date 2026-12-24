@@ -20,19 +20,26 @@ Security & Safety Guarantees:
 from __future__ import annotations
 
 import argparse
+import bisect
+import ctypes
+import ctypes.util
+import gzip
 import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import quote as url_quote
 
 CACHE_VERSION = 2
@@ -44,6 +51,10 @@ SQLITE_SCAN_BUDGET_SEC = 0.45
 SQLITE_SPAN_RETENTION_SEC = 14 * 86400
 SQLITE_MAX_SPANS = 30000
 MAX_WORKER_STDIN_BYTES = 65_536
+MAX_ROLLOUT_LINE_BYTES = 64 * 1024 * 1024
+ZST_DISCOVERY_TTL_SEC = 30.0
+ZST_BG_FLUSH_FILES = 32
+ZST_BG_FLUSH_SEC = 2.5
 MAX_DECODE_SPEED_TPS = 2000.0
 MIN_VALID_TS_SEC = 946_684_800  # 2000-01-01T00:00:00Z
 MAX_VALID_TS_SEC = 4_102_444_800  # 2100-01-01T00:00:00Z
@@ -57,6 +68,7 @@ DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "default_additive_mode": "cumulative",  # "cumulative" | "per_call"
     "semantic_colors": True,
     "use_logs_sqlite": True,  # WAL-safe incremental read of logs_<N>.sqlite (False = pure plaintext rollout mode)
+    "include_zst": True,  # Background streaming read-only index of historical *.jsonl.zst sessions
     "include_archived": False,  # Also scan ~/.codex/archived_sessions
     "show_quota": True,  # Show official rate_limits embedded in local rollout logs
 }
@@ -130,6 +142,17 @@ _RE_ISO_PARTS = re.compile(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2}:\d{2})(?:\.(\
 _RE_TZ_COMPACT = re.compile(r"^([+-]\d{2})(\d{2})$")
 _RE_TZ_HOUR = re.compile(r"^([+-]\d{2})$")
 _RE_ABS_PATH = re.compile(r"(?:/(?:Users|home|private|var|tmp|opt|etc)/[^\s:'\",)]+|[A-Za-z]:\\[^\s:'\",)]+)")
+_RE_ROLLOUT_MONTH = re.compile(r"(20\d{2})[-/](\d{2})")
+_RE_LINE_HEAD_B = re.compile(
+    rb'^\{\s*"timestamp"\s*:\s*"([^"]{10,48})"(?:\s*,\s*"ordinal"\s*:\s*\d+)?\s*,\s*"type"\s*:\s*"([^"]{2,40})"'
+)
+_RE_PTYPE_B = re.compile(rb'"payload"\s*:\s*\{\s*"type"\s*:\s*"([^"]{2,48})"')
+_RE_ROLE_B = re.compile(rb'"role"\s*:\s*"([^"]{1,24})"')
+_RE_ID_B = re.compile(rb'"(?:id|call_id)"\s*:\s*"([^"]{1,96})"')
+_RE_STARTED_MS_B = re.compile(rb'"started_at_ms"\s*:\s*(\d+)')
+_RE_COMPLETED_MS_B = re.compile(rb'"completed_at_ms"\s*:\s*(\d+)')
+_RE_ITEM_TYPE_B = re.compile(rb'"item"\s*:\s*\{[^{}]{0,256}"type"\s*:\s*"([^"]{1,48})"')
+_RE_ITEM_ID_B = re.compile(rb'"item"\s*:\s*\{[^{}]{0,256}"(?:id|call_id)"\s*:\s*"([^"]{1,96})"')
 
 
 def _clean_str(val: Any, max_len: int = 256) -> str:
@@ -245,8 +268,12 @@ def _should_chmod_private_dir(parent: Path) -> bool:
         tmp_resolved = Path(tempfile.gettempdir()).resolve()
         if resolved in (resolved.parent, home_resolved, tmp_resolved, Path("/tmp").resolve()):
             return False
-        return resolved.name in ("codex-gpt-usage", "cache") or (
-            resolved == _cache_dir().resolve() or resolved == _settings_path().parent.resolve()
+        return (
+            resolved.name in ("codex-gpt-usage", "cache")
+            or resolved.name.startswith("zst-cache-")
+            or resolved == _cache_dir().resolve()
+            or resolved.parent == _cache_dir().resolve()
+            or resolved == _settings_path().parent.resolve()
         )
     except OSError:
         return False
@@ -258,7 +285,9 @@ def _cleanup_stale_tmp_files(directory: Path, max_age_sec: float = 300.0) -> Non
             return
         cutoff = time.time() - max_age_sec
         for entry in os.scandir(directory):
-            if entry.is_file() and entry.name.startswith(".tmp-") and entry.name.endswith(".json"):
+            if entry.is_file() and entry.name.startswith(".tmp-") and (
+                entry.name.endswith(".json") or entry.name.endswith(".json.gz")
+            ):
                 try:
                     if entry.stat().st_mtime < cutoff:
                         os.unlink(entry.path)
@@ -309,6 +338,50 @@ def _atomic_write_json(path: Path, data: Any) -> None:
         raise
 
 
+def _atomic_write_json_gz(path: Path, data: Any) -> None:
+    """Atomically write compact gzipped JSON (level 1: ~30x smaller than verbose JSON, fast I/O, 0600)."""
+    existed_before = path.parent.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not existed_before or _should_chmod_private_dir(path.parent):
+        if _should_chmod_private_dir(path.parent):
+            try:
+                os.chmod(path.parent, 0o700)
+            except OSError:
+                pass
+    clean = _sanitize_json_obj(data)
+    raw_bytes = json.dumps(clean, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=1)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json.gz", dir=str(path.parent))
+    fh = None
+    try:
+        fh = os.fdopen(fd, "wb")
+        try:
+            os.fchmod(fh.fileno(), 0o600)
+        except (OSError, AttributeError):
+            pass
+        fh.write(gz_bytes)
+        fh.flush()
+        fh.close()
+        fh = None
+        os.replace(tmp_name, path)
+    except Exception:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        else:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def sanitize_settings(raw: dict[str, Any] | None, base: dict[str, Any] | None = None) -> dict[str, Any]:
     out = dict(DEFAULT_UI_SETTINGS if base is None else base)
     if not isinstance(raw, dict):
@@ -328,7 +401,7 @@ def sanitize_settings(raw: dict[str, Any] | None, base: dict[str, Any] | None = 
         out["default_x_scale"] = raw["default_x_scale"]
     if isinstance(raw.get("default_additive_mode"), str) and raw["default_additive_mode"] in VALID_ADDITIVE_MODES:
         out["default_additive_mode"] = raw["default_additive_mode"]
-    for bkey in ("semantic_colors", "use_logs_sqlite", "include_archived", "show_quota"):
+    for bkey in ("semantic_colors", "use_logs_sqlite", "include_zst", "include_archived", "show_quota"):
         if isinstance(raw.get(bkey), bool):
             out[bkey] = raw[bkey]
     return out
@@ -1182,17 +1255,305 @@ def _extract_safe_credits(raw: Any) -> dict[str, Any] | None:
 
 
 def _default_thread_id_from_path(path: Path) -> str:
-    m = _RE_UUID_IN_STEM.search(path.stem)
-    return m.group(1) if m else _clean_str(path.stem, 96)
+    name = path.name
+    m = _RE_UUID_IN_STEM.search(name)
+    if m:
+        return m.group(1)
+    for suf in (".jsonl.zst", ".jsonl"):
+        if name.endswith(suf):
+            name = name[: -len(suf)]
+            break
+    return _clean_str(name, 96)
 
 
-def parse_rollout_file(path: Path) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Parse one Codex rollout-*.jsonl strictly extracting metering & timing metadata (ZERO text).
+# --- Multi-backend read-only streaming Zstandard reader (zero writes to ~/.codex/) ---
+class _ZstdInBuffer(ctypes.Structure):
+    _fields_ = [("src", ctypes.c_void_p), ("size", ctypes.c_size_t), ("pos", ctypes.c_size_t)]
+
+
+class _ZstdOutBuffer(ctypes.Structure):
+    _fields_ = [("dst", ctypes.c_void_p), ("size", ctypes.c_size_t), ("pos", ctypes.c_size_t)]
+
+
+_ZSTD_BACKEND_LOCK = threading.Lock()
+_ZSTD_BACKEND_INFO: dict[str, Any] | None = None
+
+
+def _detect_zstd_backend() -> dict[str, Any]:
+    global _ZSTD_BACKEND_INFO
+    if _ZSTD_BACKEND_INFO is not None:
+        return _ZSTD_BACKEND_INFO
+    with _ZSTD_BACKEND_LOCK:
+        if _ZSTD_BACKEND_INFO is not None:
+            return _ZSTD_BACKEND_INFO
+        # 1. Python 3.14+ stdlib compression.zstd
+        try:
+            import compression.zstd as stdlib_zstd  # type: ignore[import-not-found]
+            if hasattr(stdlib_zstd, "open"):
+                _ZSTD_BACKEND_INFO = {"name": "stdlib_zstd", "mod": stdlib_zstd}
+                return _ZSTD_BACKEND_INFO
+        except Exception:
+            pass
+        # 2. Installed python zstandard package
+        try:
+            import zstandard  # type: ignore[import-not-found]
+            if hasattr(zstandard, "ZstdDecompressor"):
+                _ZSTD_BACKEND_INFO = {"name": "zstandard", "mod": zstandard}
+                return _ZSTD_BACKEND_INFO
+        except Exception:
+            pass
+        # 3. In-process ctypes libzstd streaming (zero subprocess overhead, ~200-350 MB/s)
+        candidates: list[str] = []
+        found_name = ctypes.util.find_library("zstd")
+        if found_name:
+            candidates.append(found_name)
+        candidates.extend([
+            "/opt/homebrew/lib/libzstd.dylib",
+            "/usr/local/lib/libzstd.dylib",
+            "libzstd.so.1",
+            "libzstd.so",
+        ])
+        for cand in candidates:
+            try:
+                lib = ctypes.CDLL(cand)
+                lib.ZSTD_createDStream.restype = ctypes.c_void_p
+                lib.ZSTD_freeDStream.argtypes = [ctypes.c_void_p]
+                lib.ZSTD_initDStream.argtypes = [ctypes.c_void_p]
+                lib.ZSTD_initDStream.restype = ctypes.c_size_t
+                lib.ZSTD_decompressStream.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(_ZstdOutBuffer),
+                    ctypes.POINTER(_ZstdInBuffer),
+                ]
+                lib.ZSTD_decompressStream.restype = ctypes.c_size_t
+                lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+                lib.ZSTD_isError.restype = ctypes.c_uint
+                _ZSTD_BACKEND_INFO = {"name": "libzstd", "lib": lib}
+                return _ZSTD_BACKEND_INFO
+            except OSError:
+                continue
+        # 4. System zstd CLI streaming pipe
+        for cli in (shutil.which("zstd"), "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"):
+            if cli and Path(cli).is_file():
+                _ZSTD_BACKEND_INFO = {"name": "zstd_cli", "cli": cli}
+                return _ZSTD_BACKEND_INFO
+        _ZSTD_BACKEND_INFO = {"name": "unavailable"}
+        return _ZSTD_BACKEND_INFO
+
+
+def _iter_bounded_chunks_to_lines(
+    chunks_iter: Iterator[bytes],
+    cancel_event: threading.Event | None = None,
+) -> Iterator[bytes]:
+    """Split arbitrary byte chunks on '\\n' with strict memory cap per line (prevents OOM)."""
+    carry = bytearray()
+    overflowing = False
+    overflow_head = b""
+    for data in chunks_iter:
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if not data:
+            continue
+        start = 0
+        dlen = len(data)
+        while start < dlen:
+            nl = data.find(b"\n", start)
+            if nl == -1:
+                rem = data[start:]
+                if overflowing:
+                    pass
+                elif len(carry) + len(rem) > MAX_ROLLOUT_LINE_BYTES:
+                    carry.extend(rem[: max(0, 2048 - len(carry))])
+                    overflow_head = bytes(carry[:2048])
+                    carry.clear()
+                    overflowing = True
+                else:
+                    carry.extend(rem)
+                break
+            part = data[start:nl]
+            start = nl + 1
+            if overflowing:
+                if overflow_head:
+                    yield overflow_head
+                overflow_head = b""
+                overflowing = False
+            elif carry:
+                if len(carry) + len(part) > MAX_ROLLOUT_LINE_BYTES:
+                    carry.extend(part[: max(0, 2048 - len(carry))])
+                    yield bytes(carry[:2048])
+                else:
+                    carry.extend(part)
+                    yield bytes(carry)
+                carry.clear()
+            elif part:
+                yield part
+    if overflowing and overflow_head:
+        yield overflow_head
+    elif carry:
+        yield bytes(carry)
+
+
+def _iter_zst_chunks_libzstd(
+    path: Path,
+    lib: Any,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[bytes]:
+    dstream = lib.ZSTD_createDStream()
+    if not dstream:
+        raise RuntimeError("ZSTD_createDStream failed")
+    out_size = 262_144
+    out_buf = ctypes.create_string_buffer(out_size)
+    out_addr = ctypes.addressof(out_buf)
+    try:
+        init_ret = lib.ZSTD_initDStream(dstream)
+        if lib.ZSTD_isError(init_ret):
+            raise RuntimeError("ZSTD_initDStream failed")
+        with path.open("rb") as fh:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                chunk = fh.read(131_072)
+                if not chunk:
+                    break
+                in_c = ctypes.create_string_buffer(chunk, len(chunk))
+                in_b = _ZstdInBuffer(ctypes.addressof(in_c), len(chunk), 0)
+                while in_b.pos < in_b.size:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    out_b = _ZstdOutBuffer(out_addr, out_size, 0)
+                    ret = lib.ZSTD_decompressStream(dstream, ctypes.byref(out_b), ctypes.byref(in_b))
+                    if lib.ZSTD_isError(ret):
+                        raise RuntimeError("zstd stream decode error")
+                    if out_b.pos > 0:
+                        yield out_buf.raw[: out_b.pos]
+    finally:
+        lib.ZSTD_freeDStream(dstream)
+
+
+def _iter_zst_lines(
+    path: Path,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[bytes]:
+    info = _detect_zstd_backend()
+    name = info["name"]
+    if name == "unavailable":
+        raise RuntimeError("no zstd decoder available")
+
+    if name == "libzstd":
+        yield from _iter_bounded_chunks_to_lines(_iter_zst_chunks_libzstd(path, info["lib"], cancel_event), cancel_event)
+        return
+
+    if name == "stdlib_zstd":
+        def _std_chunks() -> Iterator[bytes]:
+            with info["mod"].open(path, "rb") as zfh:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    b = zfh.read(262_144)
+                    if not b:
+                        break
+                    yield b
+        yield from _iter_bounded_chunks_to_lines(_std_chunks(), cancel_event)
+        return
+
+    if name == "zstandard":
+        def _zpkg_chunks() -> Iterator[bytes]:
+            dctx = info["mod"].ZstdDecompressor()
+            with path.open("rb") as raw_fh, dctx.stream_reader(raw_fh, read_size=131_072) as rdr:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    b = rdr.read(262_144)
+                    if not b:
+                        break
+                    yield b
+        yield from _iter_bounded_chunks_to_lines(_zpkg_chunks(), cancel_event)
+        return
+
+    # Fallback: controlled zstd -dc pipe (strictly read-only, zero temp files)
+    def _cli_chunks() -> Iterator[bytes]:
+        proc = subprocess.Popen(
+            [info["cli"], "-dc", "--", str(path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            assert proc.stdout is not None
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    proc.terminate()
+                    return
+                b = proc.stdout.read(262_144)
+                if not b:
+                    break
+                yield b
+            rc = proc.wait(timeout=5.0)
+            if rc != 0:
+                raise RuntimeError(f"zstd exited with code {rc}")
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+    yield from _iter_bounded_chunks_to_lines(_cli_chunks(), cancel_event)
+
+
+def _iter_plain_jsonl_lines(path: Path) -> Iterator[bytes]:
+    def _chunks() -> Iterator[bytes]:
+        with path.open("rb") as fh:
+            while True:
+                b = fh.read(262_144)
+                if not b:
+                    break
+                yield b
+    yield from _iter_bounded_chunks_to_lines(_chunks())
+
+
+def parse_rollout_file(
+    path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    strip_old_item_ids: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Parse one Codex rollout (*.jsonl or *.jsonl.zst) strictly extracting metering & timing metadata (ZERO text).
 
     Returns (records, quotas_by_limit_id).
-    Collects authoritative `token_usage_record` events and legacy `event_msg:token_count` fallback
-    events in separate buckets so mixed ordering or empty `response_id` can never double-count turns.
+    Uses a byte-level prefilter & header-only fast-path on huge response_item/item_completed lines so
+    multi-megabyte tool outputs and base64 images are discarded without JSON deserialization.
     """
+    is_zst = path.name.endswith(".jsonl.zst")
+    try:
+        line_iter = _iter_zst_lines(path, cancel_event) if is_zst else _iter_plain_jsonl_lines(path)
+        records, quotas = _parse_rollout_bytes_iter(line_iter, path, cancel_event=cancel_event)
+    except (OSError, RuntimeError):
+        if is_zst:
+            raise
+        return [], {}
+    if strip_old_item_ids and records:
+        cutoff_ms = int((time.time() - (SQLITE_SPAN_RETENTION_SEC + 86400)) * 1000)
+        for rec in records:
+            if _safe_int(rec.get("ts_ms"), 0) < cutoff_ms:
+                rec["item_ids"] = []
+    return records, quotas
+
+
+def _parse_rollout_bytes_iter(
+    lines_iter: Iterator[bytes],
+    path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     tur_records: list[dict[str, Any]] = []
     tc_records: list[dict[str, Any]] = []
     quotas_by_id: dict[str, dict[str, Any]] = {}
@@ -1248,7 +1609,6 @@ def parse_rollout_file(path: Path) -> tuple[list[dict[str, Any]], dict[str, dict
 
     def _on_tool_output(ms: int | None, kind: str) -> None:
         for acc in (tur_acc, tc_acc):
-            # If the turn's tool call has not yet been flushed by a usage record, defer boundary shift
             if acc["has_tool_call"] or acc["item_ids"]:
                 if ms is not None:
                     acc["pending_next_boundary_ms"] = ms
@@ -1270,278 +1630,326 @@ def parse_rollout_file(path: Path) -> tuple[list[dict[str, Any]], dict[str, dict
             acc["prev_boundary_kind"] = "prev_turn"
         _reset_turn_items(acc)
 
+    def _handle_response_item_fields(ts_ms: int | None, ptype_s: str, role: str, iid: str) -> None:
+        if ptype_s == "message":
+            if role == "user":
+                _set_boundary(ts_ms, "user_msg", clear_items=True)
+            elif role == "assistant":
+                for acc in (tur_acc, tc_acc):
+                    acc["has_message"] = True
+                    if iid:
+                        acc["item_ids"].append(iid)
+                    if ts_ms is not None:
+                        acc["last_item_done_ms"] = ts_ms
+        elif ptype_s == "reasoning":
+            for acc in (tur_acc, tc_acc):
+                if iid:
+                    acc["item_ids"].append(iid)
+                if ts_ms is not None:
+                    acc["last_item_done_ms"] = ts_ms
+        elif ptype_s.endswith("_call"):
+            for acc in (tur_acc, tc_acc):
+                acc["has_tool_call"] = True
+                if iid:
+                    acc["item_ids"].append(iid)
+                if ts_ms is not None:
+                    acc["last_item_done_ms"] = ts_ms
+        elif ptype_s.endswith("_call_output"):
+            _on_tool_output(ts_ms, ptype_s)
+
+    def _handle_item_completed_fields(
+        ts_ms: int | None,
+        itype: str,
+        iid: str,
+        s_i: int | None,
+        c_i: int | None,
+    ) -> None:
+        if itype == "UserMessage":
+            b_ms = c_i if (c_i is not None and c_i > 0) else ts_ms
+            _set_boundary(b_ms, "user_msg", clear_items=True)
+        elif itype in ("Reasoning", "AgentMessage", "Message"):
+            norm_it = "reasoning" if itype == "Reasoning" else "message"
+            for acc in (tur_acc, tc_acc):
+                if iid:
+                    acc["item_ids"].append(iid)
+                if norm_it == "message":
+                    acc["has_message"] = True
+                if s_i is not None and s_i > 0:
+                    if acc["first_item_ms"] is None or s_i < acc["first_item_ms"]:
+                        acc["first_item_ms"] = s_i
+                        acc["first_item_type"] = norm_it
+                    if norm_it == "message" and (acc["first_msg_ms"] is None or s_i < acc["first_msg_ms"]):
+                        acc["first_msg_ms"] = s_i
+                    if norm_it == "reasoning" and c_i is not None and c_i >= s_i:
+                        rkey = iid or f"{s_i}:{c_i}"
+                        if rkey not in acc["seen_reasoning_iids"]:
+                            acc["seen_reasoning_iids"].add(rkey)
+                            acc["reasoning_ms"] += (c_i - s_i)
+                if c_i is not None and c_i > 0:
+                    acc["last_item_done_ms"] = c_i
+        elif itype == "CommandExecution":
+            b_ms = c_i if (c_i is not None and c_i > 0) else ts_ms
+            if b_ms is not None:
+                _on_tool_output(b_ms, "command_execution")
+
     seen_resp_ids: set[str] = set()
     tur_step_seq = 0
     tc_step_seq = 0
     tc_prev_total_tokens = 0
     tc_prev_totals: dict[str, int] | None = None
 
-    try:
-        fh = path.open("r", encoding="utf-8", errors="replace")
-    except OSError:
-        return [], {}
+    for raw_line in lines_iter:
+        if cancel_event is not None and cancel_event.is_set():
+            return [], {}
+        raw_line = raw_line.strip()
+        if not raw_line or raw_line[0] != 123:  # ord('{') == 123
+            continue
 
-    with fh:
-        for line in fh:
-            line = line.strip()
-            if not line or line[0] != "{":
+        # Byte-level prefilter & zero-parse fast-path for huge content/tool lines
+        ln_len = len(raw_line)
+        head = raw_line[:512]
+        m_head = _RE_LINE_HEAD_B.match(head)
+        if m_head is not None:
+            ev_b = m_head.group(2)
+            if ev_b not in (b"token_usage_record", b"turn_context", b"session_meta", b"response_item", b"event_msg"):
                 continue
-            try:
-                obj = json.loads(line)
-            except (json.JSONDecodeError, ValueError):
-                continue
-            if not isinstance(obj, dict):
-                continue
+            if ev_b == b"response_item" and ln_len > 4096:
+                ts_fast = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
+                scan = raw_line[:1024]
+                mp = _RE_PTYPE_B.search(scan)
+                if mp is not None:
+                    ptype_s = mp.group(1).decode("ascii", "ignore")
+                    mr = _RE_ROLE_B.search(scan) if ptype_s == "message" else None
+                    role_s = mr.group(1).decode("ascii", "ignore").lower() if mr else ""
+                    mi = _RE_ID_B.search(scan)
+                    iid_s = _clean_str(mi.group(1).decode("utf-8", "ignore"), 96).strip() if mi else ""
+                    _handle_response_item_fields(ts_fast, ptype_s, role_s, iid_s)
+                    continue
+            elif ev_b == b"event_msg":
+                mp = _RE_PTYPE_B.search(head)
+                if mp is not None:
+                    pt_b = mp.group(1)
+                    if pt_b not in (b"item_completed", b"token_count", b"task_started"):
+                        continue
+                    if pt_b == b"item_completed" and ln_len > 8192:
+                        ts_fast = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
+                        edge = raw_line[:1024] + b" " + raw_line[-1024:]
+                        mit = _RE_ITEM_TYPE_B.search(edge)
+                        if mit is not None:
+                            itype_s = mit.group(1).decode("ascii", "ignore")
+                            mid = _RE_ITEM_ID_B.search(edge)
+                            iid_s = _clean_str(mid.group(1).decode("utf-8", "ignore"), 96).strip() if mid else ""
+                            ms_m = _RE_STARTED_MS_B.search(edge)
+                            mc_m = _RE_COMPLETED_MS_B.search(edge)
+                            s_i = int(ms_m.group(1)) if ms_m else None
+                            c_i = int(mc_m.group(1)) if mc_m else None
+                            _handle_item_completed_fields(ts_fast, itype_s, iid_s, s_i, c_i)
+                            continue
 
-            ts_ms = parse_iso_ms(obj.get("timestamp"))
-            ev_type = obj.get("type")
-            payload = obj.get("payload")
-            if not isinstance(payload, dict):
-                continue
-            ptype = payload.get("type")
+        try:
+            obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(obj, dict):
+            continue
 
-            if ev_type == "session_meta":
-                sid = _clean_str(payload.get("id") or payload.get("session_id") or "", 96).strip()
-                if sid:
-                    thread_id = sid
-                orig = _clean_str(payload.get("originator") or "", 64).strip()
-                if orig:
-                    originator = orig
-                stier = _sanitize_tier(payload.get("service_tier"))
-                if stier:
-                    cur_tier = stier
-                continue
+        ts_ms = parse_iso_ms(obj.get("timestamp"))
+        ev_type = obj.get("type")
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        ptype = payload.get("type")
 
-            if ev_type == "turn_context":
-                m = _clean_str(payload.get("model") or "", 128).strip()
-                if m:
-                    cur_model = m
-                if "effort" in payload:
-                    cur_effort = _sanitize_effort(payload.get("effort"))
-                if "service_tier" in payload:
-                    cur_tier = _sanitize_tier(payload.get("service_tier"))
-                continue
+        if ev_type == "session_meta":
+            sid = _clean_str(payload.get("id") or payload.get("session_id") or "", 96).strip()
+            if sid:
+                thread_id = sid
+            orig = _clean_str(payload.get("originator") or "", 64).strip()
+            if orig:
+                originator = orig
+            stier = _sanitize_tier(payload.get("service_tier"))
+            if stier:
+                cur_tier = stier
+            continue
 
-            if ev_type == "event_msg" and ptype == "task_started":
-                sa = _safe_float(payload.get("started_at"), -1.0)
-                if sa > 1e12:
-                    b_ms = int(round(sa))
-                elif sa > 1e9:
-                    b_ms = int(round(sa * 1000))
-                else:
-                    b_ms = ts_ms
-                _set_boundary(b_ms, "task_started", clear_items=True)
-                continue
+        if ev_type == "turn_context":
+            m = _clean_str(payload.get("model") or "", 128).strip()
+            if m:
+                cur_model = m
+            if "effort" in payload:
+                cur_effort = _sanitize_effort(payload.get("effort"))
+            if "service_tier" in payload:
+                cur_tier = _sanitize_tier(payload.get("service_tier"))
+            continue
 
-            if ev_type == "response_item":
-                ptype_s = str(ptype or "")
-                iid = _clean_str(payload.get("id") or payload.get("call_id") or "", 96).strip()
-                if ptype_s == "message":
-                    role = str(payload.get("role") or "").lower()
-                    if role == "user":
-                        _set_boundary(ts_ms, "user_msg", clear_items=True)
-                    elif role == "assistant":
-                        for acc in (tur_acc, tc_acc):
-                            acc["has_message"] = True
-                            if iid:
-                                acc["item_ids"].append(iid)
-                            if ts_ms is not None:
-                                acc["last_item_done_ms"] = ts_ms
-                elif ptype_s == "reasoning":
-                    for acc in (tur_acc, tc_acc):
-                        if iid:
-                            acc["item_ids"].append(iid)
-                        if ts_ms is not None:
-                            acc["last_item_done_ms"] = ts_ms
-                elif ptype_s.endswith("_call"):
-                    for acc in (tur_acc, tc_acc):
-                        acc["has_tool_call"] = True
-                        if iid:
-                            acc["item_ids"].append(iid)
-                        if ts_ms is not None:
-                            acc["last_item_done_ms"] = ts_ms
-                elif ptype_s.endswith("_call_output"):
-                    _on_tool_output(ts_ms, ptype_s)
-                continue
+        if ev_type == "event_msg" and ptype == "task_started":
+            sa = _safe_float(payload.get("started_at"), -1.0)
+            if sa > 1e12:
+                b_ms = int(round(sa))
+            elif sa > 1e9:
+                b_ms = int(round(sa * 1000))
+            else:
+                b_ms = ts_ms
+            _set_boundary(b_ms, "task_started", clear_items=True)
+            continue
 
-            if ev_type == "event_msg" and ptype == "item_completed":
-                item = payload.get("item")
-                if isinstance(item, dict):
-                    itype = str(item.get("type") or "")
-                    iid = _clean_str(item.get("id") or item.get("call_id") or "", 96).strip()
-                    s_i = _safe_finite_int(payload.get("started_at_ms"))
-                    c_i = _safe_finite_int(payload.get("completed_at_ms"))
-                    if itype == "UserMessage":
-                        b_ms = c_i if (c_i is not None and c_i > 0) else ts_ms
-                        _set_boundary(b_ms, "user_msg", clear_items=True)
-                    elif itype in ("Reasoning", "AgentMessage", "Message"):
-                        norm_it = "reasoning" if itype == "Reasoning" else "message"
-                        for acc in (tur_acc, tc_acc):
-                            if iid:
-                                acc["item_ids"].append(iid)
-                            if norm_it == "message":
-                                acc["has_message"] = True
-                            if s_i is not None and s_i > 0:
-                                if acc["first_item_ms"] is None or s_i < acc["first_item_ms"]:
-                                    acc["first_item_ms"] = s_i
-                                    acc["first_item_type"] = norm_it
-                                if norm_it == "message" and (acc["first_msg_ms"] is None or s_i < acc["first_msg_ms"]):
-                                    acc["first_msg_ms"] = s_i
-                                if norm_it == "reasoning" and c_i is not None and c_i >= s_i:
-                                    rkey = iid or f"{s_i}:{c_i}"
-                                    if rkey not in acc["seen_reasoning_iids"]:
-                                        acc["seen_reasoning_iids"].add(rkey)
-                                        acc["reasoning_ms"] += (c_i - s_i)
-                            if c_i is not None and c_i > 0:
-                                acc["last_item_done_ms"] = c_i
-                    elif itype == "CommandExecution":
-                        b_ms = c_i if (c_i is not None and c_i > 0) else ts_ms
-                        if b_ms is not None:
-                            _on_tool_output(b_ms, "command_execution")
-                continue
+        if ev_type == "response_item":
+            ptype_s = str(ptype or "")
+            iid = _clean_str(payload.get("id") or payload.get("call_id") or "", 96).strip()
+            role = str(payload.get("role") or "").lower()
+            _handle_response_item_fields(ts_ms, ptype_s, role, iid)
+            continue
 
-            if ev_type == "event_msg" and ptype == "token_count":
-                rl = payload.get("rate_limits")
-                if isinstance(rl, dict) and ts_ms is not None:
-                    prim = _extract_safe_quota_bucket(rl.get("primary"))
-                    sec = _extract_safe_quota_bucket(rl.get("secondary"))
-                    cred = _extract_safe_credits(rl.get("credits"))
-                    if prim is not None or sec is not None or cred is not None:
-                        lid = _clean_str(rl.get("limit_id") or "codex", 48).strip() or "codex"
-                        prev_q = quotas_by_id.get(lid)
-                        if prev_q is None or ts_ms >= _safe_int(prev_q.get("ts_ms"), 0):
-                            quotas_by_id[lid] = {
-                                "ts_ms": ts_ms,
-                                "plan_type": _clean_str(rl.get("plan_type") or "", 48).strip(),
-                                "limit_id": lid,
-                                "primary": prim,
-                                "secondary": sec,
-                                "credits": cred,
-                            }
-                # Collect legacy token_count fallback independently (only returned if 0 token_usage_record in file)
-                info = payload.get("info")
-                if isinstance(info, dict) and ts_ms is not None:
-                    tot_u = info.get("total_token_usage")
-                    last_u = info.get("last_token_usage")
-                    tot_tok = _safe_int(tot_u.get("total_tokens"), 0) if isinstance(tot_u, dict) else 0
-                    # Handle compaction/rollback where cumulative total_tokens resets downward
-                    if tot_tok > 0 and tot_tok < tc_prev_total_tokens:
-                        tc_prev_total_tokens = 0
-                        tc_prev_totals = None
+        if ev_type == "event_msg" and ptype == "item_completed":
+            item = payload.get("item")
+            if isinstance(item, dict):
+                itype = str(item.get("type") or "")
+                iid = _clean_str(item.get("id") or item.get("call_id") or "", 96).strip()
+                s_i = _safe_finite_int(payload.get("started_at_ms"))
+                c_i = _safe_finite_int(payload.get("completed_at_ms"))
+                _handle_item_completed_fields(ts_ms, itype, iid, s_i, c_i)
+            continue
 
-                    inp = cr = cw = out_t = reas_t = 0
-                    emit_tc = False
-                    if isinstance(last_u, dict) and (tot_tok == 0 or tot_tok > tc_prev_total_tokens):
-                        inp = _safe_int(last_u.get("input_tokens"), 0)
-                        cr = _safe_int(last_u.get("cached_input_tokens"), 0)
-                        cw = _safe_int(last_u.get("cache_write_input_tokens"), 0)
-                        out_t = _safe_int(last_u.get("output_tokens"), 0)
-                        reas_t = _safe_int(last_u.get("reasoning_output_tokens"), 0)
-                        if tot_tok > 0:
-                            tc_prev_total_tokens = tot_tok
-                        emit_tc = (inp > 0 or out_t > 0)
-                    elif isinstance(tot_u, dict) and tot_tok > tc_prev_total_tokens:
-                        # Fallback delta computation if last_token_usage omitted
-                        cur_tots = {
-                            "in": _safe_int(tot_u.get("input_tokens"), 0),
-                            "cr": _safe_int(tot_u.get("cached_input_tokens"), 0),
-                            "cw": _safe_int(tot_u.get("cache_write_input_tokens"), 0),
-                            "out": _safe_int(tot_u.get("output_tokens"), 0),
-                            "reas": _safe_int(tot_u.get("reasoning_output_tokens"), 0),
+        if ev_type == "event_msg" and ptype == "token_count":
+            rl = payload.get("rate_limits")
+            if isinstance(rl, dict) and ts_ms is not None:
+                prim = _extract_safe_quota_bucket(rl.get("primary"))
+                sec = _extract_safe_quota_bucket(rl.get("secondary"))
+                cred = _extract_safe_credits(rl.get("credits"))
+                if prim is not None or sec is not None or cred is not None:
+                    lid = _clean_str(rl.get("limit_id") or "codex", 48).strip() or "codex"
+                    prev_q = quotas_by_id.get(lid)
+                    if prev_q is None or ts_ms >= _safe_int(prev_q.get("ts_ms"), 0):
+                        quotas_by_id[lid] = {
+                            "ts_ms": ts_ms,
+                            "plan_type": _clean_str(rl.get("plan_type") or "", 48).strip(),
+                            "limit_id": lid,
+                            "primary": prim,
+                            "secondary": sec,
+                            "credits": cred,
                         }
-                        prev_t = tc_prev_totals or {"in": 0, "cr": 0, "cw": 0, "out": 0, "reas": 0}
-                        inp = max(0, cur_tots["in"] - prev_t["in"])
-                        cr = max(0, cur_tots["cr"] - prev_t["cr"])
-                        cw = max(0, cur_tots["cw"] - prev_t["cw"])
-                        out_t = max(0, cur_tots["out"] - prev_t["out"])
-                        reas_t = max(0, cur_tots["reas"] - prev_t["reas"])
+            # Collect legacy token_count fallback independently (only returned if 0 token_usage_record in file)
+            info = payload.get("info")
+            if isinstance(info, dict) and ts_ms is not None:
+                tot_u = info.get("total_token_usage")
+                last_u = info.get("last_token_usage")
+                tot_tok = _safe_int(tot_u.get("total_tokens"), 0) if isinstance(tot_u, dict) else 0
+                if tot_tok > 0 and tot_tok < tc_prev_total_tokens:
+                    tc_prev_total_tokens = 0
+                    tc_prev_totals = None
+
+                inp = cr = cw = out_t = reas_t = 0
+                emit_tc = False
+                if isinstance(last_u, dict) and (tot_tok == 0 or tot_tok > tc_prev_total_tokens):
+                    inp = _safe_int(last_u.get("input_tokens"), 0)
+                    cr = _safe_int(last_u.get("cached_input_tokens"), 0)
+                    cw = _safe_int(last_u.get("cache_write_input_tokens"), 0)
+                    out_t = _safe_int(last_u.get("output_tokens"), 0)
+                    reas_t = _safe_int(last_u.get("reasoning_output_tokens"), 0)
+                    if tot_tok > 0:
                         tc_prev_total_tokens = tot_tok
-                        tc_prev_totals = cur_tots
-                        emit_tc = (inp > 0 or out_t > 0)
+                    emit_tc = (inp > 0 or out_t > 0)
+                elif isinstance(tot_u, dict) and tot_tok > tc_prev_total_tokens:
+                    cur_tots = {
+                        "in": _safe_int(tot_u.get("input_tokens"), 0),
+                        "cr": _safe_int(tot_u.get("cached_input_tokens"), 0),
+                        "cw": _safe_int(tot_u.get("cache_write_input_tokens"), 0),
+                        "out": _safe_int(tot_u.get("output_tokens"), 0),
+                        "reas": _safe_int(tot_u.get("reasoning_output_tokens"), 0),
+                    }
+                    prev_t = tc_prev_totals or {"in": 0, "cr": 0, "cw": 0, "out": 0, "reas": 0}
+                    inp = max(0, cur_tots["in"] - prev_t["in"])
+                    cr = max(0, cur_tots["cr"] - prev_t["cr"])
+                    cw = max(0, cur_tots["cw"] - prev_t["cw"])
+                    out_t = max(0, cur_tots["out"] - prev_t["out"])
+                    reas_t = max(0, cur_tots["reas"] - prev_t["reas"])
+                    tc_prev_total_tokens = tot_tok
+                    tc_prev_totals = cur_tots
+                    emit_tc = (inp > 0 or out_t > 0)
 
-                    if emit_tc:
-                        tc_step_seq += 1
-                        tc_records.append(
-                            _make_raw_record(
-                                thread_id=thread_id or fallback_tid,
-                                step=tc_step_seq,
-                                ts_ms=ts_ms,
-                                response_id="",
-                                model=cur_model or "unknown",
-                                effort=cur_effort,
-                                service_tier=cur_tier,
-                                originator=originator,
-                                inp=inp,
-                                cr=cr,
-                                cw=cw,
-                                out_t=out_t,
-                                reas_t=reas_t,
-                                prev_boundary_ms=tc_acc["prev_boundary_ms"],
-                                prev_boundary_kind=tc_acc["prev_boundary_kind"],
-                                first_item_ms=tc_acc["first_item_ms"],
-                                first_item_type=tc_acc["first_item_type"],
-                                first_msg_ms=tc_acc["first_msg_ms"],
-                                reasoning_ms=tc_acc["reasoning_ms"],
-                                last_item_done_ms=tc_acc["last_item_done_ms"],
-                                has_tool_call=tc_acc["has_tool_call"],
-                                has_message=tc_acc["has_message"],
-                                item_ids=list(dict.fromkeys(tc_acc["item_ids"])),
-                            )
+                if emit_tc:
+                    tc_step_seq += 1
+                    tc_records.append(
+                        _make_raw_record(
+                            thread_id=thread_id or fallback_tid,
+                            step=tc_step_seq,
+                            ts_ms=ts_ms,
+                            response_id="",
+                            model=cur_model or "unknown",
+                            effort=cur_effort,
+                            service_tier=cur_tier,
+                            originator=originator,
+                            inp=inp,
+                            cr=cr,
+                            cw=cw,
+                            out_t=out_t,
+                            reas_t=reas_t,
+                            prev_boundary_ms=tc_acc["prev_boundary_ms"],
+                            prev_boundary_kind=tc_acc["prev_boundary_kind"],
+                            first_item_ms=tc_acc["first_item_ms"],
+                            first_item_type=tc_acc["first_item_type"],
+                            first_msg_ms=tc_acc["first_msg_ms"],
+                            reasoning_ms=tc_acc["reasoning_ms"],
+                            last_item_done_ms=tc_acc["last_item_done_ms"],
+                            has_tool_call=tc_acc["has_tool_call"],
+                            has_message=tc_acc["has_message"],
+                            item_ids=list(dict.fromkeys(tc_acc["item_ids"])),
                         )
-                        _consume_turn_end(tc_acc, ts_ms)
-                continue
-
-            if ev_type == "token_usage_record" and ts_ms is not None:
-                usage = payload.get("usage")
-                if not isinstance(usage, dict):
-                    continue
-                resp_id = _clean_str(payload.get("response_id") or "", 96).strip()
-                if resp_id and resp_id in seen_resp_ids:
-                    continue
-                if resp_id:
-                    seen_resp_ids.add(resp_id)
-                rec_tid = _clean_str(payload.get("thread_id") or payload.get("session_id") or thread_id or fallback_tid, 96).strip()
-                if rec_tid and not thread_id:
-                    thread_id = rec_tid
-                model = _clean_str(payload.get("model") or cur_model or "unknown", 128).strip()
-                rec_tier = _sanitize_tier(payload.get("service_tier")) or cur_tier
-                rec_effort = _sanitize_effort(payload.get("effort")) or cur_effort
-                inp = _safe_int(usage.get("input_tokens"), 0)
-                cr = _safe_int(usage.get("cached_input_tokens"), 0)
-                cw = _safe_int(usage.get("cache_write_input_tokens"), 0)
-                out_t = _safe_int(usage.get("output_tokens"), 0)
-                reas_t = _safe_int(usage.get("reasoning_output_tokens"), 0)
-                if inp <= 0 and out_t <= 0:
-                    continue
-                tur_step_seq += 1
-                tur_records.append(
-                    _make_raw_record(
-                        thread_id=rec_tid,
-                        step=tur_step_seq,
-                        ts_ms=ts_ms,
-                        response_id=resp_id,
-                        model=model,
-                        effort=rec_effort,
-                        service_tier=rec_tier,
-                        originator=originator,
-                        inp=inp,
-                        cr=cr,
-                        cw=cw,
-                        out_t=out_t,
-                        reas_t=reas_t,
-                        prev_boundary_ms=tur_acc["prev_boundary_ms"],
-                        prev_boundary_kind=tur_acc["prev_boundary_kind"],
-                        first_item_ms=tur_acc["first_item_ms"],
-                        first_item_type=tur_acc["first_item_type"],
-                        first_msg_ms=tur_acc["first_msg_ms"],
-                        reasoning_ms=tur_acc["reasoning_ms"],
-                        last_item_done_ms=tur_acc["last_item_done_ms"],
-                        has_tool_call=tur_acc["has_tool_call"],
-                        has_message=tur_acc["has_message"],
-                        item_ids=list(dict.fromkeys(tur_acc["item_ids"])),
                     )
+                    _consume_turn_end(tc_acc, ts_ms)
+            continue
+
+        if ev_type == "token_usage_record" and ts_ms is not None:
+            usage = payload.get("usage")
+            if not isinstance(usage, dict):
+                continue
+            resp_id = _clean_str(payload.get("response_id") or "", 96).strip()
+            if resp_id and resp_id in seen_resp_ids:
+                continue
+            if resp_id:
+                seen_resp_ids.add(resp_id)
+            rec_tid = _clean_str(payload.get("thread_id") or payload.get("session_id") or thread_id or fallback_tid, 96).strip()
+            if rec_tid and not thread_id:
+                thread_id = rec_tid
+            model = _clean_str(payload.get("model") or cur_model or "unknown", 128).strip()
+            rec_tier = _sanitize_tier(payload.get("service_tier")) or cur_tier
+            rec_effort = _sanitize_effort(payload.get("effort")) or cur_effort
+            inp = _safe_int(usage.get("input_tokens"), 0)
+            cr = _safe_int(usage.get("cached_input_tokens"), 0)
+            cw = _safe_int(usage.get("cache_write_input_tokens"), 0)
+            out_t = _safe_int(usage.get("output_tokens"), 0)
+            reas_t = _safe_int(usage.get("reasoning_output_tokens"), 0)
+            if inp <= 0 and out_t <= 0:
+                continue
+            tur_step_seq += 1
+            tur_records.append(
+                _make_raw_record(
+                    thread_id=rec_tid,
+                    step=tur_step_seq,
+                    ts_ms=ts_ms,
+                    response_id=resp_id,
+                    model=model,
+                    effort=rec_effort,
+                    service_tier=rec_tier,
+                    originator=originator,
+                    inp=inp,
+                    cr=cr,
+                    cw=cw,
+                    out_t=out_t,
+                    reas_t=reas_t,
+                    prev_boundary_ms=tur_acc["prev_boundary_ms"],
+                    prev_boundary_kind=tur_acc["prev_boundary_kind"],
+                    first_item_ms=tur_acc["first_item_ms"],
+                    first_item_type=tur_acc["first_item_type"],
+                    first_msg_ms=tur_acc["first_msg_ms"],
+                    reasoning_ms=tur_acc["reasoning_ms"],
+                    last_item_done_ms=tur_acc["last_item_done_ms"],
+                    has_tool_call=tur_acc["has_tool_call"],
+                    has_message=tur_acc["has_message"],
+                    item_ids=list(dict.fromkeys(tur_acc["item_ids"])),
                 )
-                _consume_turn_end(tur_acc, ts_ms)
+            )
+            _consume_turn_end(tur_acc, ts_ms)
 
     return (tur_records if tur_records else tc_records), quotas_by_id
 
@@ -1796,17 +2204,446 @@ def _is_valid_cached_raw_record(rec: Any) -> bool:
     )
 
 
-class CodexUsageStore:
-    """Incremental file-cached read-only store for Codex sessions + WAL-safe logs_<N>.sqlite."""
+def _zst_shard_month(rel_key: str) -> str:
+    m = _RE_ROLLOUT_MONTH.search(rel_key)
+    return f"{m.group(1)}-{m.group(2)}" if m else "other"
 
-    def __init__(self) -> None:
+
+def _pack_raw_records(recs: list[dict[str, Any]]) -> list[list[Any]]:
+    """Pack raw rollout record dicts into compact lossless positional rows (no repeated keys)."""
+    return [
+        [
+            r.get("thread_id", ""),
+            r.get("step", 0),
+            r.get("ts_ms", 0),
+            r.get("response_id", ""),
+            r.get("raw_model", ""),
+            r.get("model", "unknown"),
+            r.get("effort", ""),
+            r.get("service_tier", ""),
+            r.get("originator", "Codex"),
+            r.get("input_total", 0),
+            r.get("cache_read", 0),
+            r.get("cache_write", 0),
+            r.get("output", 0),
+            r.get("reasoning_tokens", 0),
+            r.get("prev_boundary_ms"),
+            r.get("prev_boundary_kind", ""),
+            r.get("rollout_first_item_ms"),
+            r.get("rollout_first_item_type", ""),
+            r.get("rollout_first_msg_ms"),
+            r.get("rollout_reasoning_ms", 0),
+            r.get("rollout_last_item_done_ms"),
+            (1 if r.get("has_tool_call") else 0) | (2 if r.get("has_message") else 0),
+            r.get("item_ids") or [],
+        ]
+        for r in recs
+    ]
+
+
+def _unpack_raw_records(rows: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(rows, list):
+        return None
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 23:
+            return None
+        ts_ms, model, inp, out_t = row[2], row[5], row[9], row[12]
+        if not (isinstance(ts_ms, int) and isinstance(model, str) and isinstance(inp, int) and isinstance(out_t, int)):
+            return None
+        flags = row[21] if isinstance(row[21], int) else 0
+        iids = row[22] if isinstance(row[22], list) else []
+        out.append(
+            {
+                "thread_id": row[0],
+                "step": row[1],
+                "ts_ms": ts_ms,
+                "response_id": row[3],
+                "raw_model": row[4],
+                "model": model,
+                "effort": row[6],
+                "service_tier": row[7],
+                "originator": row[8],
+                "input_total": inp,
+                "cache_read": row[10],
+                "cache_write": row[11],
+                "output": out_t,
+                "reasoning_tokens": row[13],
+                "prev_boundary_ms": row[14],
+                "prev_boundary_kind": row[15],
+                "rollout_first_item_ms": row[16],
+                "rollout_first_item_type": row[17],
+                "rollout_first_msg_ms": row[18],
+                "rollout_reasoning_ms": row[19],
+                "rollout_last_item_done_ms": row[20],
+                "has_tool_call": bool(flags & 1),
+                "has_message": bool(flags & 2),
+                "item_ids": iids,
+            }
+        )
+    return out
+
+
+class ZstRolloutCache:
+    """Monthly-sharded, non-blocking, low-impact background cache for compressed *.jsonl.zst sessions.
+
+    Zero-damage guarantees:
+    - Strictly read-only on ~/.codex/; never creates or modifies files inside ~/.codex/.
+    - Never blocks foreground queries; returns already-indexed shards immediately while a single
+      cooperatively-paced daemon thread incrementally indexes uncached .jsonl.zst newest-first.
+    - Persists only dirty YYYY-MM shards atomically (0600), so each historical .zst is decoded once.
+    """
+
+    def __init__(self, *, allow_background: bool = False) -> None:
+        self._shard_dir = _cache_dir() / f"zst-cache-v{CACHE_VERSION}"
+        self._allow_bg = allow_background
+        self._lock = threading.RLock()
+        self._loaded_disk = False
+        self._entries: dict[str, dict[str, Any]] = {}  # rel_key -> {"sig", "month", "max_ts", "records", "quotas"}
+        self._failed_sigs: dict[str, str] = {}
+        self._zst_gen = 0
+        self._disc_key: tuple[str, bool] | None = None
+        self._disc_ts = 0.0
+        self._disc_files: list[tuple[str, Path, str]] = []  # (rel_key, path, sig)
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._bg_thread: threading.Thread | None = None
+        self._bg_running = False
+        self._bg_pending_count = 0
+        self._bg_target: tuple[Path, bool] | None = None
+        self._enabled = True
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        t = self._bg_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=0.8)
+
+    def _load_disk_shards(self) -> None:
+        with self._lock:
+            if self._loaded_disk:
+                return
+            self._loaded_disk = True
+        _cleanup_stale_tmp_files(self._shard_dir)
+        loaded: dict[str, dict[str, Any]] = {}
+        if self._shard_dir.is_dir():
+            try:
+                shard_paths = sorted(
+                    p
+                    for p in self._shard_dir.iterdir()
+                    if p.is_file()
+                    and not p.name.startswith(".tmp-")
+                    and p.name.endswith(".json.gz")
+                )
+            except OSError:
+                shard_paths = []
+            for sp in shard_paths:
+                try:
+                    raw = json.loads(gzip.decompress(sp.read_bytes()).decode("utf-8"))
+                    if not isinstance(raw, dict) or raw.get("version") != CACHE_VERSION or not isinstance(raw.get("files"), dict):
+                        continue
+                    month = _clean_str(raw.get("month") or sp.name[:-8], 16)
+                    for k, ent in raw["files"].items():
+                        if not isinstance(k, str) or not isinstance(ent, dict):
+                            continue
+                        sig = ent.get("sig")
+                        if not isinstance(sig, str):
+                            continue
+                        if "r" in ent:
+                            recs = _unpack_raw_records(ent.get("r"))
+                            if recs is None:
+                                continue
+                        else:
+                            recs = ent.get("records")
+                            if not isinstance(recs, list) or not all(_is_valid_cached_raw_record(r) for r in recs):
+                                continue
+                        quotas = ent.get("quotas")
+                        if not isinstance(quotas, dict):
+                            quotas = {}
+                        max_ts = max((_safe_int(r.get("ts_ms"), 0) for r in recs), default=0)
+                        loaded[k] = {
+                            "sig": sig,
+                            "month": month or _zst_shard_month(k),
+                            "max_ts": max_ts,
+                            "records": recs,
+                            "quotas": quotas,
+                        }
+                except (OSError, EOFError, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError):
+                    continue
+        with self._lock:
+            if loaded:
+                self._entries.update(loaded)
+                self._zst_gen += 1
+
+    def _save_dirty_months(self, months: set[str]) -> None:
+        if not months:
+            return
+        for month in sorted(months):
+            with self._lock:
+                shard_files = {
+                    k: {"sig": ent["sig"], "r": _pack_raw_records(ent["records"]), "quotas": ent["quotas"]}
+                    for k, ent in self._entries.items()
+                    if ent.get("month") == month
+                }
+            shard_path = self._shard_dir / f"{month}.json.gz"
+            legacy_path = self._shard_dir / f"{month}.json"
+            try:
+                if shard_files:
+                    _atomic_write_json_gz(shard_path, {"version": CACHE_VERSION, "month": month, "files": shard_files})
+                    if legacy_path.is_file():
+                        try:
+                            legacy_path.unlink()
+                        except OSError:
+                            pass
+                elif shard_path.is_file():
+                    shard_path.unlink()
+            except (OSError, ValueError, TypeError):
+                pass
+
+    def _discover_zst(self, codex_home: Path, include_archived: bool, *, force: bool = False) -> list[tuple[str, Path, str]]:
+        now = time.monotonic()
+        dkey = (str(codex_home), bool(include_archived))
+        with self._lock:
+            if not force and self._disc_key == dkey and (now - self._disc_ts) < ZST_DISCOVERY_TTL_SEC:
+                return list(self._disc_files)
+        ordered_roots = [codex_home / "sessions"]
+        if include_archived:
+            ordered_roots.append(codex_home / "archived_sessions")
+        discovered: list[tuple[str, Path, str]] = []
+        for root in ordered_roots:
+            if not root.is_dir():
+                continue
+            bucket: list[Path] = []
+            try:
+                for p in root.rglob("*.jsonl.zst"):
+                    if p.is_file():
+                        bucket.append(p)
+            except OSError:
+                continue
+            # Newest-first by path/filename so recent months (Dec -> Nov -> Oct -> Sep) index first!
+            bucket.sort(key=lambda p: p.name, reverse=True)
+            for p in bucket:
+                try:
+                    st = p.stat()
+                    sig = f"{st.st_size}:{st.st_mtime_ns}"
+                except OSError:
+                    continue
+                discovered.append((_relative_cache_key(p, codex_home), p, sig))
+        with self._lock:
+            self._disc_key = dkey
+            self._disc_ts = now
+            self._disc_files = discovered
+        return list(discovered)
+
+    def _ensure_bg_thread(self, codex_home: Path, include_archived: bool) -> None:
+        if not self._allow_bg or self._stop_event.is_set():
+            return
+        with self._lock:
+            self._bg_target = (codex_home, include_archived)
+            if self._bg_thread is None or not self._bg_thread.is_alive():
+                t = threading.Thread(target=self._bg_loop, name="codex-zst-indexer", daemon=True)
+                self._bg_thread = t
+                t.start()
+            self._wake_event.set()
+
+    def _bg_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._wake_event.wait(timeout=15.0)
+            self._wake_event.clear()
+            if self._stop_event.is_set():
+                return
+            with self._lock:
+                target = self._bg_target
+            if target is None:
+                continue
+            codex_home, include_archived = target
+            self.index_pending_sync(codex_home, include_archived, budget_sec=None, cooperative=True)
+
+    def index_pending_sync(
+        self,
+        codex_home: Path,
+        include_archived: bool,
+        *,
+        budget_sec: float | None = None,
+        cooperative: bool = False,
+    ) -> dict[str, Any]:
+        """Incrementally decode uncached .jsonl.zst files newest-first and flush dirty monthly shards."""
+        self._load_disk_shards()
+        backend = _detect_zstd_backend()["name"]
+        if backend == "unavailable":
+            return self.get_status(codex_home, include_archived, enabled=True)
+
+        discovered = self._discover_zst(codex_home, include_archived, force=not cooperative)
+        with self._lock:
+            pending = [
+                (k, p, sig)
+                for (k, p, sig) in discovered
+                if (k not in self._entries or self._entries[k].get("sig") != sig)
+                and self._failed_sigs.get(k) != sig
+            ]
+            self._bg_running = bool(pending)
+            self._bg_pending_count = len(pending)
+
+        if not pending:
+            return self.get_status(codex_home, include_archived, enabled=True)
+
+        t_start = time.monotonic()
+        dirty_months: set[str] = set()
+        batch_count = 0
+        last_flush = t_start
+        remaining = len(pending)
+
+        try:
+            for rel_key, path, sig in pending:
+                if self._stop_event.is_set():
+                    break
+                if cooperative:
+                    with self._lock:
+                        if not self._enabled:
+                            break
+                if budget_sec is not None and (time.monotonic() - t_start) >= budget_sec:
+                    break
+                ft0 = time.monotonic()
+                try:
+                    recs, qmap = parse_rollout_file(
+                        path,
+                        cancel_event=self._stop_event if cooperative else None,
+                        strip_old_item_ids=True,
+                    )
+                except Exception:
+                    with self._lock:
+                        self._failed_sigs[rel_key] = sig
+                    remaining = max(0, remaining - 1)
+                    with self._lock:
+                        self._bg_pending_count = remaining
+                    continue
+                if self._stop_event.is_set():
+                    break
+
+                month = _zst_shard_month(rel_key)
+                max_ts = max((_safe_int(r.get("ts_ms"), 0) for r in recs), default=0)
+                with self._lock:
+                    self._entries[rel_key] = {
+                        "sig": sig,
+                        "month": month,
+                        "max_ts": max_ts,
+                        "records": recs,
+                        "quotas": qmap,
+                    }
+                    self._failed_sigs.pop(rel_key, None)
+                    self._zst_gen += 1
+                    remaining = max(0, remaining - 1)
+                    self._bg_pending_count = remaining
+                dirty_months.add(month)
+                batch_count += 1
+
+                now = time.monotonic()
+                if batch_count >= ZST_BG_FLUSH_FILES or (now - last_flush) >= ZST_BG_FLUSH_SEC:
+                    self._save_dirty_months(dirty_months)
+                    dirty_months.clear()
+                    batch_count = 0
+                    last_flush = now
+
+                if cooperative:
+                    # Gentle cooperative pacing (~15-20% yield) so Codex & UI stay zero-lag
+                    file_dt = max(0.0, time.monotonic() - ft0)
+                    pause = min(0.08, max(0.005, file_dt * 0.20))
+                    if self._stop_event.wait(timeout=pause):
+                        break
+        finally:
+            if dirty_months:
+                self._save_dirty_months(dirty_months)
+            with self._lock:
+                self._bg_running = False
+                self._bg_pending_count = 0
+
+        return self.get_status(codex_home, include_archived, enabled=True)
+
+    def get_snapshot(
+        self,
+        codex_home: Path,
+        include_archived: bool,
+        *,
+        enabled: bool,
+    ) -> tuple[list[tuple[str, dict[str, Any]]], int, dict[str, Any]]:
+        """Non-blocking snapshot of all currently cached .zst entries + status (nudges bg thread if needed)."""
+        if not enabled:
+            with self._lock:
+                self._enabled = False
+            return [], 0, {
+                "enabled": False,
+                "backend": "disabled",
+                "total_files": 0,
+                "indexed_files": 0,
+                "pending_files": 0,
+                "indexing": False,
+                "failed_files": 0,
+            }
+        with self._lock:
+            self._enabled = True
+        self._load_disk_shards()
+        backend = _detect_zstd_backend()["name"]
+        discovered = self._discover_zst(codex_home, include_archived)
+        active_keys = {k for (k, _p, _s) in discovered}
+
+        indexed_entries: list[tuple[str, dict[str, Any]]] = []
+        pending_cnt = 0
+        failed_cnt = 0
+        with self._lock:
+            for k, _p, sig in discovered:
+                ent = self._entries.get(k)
+                if ent is not None and ent.get("sig") == sig:
+                    indexed_entries.append((k, ent))
+                elif self._failed_sigs.get(k) == sig:
+                    failed_cnt += 1
+                else:
+                    pending_cnt += 1
+            zgen = self._zst_gen
+            is_running = self._bg_running
+
+        if pending_cnt > 0 and backend != "unavailable" and self._allow_bg:
+            self._ensure_bg_thread(codex_home, include_archived)
+            is_running = True
+
+        status = {
+            "enabled": True,
+            "backend": backend,
+            "total_files": len(discovered),
+            "indexed_files": len(indexed_entries),
+            "pending_files": pending_cnt,
+            "indexing": bool(is_running and pending_cnt > 0 and backend != "unavailable"),
+            "failed_files": failed_cnt,
+        }
+        return indexed_entries, zgen, status
+
+    def get_status(self, codex_home: Path, include_archived: bool, *, enabled: bool) -> dict[str, Any]:
+        _entries, _gen, status = self.get_snapshot(codex_home, include_archived, enabled=enabled)
+        return status
+
+
+class CodexUsageStore:
+    """Incremental file-cached read-only store for Codex sessions (.jsonl + .jsonl.zst) + WAL-safe logs_<N>.sqlite."""
+
+    def __init__(self, *, allow_bg_zst: bool = False) -> None:
         self._file_cache_path = _cache_dir() / f"rollout-cache-v{CACHE_VERSION}.json"
         self._file_entries: dict[str, dict[str, Any]] = {}
         self._loaded_disk = False
         self._cache_gen = 0
+        self._hist_key: tuple[Any, ...] | None = None
+        self._hist_enriched: list[dict[str, Any]] = []
+        self._hist_file_cache: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+        self._hist_file_tz: str = ""
         self._enriched_key: tuple[Any, ...] | None = None
-        self._enriched_cache: tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any]] | None = None
+        self._enriched_cache: tuple[list[dict[str, Any]], list[int], dict[str, dict[str, Any]], dict[str, Any]] | None = None
         self._sqlite_store = SqliteTimingStore()
+        self._zst_cache = ZstRolloutCache(allow_background=allow_bg_zst)
+
+    def stop(self) -> None:
+        self._zst_cache.stop()
+
+    def index_zst_now(self, *, include_archived: bool = False, budget_sec: float | None = None) -> dict[str, Any]:
+        return self._zst_cache.index_pending_sync(_codex_home(), include_archived, budget_sec=budget_sec, cooperative=False)
 
     def _load_disk_cache(self) -> None:
         if self._loaded_disk:
@@ -1864,17 +2701,18 @@ class CodexUsageStore:
             found.extend(bucket)
         return found
 
-    def load(self, settings: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, Any]]:
+    def load(self, settings: dict[str, Any]) -> tuple[list[dict[str, Any]], list[int], dict[str, Any] | None, dict[str, Any]]:
         self._load_disk_cache()
         codex_home = _codex_home()
         use_sqlite = bool(settings.get("use_logs_sqlite", True))
+        include_zst = bool(settings.get("include_zst", True))
         include_archived = bool(settings.get("include_archived", False))
         tz_sig = _current_tz_sig()
 
         files = self._discover_rollout_files(codex_home, include_archived)
         active_keys: set[str] = set()
         dirty = False
-        raw_records: list[dict[str, Any]] = []
+        plain_raws: list[dict[str, Any]] = []
         merged_quotas: dict[str, dict[str, Any]] = {}
 
         for p in files:
@@ -1893,7 +2731,7 @@ class CodexUsageStore:
                 recs, qmap = parse_rollout_file(p)
                 self._file_entries[key] = {"sig": sig, "records": recs, "quotas": qmap}
                 dirty = True
-            raw_records.extend(recs)
+            plain_raws.extend(recs)
             if isinstance(qmap, dict):
                 for lid, qv in qmap.items():
                     if not isinstance(qv, dict):
@@ -1916,6 +2754,20 @@ class CodexUsageStore:
             self._cache_gen += 1
             self._save_disk_cache()
 
+        # Non-blocking snapshot of compressed *.jsonl.zst sessions (background thread handles uncached files)
+        zst_entries, zst_gen, zst_status = self._zst_cache.get_snapshot(
+            codex_home, include_archived, enabled=include_zst
+        )
+        for _zk, ent in zst_entries:
+            qmap = ent.get("quotas")
+            if isinstance(qmap, dict):
+                for lid, qv in qmap.items():
+                    if not isinstance(qv, dict):
+                        continue
+                    prev_q = merged_quotas.get(lid)
+                    if prev_q is None or _safe_int(qv.get("ts_ms"), 0) > _safe_int(prev_q.get("ts_ms"), 0):
+                        merged_quotas[lid] = qv
+
         sqlite_status = (
             self._sqlite_store.sync_incremental(codex_home)
             if use_sqlite
@@ -1927,11 +2779,14 @@ class CodexUsageStore:
         if latest_quota is None and merged_quotas:
             latest_quota = max(merged_quotas.values(), key=lambda x: _safe_int(x.get("ts_ms"), 0))
 
+        total_files_count = len(files) + zst_status["indexed_files"]
         memo_key = (
             self._cache_gen,
+            zst_gen,
             str(codex_home),
+            include_zst,
             include_archived,
-            len(files),
+            total_files_count,
             use_sqlite,
             sqlite_status.get("mode"),
             sqlite_status.get("last_id"),
@@ -1939,14 +2794,56 @@ class CodexUsageStore:
             tz_sig,
         )
         if self._enriched_key == memo_key and self._enriched_cache is not None:
-            cached_recs, _cached_qmap, cached_meta = self._enriched_cache
-            return cached_recs, latest_quota, {**cached_meta, "sqlite": sqlite_status}
+            cached_recs, cached_ts, _cached_qmap, cached_meta = self._enriched_cache
+            return cached_recs, cached_ts, latest_quota, {**cached_meta, "sqlite": sqlite_status, "zst": zst_status}
 
-        # Deduplicate across files (by response_id when present, else deterministic content-free fingerprint)
-        unique_raws: list[dict[str, Any]] = []
+        # Split + per-file incremental enrichment: immutable historical .zst files (>15d) are enriched ONCE per file!
+        if self._hist_file_tz != tz_sig:
+            self._hist_file_cache.clear()
+            self._hist_file_tz = tz_sig
+        sq_cutoff_ms = int((time.time() - (SQLITE_SPAN_RETENTION_SEC + 86400)) * 1000)
+        hist_key = (zst_gen, str(codex_home), include_zst, include_archived, tz_sig)
+        recent_zst_raws: list[dict[str, Any]] = []
+        if self._hist_key != hist_key:
+            hist_rids: set[str] = set()
+            hist_fps: set[tuple[str, int, int, int]] = set()
+            hist_list: list[dict[str, Any]] = []
+            for zk, ent in zst_entries:
+                if _safe_int(ent.get("max_ts"), 0) < sq_cutoff_ms:
+                    zsig = str(ent.get("sig") or "")
+                    cached_hf = self._hist_file_cache.get(zk)
+                    if cached_hf is not None and cached_hf[0] == zsig:
+                        file_enriched = cached_hf[1]
+                    else:
+                        file_enriched = [enrich_record(raw, None) for raw in (ent.get("records") or [])]
+                        self._hist_file_cache[zk] = (zsig, file_enriched)
+                    for rec in file_enriched:
+                        rid = rec["response_id"]
+                        if rid:
+                            if rid in hist_rids:
+                                continue
+                            hist_rids.add(rid)
+                        else:
+                            fp = (rec["session_id"], rec["ts_ms"], rec["input_total"], rec["output"])
+                            if fp in hist_fps:
+                                continue
+                            hist_fps.add(fp)
+                        hist_list.append(rec)
+                else:
+                    recent_zst_raws.extend(ent.get("records") or [])
+            hist_list.sort(key=lambda r: (r["ts_ms"], r["step"]))
+            self._hist_key = hist_key
+            self._hist_enriched = hist_list
+        else:
+            for _zk, ent in zst_entries:
+                if _safe_int(ent.get("max_ts"), 0) >= sq_cutoff_ms:
+                    recent_zst_raws.extend(ent.get("records") or [])
+
+        # Deduplicate recent/active records (active .jsonl prioritized ahead of recent .zst)
+        unique_recent: list[dict[str, Any]] = []
         seen_rids: set[str] = set()
         seen_fps: set[tuple[str, int, int, int]] = set()
-        for raw in raw_records:
+        for raw in (*plain_raws, *recent_zst_raws):
             rid = str(raw.get("response_id") or "")
             if rid:
                 if rid in seen_rids:
@@ -1962,14 +2859,13 @@ class CodexUsageStore:
                 if fp in seen_fps:
                     continue
                 seen_fps.add(fp)
-            unique_raws.append(raw)
+            unique_recent.append(raw)
 
-        # Two-pass SQLite span join with exclusive span consumption so nearby turns never collide
-        matched_spans: list[dict[str, Any] | None] = [None] * len(unique_raws)
+        # Two-pass SQLite span join strictly on recent/active turns (O(recent), never touches 100k old history!)
+        matched_spans: list[dict[str, Any] | None] = [None] * len(unique_recent)
         consumed_spans: set[int] = set()
-        if use_sqlite and sqlite_status.get("mode") != "missing":
-            # Pass 1: exact item_id / active item_id / response_id matches
-            for idx, raw in enumerate(unique_raws):
+        if use_sqlite and sqlite_status.get("mode") != "missing" and unique_recent:
+            for idx, raw in enumerate(unique_recent):
                 sp, sid = self._sqlite_store.lookup_with_id(
                     item_ids=raw.get("item_ids") or [],
                     response_id=str(raw.get("response_id") or ""),
@@ -1982,8 +2878,7 @@ class CodexUsageStore:
                     matched_spans[idx] = sp
                     if sid is not None:
                         consumed_spans.add(sid)
-            # Pass 2: timestamp fallback (±3.5s) strictly among unconsumed spans
-            for idx, raw in enumerate(unique_raws):
+            for idx, raw in enumerate(unique_recent):
                 if matched_spans[idx] is not None:
                     continue
                 sp, sid = self._sqlite_store.lookup_with_id(
@@ -1999,16 +2894,36 @@ class CodexUsageStore:
                     if sid is not None:
                         consumed_spans.add(sid)
 
-        deduped = [enrich_record(raw, matched_spans[i]) for i, raw in enumerate(unique_raws)]
-        deduped.sort(key=lambda r: (r["ts_ms"], r["step"]))
+        recent_enriched = [enrich_record(raw, matched_spans[i]) for i, raw in enumerate(unique_recent)]
+        recent_enriched.sort(key=lambda r: (r["ts_ms"], r["step"]))
+
+        if self._hist_enriched:
+            if seen_rids or seen_fps:
+                hist_part = [
+                    r for r in self._hist_enriched
+                    if not (
+                        (r["response_id"] and r["response_id"] in seen_rids)
+                        or (not r["response_id"] and (r["session_id"], r["ts_ms"], r["input_total"], r["output"]) in seen_fps)
+                    )
+                ]
+            else:
+                hist_part = self._hist_enriched
+            deduped = hist_part + recent_enriched
+            deduped.sort(key=lambda r: (r["ts_ms"], r["step"]))
+        else:
+            deduped = recent_enriched
+
+        ts_list = [r["ts_ms"] for r in deduped]
         meta = {
-            "files": len(files),
+            "files": total_files_count,
+            "plain_files": len(files),
             "codex_home_exists": codex_home.is_dir(),
             "sqlite": sqlite_status,
+            "zst": zst_status,
         }
         self._enriched_key = memo_key
-        self._enriched_cache = (deduped, merged_quotas, meta)
-        return deduped, latest_quota, meta
+        self._enriched_cache = (deduped, ts_list, merged_quotas, meta)
+        return deduped, ts_list, latest_quota, meta
 
     def query_report(
         self,
@@ -2022,7 +2937,7 @@ class CodexUsageStore:
         offset: int = 0,
     ) -> dict[str, Any]:
         settings = load_ui_settings()
-        records, latest_quota, meta = self.load(settings)
+        records, ts_list, latest_quota, meta = self.load(settings)
 
         now_local = datetime.now().astimezone()
         today_date = now_local.date()
@@ -2074,19 +2989,15 @@ class CodexUsageStore:
             end_next = datetime(parsed_end[0], parsed_end[1], parsed_end[2]).date() + timedelta(days=1)
             end_ms_excl = _local_midnight_ms(end_next.year, end_next.month, end_next.day)
 
-        selected: list[dict[str, Any]] = []
-        for r in records:
-            tms = r["ts_ms"]
-            if cutoff_ms is not None and tms < cutoff_ms:
-                continue
-            if end_ms_excl is not None and tms >= end_ms_excl:
-                continue
-            selected.append(r)
+        # O(log N) binary-search window slicing on sorted ts_list
+        lo_idx = bisect.bisect_left(ts_list, cutoff_ms) if cutoff_ms is not None else 0
+        hi_idx = bisect.bisect_left(ts_list, end_ms_excl) if end_ms_excl is not None else len(records)
+        selected = records[lo_idx:hi_idx]
 
         totals, models_out = _aggregate_records(selected)
         model_order = [m["model"] for m in models_out]
         series = _build_series(selected, model_order)
-        heatmap = _build_heatmap(records, now_local)
+        heatmap = _build_heatmap(records, now_local, ts_list=ts_list)
         bounds = {
             "min_day": records[0]["day"] if records else "",
             "max_day": records[-1]["day"] if records else "",
@@ -2128,6 +3039,7 @@ class CodexUsageStore:
             "files": meta["files"],
             "codex_home_exists": meta["codex_home_exists"],
             "sqlite": meta["sqlite"],
+            "zst": meta["zst"],
             "data_bounds": bounds,
             "settings": settings,
             "quota": quota_out,
@@ -2411,12 +3323,23 @@ def _build_series(selected_asc: list[dict[str, Any]], model_order: list[str]) ->
     }
 
 
-def _build_heatmap(all_records: list[dict[str, Any]], now_local: datetime) -> dict[str, Any]:
-    # Align 12-week calendar cleanly to full Sunday-ending or today-ending 84 days
+def _build_heatmap(
+    all_records: list[dict[str, Any]],
+    now_local: datetime,
+    *,
+    ts_list: list[int] | None = None,
+) -> dict[str, Any]:
+    # Align 12-week calendar cleanly to today-ending 84 days, slicing via bisect when sorted ts_list is available
     end_d = now_local.date()
     start_d = end_d - timedelta(days=83)
+    start_ms = _local_midnight_ms(start_d.year, start_d.month, start_d.day)
+    if ts_list is not None and len(ts_list) == len(all_records):
+        lo = bisect.bisect_left(ts_list, start_ms)
+        window_recs = all_records[lo:]
+    else:
+        window_recs = all_records
     by_day: dict[str, dict[str, Any]] = {}
-    for r in all_records:
+    for r in window_recs:
         d = r["day"]
         cell = by_day.get(d)
         if cell is None:
@@ -2516,66 +3439,70 @@ def _write_ipc_line(obj: Any) -> bool:
 
 
 def run_worker() -> None:
-    store = CodexUsageStore()
+    store = CodexUsageStore(allow_bg_zst=True)
     stdin_buf = sys.stdin.buffer
-    while True:
-        try:
-            raw_line = stdin_buf.readline(MAX_WORKER_STDIN_BYTES + 1)
-        except OSError:
-            return
-        if not raw_line:
-            return
-        if len(raw_line) > MAX_WORKER_STDIN_BYTES and not raw_line.endswith(b"\n"):
-            # Drain remainder of oversized line so framing stays synchronized
-            while True:
-                chunk = stdin_buf.readline(MAX_WORKER_STDIN_BYTES)
-                if not chunk or chunk.endswith(b"\n"):
-                    break
-            if not _write_ipc_line({"id": None, "ok": False, "error": "request line too large"}):
+    try:
+        while True:
+            try:
+                raw_line = stdin_buf.readline(MAX_WORKER_STDIN_BYTES + 1)
+            except OSError:
                 return
-            continue
-        if not raw_line.strip():
-            continue
+            if not raw_line:
+                return
+            if len(raw_line) > MAX_WORKER_STDIN_BYTES and not raw_line.endswith(b"\n"):
+                while True:
+                    chunk = stdin_buf.readline(MAX_WORKER_STDIN_BYTES)
+                    if not chunk or chunk.endswith(b"\n"):
+                        break
+                if not _write_ipc_line({"id": None, "ok": False, "error": "request line too large"}):
+                    return
+                continue
+            if not raw_line.strip():
+                continue
 
-        req_id = None
-        try:
-            text = raw_line.decode("utf-8", errors="strict").strip()
-            req = json.loads(text)
-            if not isinstance(req, dict):
-                raise ValueError("request must be a JSON object")
-            req_id = req.get("id")
-            cmd = req.get("cmd")
-            if cmd == "query":
-                data = store.query_report(
-                    period=str(req.get("period") or "default"),
-                    start=str(req.get("start") or ""),
-                    end=str(req.get("end") or ""),
-                    model=str(req.get("model") or ""),
-                    q=str(req.get("q") or ""),
-                    limit=_safe_int(req.get("limit"), 250),
-                    offset=_safe_int(req.get("offset"), 0),
-                )
-                out = {"id": req_id, "ok": True, "data": data}
-            elif cmd == "get_settings":
-                out = {"id": req_id, "ok": True, "data": load_ui_settings()}
-            elif cmd == "save_settings":
-                raw_patch = req.get("settings")
-                if raw_patch is not None and not isinstance(raw_patch, dict):
-                    raise ValueError("invalid settings object")
-                saved = save_ui_settings(raw_patch, reset=(req.get("reset") is True))
-                out = {"id": req_id, "ok": True, "data": saved}
-            else:
-                safe_cmd = _clean_str(cmd, 32)
-                out = {"id": req_id, "ok": False, "error": f"unknown command: {safe_cmd}"}
-        except Exception as exc:
-            out = {"id": req_id, "ok": False, "error": _safe_error_text(exc)}
-        if not _write_ipc_line(out):
-            return
+            req_id = None
+            try:
+                text = raw_line.decode("utf-8", errors="strict").strip()
+                req = json.loads(text)
+                if not isinstance(req, dict):
+                    raise ValueError("request must be a JSON object")
+                req_id = req.get("id")
+                cmd = req.get("cmd")
+                if cmd == "query":
+                    data = store.query_report(
+                        period=str(req.get("period") or "default"),
+                        start=str(req.get("start") or ""),
+                        end=str(req.get("end") or ""),
+                        model=str(req.get("model") or ""),
+                        q=str(req.get("q") or ""),
+                        limit=_safe_int(req.get("limit"), 250),
+                        offset=_safe_int(req.get("offset"), 0),
+                    )
+                    out = {"id": req_id, "ok": True, "data": data}
+                elif cmd == "get_settings":
+                    out = {"id": req_id, "ok": True, "data": load_ui_settings()}
+                elif cmd == "save_settings":
+                    raw_patch = req.get("settings")
+                    if raw_patch is not None and not isinstance(raw_patch, dict):
+                        raise ValueError("invalid settings object")
+                    saved = save_ui_settings(raw_patch, reset=(req.get("reset") is True))
+                    out = {"id": req_id, "ok": True, "data": saved}
+                else:
+                    safe_cmd = _clean_str(cmd, 32)
+                    out = {"id": req_id, "ok": False, "error": f"unknown command: {safe_cmd}"}
+            except Exception as exc:
+                out = {"id": req_id, "ok": False, "error": _safe_error_text(exc)}
+            if not _write_ipc_line(out):
+                return
+    finally:
+        store.stop()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Read-only local Codex GPT telemetry engine")
     parser.add_argument("--worker", action="store_true", help="Run persistent JSON-lines stdin/stdout worker")
+    parser.add_argument("--index-zst", action="store_true", help="Synchronously index uncached historical *.jsonl.zst sessions before reporting")
+    parser.add_argument("--index-zst-budget", type=float, default=0.0, help="Optional time budget in seconds for --index-zst (0 = unlimited)")
     parser.add_argument("--period", default="default", choices=["default", "1h", "today", "7d", "30d", "all", "custom"])
     parser.add_argument("--start", default="")
     parser.add_argument("--end", default="")
@@ -2589,7 +3516,11 @@ def main() -> None:
         run_worker()
         return
 
-    store = CodexUsageStore()
+    store = CodexUsageStore(allow_bg_zst=False)
+    if args.index_zst:
+        cfg = load_ui_settings()
+        budget = args.index_zst_budget if args.index_zst_budget > 0 else None
+        store.index_zst_now(include_archived=bool(cfg.get("include_archived", False)), budget_sec=budget)
     report = store.query_report(
         period=args.period,
         start=args.start,
@@ -2603,7 +3534,13 @@ def main() -> None:
         return
 
     tot = report["totals"]
-    print(f"Codex GPT Telemetry ({report['period']}) · {report['files']} session files · SQLite={report['sqlite']['mode']}")
+    zst = report.get("zst") or {}
+    zst_note = (
+        f" · Zst={zst.get('indexed_files', 0)}/{zst.get('total_files', 0)} ({zst.get('backend', 'disabled')})"
+        if zst.get("total_files")
+        else ""
+    )
+    print(f"Codex GPT Telemetry ({report['period']}) · {report['files']} session files · SQLite={report['sqlite']['mode']}{zst_note}")
     cost_suffix = "+" if tot.get("cost_unknown") else ""
     print(
         f"Requests: {tot['requests']} | Tokens: {tot['tokens']:,} | Cache Hit: {tot['cache_hit']*100:.2f}% | "

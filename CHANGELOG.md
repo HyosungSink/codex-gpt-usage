@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.3.0] - 2026-12-24
+
+### Added & Performance
+- **高性能、无损伤 `.jsonl.zst` 历史压缩会话索引引擎（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：
+  - **多后端零依赖流式解压**：自动探测并优先选择 `Python 3.14+ compression.zstd` → `zstandard` → **进程内 `ctypes` `libzstd` 流式解压（128 KB 输入 / 256 KB 输出定长缓冲区，200–330 MB/s 且零子进程开销）** → `zstd -dc --` 只读管道回退；单行严格限制 `64 MiB` 防超长行 OOM；
+  - **字节级头部快筛与零大对象解析**：在字节流阶段即用预编译正则识别事件 `type`（兼容可选 `"ordinal"` 字段），直接跳过无关事件，并对 `>4 KB` 的 `response_item` 与 `>8 KB` 的 `item_completed` 仅从首尾边界提取时间戳/类型/ID，绝不反序列化数 MB 工具输出或 base64 图片；
+  - **按月分片紧凑压缩缓存与零阻塞后台节流索引（`ZstRolloutCache`）**：缓存采用无损位置数组 + `gzip` 按 `YYYY-MM` 分片原子写入 `~/.cache/codex-gpt-usage/zst-cache-v2/<YYYY-MM>.json.gz`（`0600` 权限，相比冗长 JSON 体积缩小 ~15–25×、仅刷脏分片无写放大）；前台查询 0ms 阻塞、立即返回已缓存历史；`--worker` 模式下单后台守护线程按**由新到旧**顺序以温和协作式节流（每文件让出 ~20% CPU，不调用进程级 `nice`）增量完成历史补全，对损坏归档记录失败签名自动跳过；
+  - **分层关联与 `O(log N)` 窗口切片**：将超出 SQLite 保留期的不可变历史 `.zst` 记录与近期活跃会话拆分富化并独立缓存（日常 `today`/`7d` 轮询无需重扫数万条历史），查询与 12 周热力图改用 `bisect.bisect_left` 二分切片；CLI 新增 `--index-zst` 与 `--index-zst-budget` 离线预热参数；
+- **前端设置开关与实时索引反馈（[`ui/app.js`](ui/app.js) / [`ui/style.css`](ui/style.css)）**：
+  - 设置页「数据源与 WAL 只读安全」新增 **「解析历史压缩归档（`*.jsonl.zst`）」** 开关（默认开启）及后端/进度实时状态胶囊；
+  - 后台增量索引期间顶栏展示轻量脉冲进度徽章，自动静默刷新临时平滑加速至 `≤3s`，索引完成后自动恢复默认间隔并在页脚展示已纳入的 `.zst` 归档数。
+
 ## [1.2.0] - 2026-12-24
 
 ### Added & Improved

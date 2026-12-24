@@ -12,6 +12,7 @@
       modePlain: "纯文本零 SQLite",
       modeRollout: "会话估算模式",
       modeFallback: "SQLite 回退纯文本",
+      zstIndexing: (done, tot) => `历史归档索引 ${done}/${tot}`,
       updatedAt: (t, ms) => `更新于 ${t}${ms != null ? ` · ${ms}ms` : ""}`,
       loading: "正在只读解析本机 Codex 会话…",
       refresh: "刷新",
@@ -171,8 +172,38 @@
           const tag = sq.mode === "immutable_ro" ? "immutable=1 纯只读（Codex 未运行）" : "WAL 短连接只读增量（读完立即关闭不占锁）";
           return { cls: "ok", txt: `已连接 · ${tag} · 已缓存 ${sq.spans_cached || 0} 笔精确计时` };
         },
+        includeZstLabel: "解析历史压缩归档（*.jsonl.zst）",
+        includeZstDesc: "只读流式解压 Codex 自动压缩的历史会话（~/.codex/sessions/**/*.jsonl.zst），单后台线程按月分片增量缓存且绝不阻塞前台查询，也不修改 ~/.codex/ 任何文件。",
+        zstStatus: (zst) => {
+          if (!zst || !zst.enabled || zst.backend === "disabled") {
+            return { cls: "", txt: "当前已关闭（仅扫描未压缩的 rollout-*.jsonl）" };
+          }
+          const bMap = {
+            stdlib_zstd: "Python zstd",
+            zstandard: "zstandard",
+            libzstd: "libzstd 进程内流式解压",
+            zstd_cli: "zstd 管道流式解压",
+          };
+          if (zst.backend === "unavailable") {
+            return { cls: "warn", txt: "未检测到 zstd 解压库（可安装 brew install zstd 或升级 Python 3.14+）" };
+          }
+          const bLbl = bMap[zst.backend] || zst.backend;
+          const tot = Number(zst.total_files || 0);
+          const done = Number(zst.indexed_files || 0);
+          const pend = Number(zst.pending_files || 0);
+          const fail = Number(zst.failed_files || 0);
+          const failTxt = fail > 0 ? ` · ${fail} 个损坏跳过` : "";
+          if (tot === 0) return { cls: "", txt: `未发现 .jsonl.zst 历史归档（${bLbl} 已就绪）` };
+          if (zst.indexing && pend > 0) {
+            return { cls: "ok", txt: `后台低负载索引中 · ${done} / ${tot} 个（${bLbl}${failTxt}）` };
+          }
+          if (pend > 0) {
+            return { cls: "", txt: `已缓存 ${done} / ${tot} 个 · 待索引 ${pend} 个（${bLbl}${failTxt}）` };
+          }
+          return { cls: "ok", txt: `已全部索引 ${done} / ${tot} 个历史归档 · 按月分片缓存（${bLbl}${failTxt}）` };
+        },
         archivedLabel: "包含已归档会话（archived_sessions）",
-        archivedDesc: "同时只读扫描 ~/.codex/archived_sessions 目录中的历史 JSONL 记录",
+        archivedDesc: "同时只读扫描 ~/.codex/archived_sessions 目录中的历史 JSONL 与 .jsonl.zst 记录",
         quotaLabel: "显示官方剩余额度",
         quotaDesc: "直接读取 rollout-*.jsonl 中内嵌的 rate_limits 剩余比例与重置倒计时（零网络请求、零外部 CLI）",
         secPrefs: "展示与刷新偏好",
@@ -203,7 +234,7 @@
         about4Title: "服务隔离与沙箱安全",
         about4Desc: "HTTP 服务仅监听 127.0.0.1，启用 Host 白名单、Origin + 每启 X-Page-Token 沙箱鉴权、单次请求 CSP Nonce 与严格 MIME 校验；缓存与配置仅存于 ~/.cache/codex-gpt-usage 与 ~/.config/codex-gpt-usage（0600 权限）。",
       },
-      footerNote: (files, sq) => {
+      footerNote: (files, sq, zst) => {
         const mode = sq?.mode || "disabled";
         const modeText = mode === "disabled"
           ? "纯文本零 SQLite 模式"
@@ -212,7 +243,13 @@
             : mode === "missing"
               ? "纯文本会话估算模式"
               : "WAL 安全只读增强";
-        return `只读解析 ${files} 个本机 Codex 会话文件 · ${modeText} · 零对话内容存储 · 费用为本地参考估算`;
+        let zstPart = "";
+        if (zst?.enabled && zst.total_files > 0) {
+          zstPart = zst.indexing && zst.pending_files > 0
+            ? `（含 ${zst.indexed_files}/${zst.total_files} 个 .zst 历史归档，后台索引中）`
+            : `（含 ${zst.indexed_files} 个 .zst 历史归档）`;
+        }
+        return `只读解析 ${files} 个本机 Codex 会话文件${zstPart} · ${modeText} · 零对话内容存储 · 费用为本地参考估算`;
       },
     },
     en: {
@@ -225,6 +262,7 @@
       modePlain: "Plaintext Only",
       modeRollout: "Rollout Estimate",
       modeFallback: "SQLite Fallback",
+      zstIndexing: (done, tot) => `Indexing archives ${done}/${tot}`,
       updatedAt: (t, ms) => `Updated ${t}${ms != null ? ` · ${ms}ms` : ""}`,
       loading: "Reading local Codex sessions…",
       refresh: "Refresh",
@@ -384,8 +422,38 @@
           const tag = sq.mode === "immutable_ro" ? "immutable=1 pread (Codex idle)" : "WAL short read-only incremental";
           return { cls: "ok", txt: `Active · ${tag} · ${sq.spans_cached || 0} exact spans cached` };
         },
+        includeZstLabel: "Index compressed history archives (*.jsonl.zst)",
+        includeZstDesc: "Streams Codex's Zstandard-compressed history (~/.codex/sessions/**/*.jsonl.zst) read-only in a single paced background thread with monthly sharded cache — zero foreground lag and zero writes inside ~/.codex/.",
+        zstStatus: (zst) => {
+          if (!zst || !zst.enabled || zst.backend === "disabled") {
+            return { cls: "", txt: "Disabled (scanning uncompressed rollout-*.jsonl only)" };
+          }
+          const bMap = {
+            stdlib_zstd: "Python zstd",
+            zstandard: "zstandard",
+            libzstd: "in-process libzstd stream",
+            zstd_cli: "zstd pipe stream",
+          };
+          if (zst.backend === "unavailable") {
+            return { cls: "warn", txt: "No zstd decoder detected (install zstd or upgrade to Python 3.14+)" };
+          }
+          const bLbl = bMap[zst.backend] || zst.backend;
+          const tot = Number(zst.total_files || 0);
+          const done = Number(zst.indexed_files || 0);
+          const pend = Number(zst.pending_files || 0);
+          const fail = Number(zst.failed_files || 0);
+          const failTxt = fail > 0 ? ` · ${fail} skipped` : "";
+          if (tot === 0) return { cls: "", txt: `No .jsonl.zst archives found (${bLbl} ready)` };
+          if (zst.indexing && pend > 0) {
+            return { cls: "ok", txt: `Background indexing · ${done} / ${tot} archives (${bLbl}${failTxt})` };
+          }
+          if (pend > 0) {
+            return { cls: "", txt: `Cached ${done} / ${tot} · ${pend} pending (${bLbl}${failTxt})` };
+          }
+          return { cls: "ok", txt: `Indexed ${done} / ${tot} archives · monthly sharded cache (${bLbl}${failTxt})` };
+        },
         archivedLabel: "Include archived sessions (archived_sessions)",
-        archivedDesc: "Also scan historical JSONL files under ~/.codex/archived_sessions",
+        archivedDesc: "Also scan historical JSONL and .jsonl.zst files under ~/.codex/archived_sessions",
         quotaLabel: "Show official quota",
         quotaDesc: "Reads rate_limits embedded inside local rollout-*.jsonl (zero network or CLI calls)",
         secPrefs: "Display & Refresh Preferences",
@@ -416,7 +484,7 @@
         about4Title: "Local Isolation & Sandbox Hardening",
         about4Desc: "Binds strictly to 127.0.0.1 with Host whitelist, Origin + per-boot X-Page-Token sandbox auth, per-request CSP nonces, and strict MIME checks; local cache/settings use 0600 permissions.",
       },
-      footerNote: (files, sq) => {
+      footerNote: (files, sq, zst) => {
         const mode = sq?.mode || "disabled";
         const modeText = mode === "disabled"
           ? "Plaintext-only mode"
@@ -425,7 +493,13 @@
             : mode === "missing"
               ? "Rollout estimate mode"
               : "WAL-safe exact mode";
-        return `Read-only from ${files} local Codex sessions · ${modeText} · Zero prompt content stored · Cost is estimated`;
+        let zstPart = "";
+        if (zst?.enabled && zst.total_files > 0) {
+          zstPart = zst.indexing && zst.pending_files > 0
+            ? ` (incl. ${zst.indexed_files}/${zst.total_files} .zst archives, indexing…)`
+            : ` (incl. ${zst.indexed_files} .zst archives)`;
+        }
+        return `Read-only from ${files} local Codex sessions${zstPart} · ${modeText} · Zero prompt content stored · Cost is estimated`;
       },
     },
   };
@@ -833,6 +907,7 @@
       default_additive_mode: "cumulative",
       semantic_colors: true,
       use_logs_sqlite: true,
+      include_zst: true,
       include_archived: false,
       show_quota: true,
     };
@@ -970,7 +1045,9 @@
         d.period, d.start_date, d.end_date, d.files, d.requests_total, d.requests_matched, d.requests_offset,
         d.requests_filter?.model, d.requests_filter?.q,
         tot.requests, tot.tokens, tot.avg_ttft_ms, tot.avg_speed, tot.cost,
-        d.sqlite?.mode, d.sqlite?.last_id, d.sqlite?.last_error, d.quota?.updated_ms, d.settings,
+        d.sqlite?.mode, d.sqlite?.last_id, d.sqlite?.last_error,
+        d.zst?.enabled, d.zst?.backend, d.zst?.indexed_files, d.zst?.pending_files, d.zst?.indexing,
+        d.quota?.updated_ms, d.settings,
       ]);
     }
 
@@ -994,6 +1071,8 @@
       if (document.hidden) return;
       const sec = Number(state.settings.auto_refresh_sec || 0);
       if (sec <= 0) return;
+      const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+      const effectiveSec = isZstIndexing ? Math.min(sec, 3) : sec;
       autoRefreshTimer = setTimeout(() => {
         autoRefreshTimer = null;
         if (
@@ -1010,7 +1089,7 @@
         } else {
           scheduleAutoRefresh();
         }
-      }, sec * 1000);
+      }, effectiveSec * 1000);
     }
 
     function canFilterLocally(data) {
@@ -1294,7 +1373,7 @@
     function saveSettingsPatch(patch, { reset = false, forceRender = false } = {}) {
       const needsDataReload = Boolean(
         reset ||
-        (patch && (patch.use_logs_sqlite !== undefined || patch.include_archived !== undefined || patch.show_quota !== undefined))
+        (patch && (patch.use_logs_sqlite !== undefined || patch.include_zst !== undefined || patch.include_archived !== undefined || patch.show_quota !== undefined))
       );
       if (reset) {
         queuedReset = true;
@@ -2996,6 +3075,7 @@
       const st = tr.settings;
       const cfg = state.settings;
       const sqInfo = st.sqliteStatus(data?.sqlite);
+      const zstInfo = st.zstStatus(data?.zst);
 
       return `
         <section class="settings-page">
@@ -3019,6 +3099,14 @@
                 <div class="status-pill ${sqInfo.cls}">${esc(sqInfo.txt)}</div>
               </div>
               <button class="toggle-switch${cfg.use_logs_sqlite ? " on" : ""}" type="button" role="switch" aria-checked="${cfg.use_logs_sqlite ? "true" : "false"}" aria-labelledby="lbl-use_logs_sqlite" data-toggle="use_logs_sqlite"><span class="toggle-knob"></span></button>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <div class="settings-row-label" id="lbl-include_zst">${esc(st.includeZstLabel)}</div>
+                <div class="settings-row-desc">${esc(st.includeZstDesc)}</div>
+                <div class="status-pill ${zstInfo.cls}">${esc(zstInfo.txt)}</div>
+              </div>
+              <button class="toggle-switch${cfg.include_zst ? " on" : ""}" type="button" role="switch" aria-checked="${cfg.include_zst ? "true" : "false"}" aria-labelledby="lbl-include_zst" data-toggle="include_zst"><span class="toggle-knob"></span></button>
             </div>
             <div class="settings-row">
               <div class="settings-row-info">
@@ -3138,7 +3226,11 @@
 
       const data = state.data;
       const sq = data.sqlite || {};
+      const zst = data.zst || {};
       const badge = getSqliteBadgeInfo(sq, tr);
+      const zstBadgeHtml = zst.indexing && zst.pending_files > 0
+        ? `<span class="zst-badge num"><span class="zst-dot"></span>${esc(tr.zstIndexing(zst.indexed_files || 0, zst.total_files || 0))}</span>`
+        : "";
       const customLbl = state.period === "custom" && data.start_date
         ? (data.start_date === data.end_date ? data.start_date.slice(5) : `${data.start_date.slice(5)}~${data.end_date.slice(5)}`)
         : tr.periods.custom;
@@ -3185,6 +3277,7 @@
               </nav>
               <div class="brand-inline">
                 <span class="mode-badge${badge.cls}"${badge.title ? ` title="${esc(badge.title)}"` : ""}><span class="mode-dot"></span>${esc(badge.label)}</span>
+                ${zstBadgeHtml}
                 <span class="brand-sub">${esc(tr.updatedAt(fmtUpdatedTime(data.generated_at), state.latencyMs))}</span>
               </div>
             </div>
@@ -3198,7 +3291,7 @@
           ${customBar}
           ${bodyHtml}
           <footer class="foot">
-            <span>${esc(tr.footerNote(data.files || 0, sq))}</span>
+            <span>${esc(tr.footerNote(data.files || 0, sq, zst))}</span>
           </footer>
         </div>`;
 
