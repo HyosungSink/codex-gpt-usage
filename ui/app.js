@@ -462,6 +462,11 @@
   function bootApp() {
     const mount = document.getElementById("app");
     if (!mount) return;
+    const pageToken = typeof window.__PAGE_TOKEN__ === "string" ? window.__PAGE_TOKEN__ : "";
+    if ("__PAGE_TOKEN__" in window) {
+      try { delete window.__PAGE_TOKEN__; } catch {}
+    }
+    const authHeaders = (extra = {}) => (pageToken ? { ...extra, "X-Page-Token": pageToken } : extra);
     const params = new URLSearchParams(location.search);
     const hostLang = (params.get("lang") || navigator.language || "zh").toLowerCase().startsWith("zh") ? "zh" : "en";
     const initialTheme = params.get("theme") === "dark" || params.get("theme") === "light" ? params.get("theme") : null;
@@ -654,17 +659,18 @@
       if (fresh || !silent) qs.set("fresh", "1");
 
       try {
-        const reqUrl = `/api/data?${qs.toString()}`;
+        const reqUrl = `api/data?${qs.toString()}`;
+        const reqInit = { cache: "no-store", headers: authHeaders() };
         let resp;
         try {
-          resp = await fetch(reqUrl, { cache: "no-store" });
+          resp = await fetch(reqUrl, reqInit);
         } catch (netErr) {
           if (seq !== fetchSeq) return;
           const msg = String(netErr && netErr.message ? netErr.message : netErr);
           if (/load failed|failed to fetch|networkerror|fetch failed/i.test(msg)) {
             await new Promise((r) => setTimeout(r, 600));
             if (seq !== fetchSeq) return;
-            resp = await fetch(reqUrl, { cache: "no-store" });
+            resp = await fetch(reqUrl, reqInit);
           } else {
             throw netErr;
           }
@@ -753,9 +759,9 @@
 
       const seq = ++saveSeq;
       try {
-        const resp = await fetch("/api/settings", {
+        const resp = await fetch("api/settings", {
           method: "POST",
-          headers: { "Content-Type": "application/json; charset=utf-8" },
+          headers: authHeaders({ "Content-Type": "application/json; charset=utf-8" }),
           body: JSON.stringify(body),
         });
         const saved = await resp.json().catch(() => ({}));

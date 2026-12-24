@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { readFileSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -13,15 +14,18 @@ const PAGE_ICON = path.join(HERE, "page", "icon.svg");
 const ALLOWED_PERIODS = new Set(["1h", "today", "7d", "30d", "all", "custom", "default"]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-const HTML_CSP = [
-  "default-src 'self'",
-  "script-src 'self' 'unsafe-inline'",
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data:",
-  "connect-src 'self'",
-  "object-src 'none'",
-  "base-uri 'none'",
-].join("; ");
+function buildHtmlCsp(port) {
+  const origins = `'self' http://127.0.0.1:${port} http://localhost:${port} http://[::1]:${port}`;
+  return [
+    `default-src ${origins}`,
+    `script-src ${origins} 'unsafe-inline'`,
+    `style-src ${origins} 'unsafe-inline'`,
+    `img-src ${origins} data:`,
+    `connect-src ${origins}`,
+    "object-src 'none'",
+    "base-uri 'none'",
+  ].join("; ");
+}
 
 function cleanDate(value) {
   if (typeof value !== "string") return "";
@@ -328,7 +332,7 @@ function sendJson(res, status, value, allowedOrigin = "", headOnly = false, extr
   res.end(headOnly ? undefined : body);
 }
 
-function sendStatic(res, filePath, type, headOnly = false) {
+function sendStatic(res, filePath, type, headOnly = false, htmlCsp = "") {
   try {
     const body = readCachedFile(filePath);
     const headers = {
@@ -338,8 +342,8 @@ function sendStatic(res, filePath, type, headOnly = false) {
       "Referrer-Policy": "no-referrer",
       "Content-Length": body.length,
     };
-    if (type.startsWith("text/html")) {
-      headers["Content-Security-Policy"] = HTML_CSP;
+    if (type.startsWith("text/html") && htmlCsp) {
+      headers["Content-Security-Policy"] = htmlCsp;
     }
     res.writeHead(200, headers);
     res.end(headOnly ? undefined : body);
@@ -348,7 +352,7 @@ function sendStatic(res, filePath, type, headOnly = false) {
   }
 }
 
-async function sendHydratedIndex(res, url, headOnly = false) {
+async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", htmlCsp = "" } = {}) {
   try {
     const css = readCachedInlineCss(path.join(STATIC, "style.css"));
     const js = readCachedInlineJs(path.join(STATIC, "app.js"));
@@ -372,22 +376,24 @@ async function sendHydratedIndex(res, url, headOnly = false) {
       if (bootTimer) clearTimeout(bootTimer);
     }
     const bootMs = Math.max(1, Date.now() - t0);
-    const bootScript = bootData
-      ? `<script>window.__BOOT_DATA__=${safeInlineJson(bootData)};window.__BOOT_MS__=${bootMs};</script>`
-      : "";
+    const bootParts = [];
+    if (pageToken) bootParts.push(`window.__PAGE_TOKEN__=${safeInlineJson(pageToken)};`);
+    if (bootData) bootParts.push(`window.__BOOT_DATA__=${safeInlineJson(bootData)};window.__BOOT_MS__=${bootMs};`);
+    const bootScript = bootParts.length ? `<script>${bootParts.join("")}</script>` : "";
     const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Codex GPT 观测</title><link rel="icon" href="icon.svg" type="image/svg+xml"><style>${css}</style></head><body><div id="app"></div>${bootScript}<script>${js}</script></body></html>`;
     const buf = Buffer.from(html, "utf8");
-    res.writeHead(200, {
+    const headers = {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
-      "Content-Security-Policy": HTML_CSP,
       "Content-Length": buf.length,
-    });
+    };
+    if (htmlCsp) headers["Content-Security-Policy"] = htmlCsp;
+    res.writeHead(200, headers);
     res.end(headOnly ? undefined : buf);
   } catch {
-    sendStatic(res, path.join(STATIC, "index.html"), "text/html; charset=utf-8", headOnly);
+    sendStatic(res, path.join(STATIC, "index.html"), "text/html; charset=utf-8", headOnly, htmlCsp);
   }
 }
 
@@ -445,6 +451,14 @@ async function saveSettings(patch, reset = false) {
 
 export async function startServer({ port = 3499 } = {}) {
   let actualPort = port;
+  const pageToken = randomBytes(24).toString("hex");
+  const pageTokenBuf = Buffer.from(pageToken, "utf8");
+  const hasValidPageToken = (req) => {
+    const raw = req.headers["x-page-token"];
+    if (typeof raw !== "string" || !raw) return false;
+    const cand = Buffer.from(raw, "utf8");
+    return cand.length === pageTokenBuf.length && timingSafeEqual(cand, pageTokenBuf);
+  };
   const isAllowedOrigin = (origin) =>
     typeof origin === "string" &&
     (origin === `http://127.0.0.1:${actualPort}` ||
@@ -467,7 +481,32 @@ export async function startServer({ port = 3499 } = {}) {
       sendJson(res, 403, { error: "forbidden host" }, "", headOnly);
       return;
     }
-    const reqOrigin = isAllowedOrigin(req.headers.origin) ? req.headers.origin : "";
+    const rawOrigin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+    const isLoopbackOrigin = isAllowedOrigin(rawOrigin);
+    const isNullOrigin = rawOrigin === "null";
+    const tokenOk = hasValidPageToken(req);
+    // Magpie desktop & web mount plugin pages in <iframe sandbox="allow-scripts"> (opaque Origin: null).
+    // Only grant CORS & mutation access for Origin: null when accompanied by the per-boot X-Page-Token.
+    const reqOrigin = isLoopbackOrigin ? rawOrigin : (isNullOrigin && tokenOk ? "null" : "");
+
+    if (method === "OPTIONS") {
+      if (rawOrigin && !isLoopbackOrigin && !isNullOrigin) {
+        sendJson(res, 403, { error: "forbidden origin" });
+        return;
+      }
+      const headers = {
+        "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Page-Token",
+        "Access-Control-Max-Age": "600",
+        "Vary": "Origin",
+        "Content-Length": "0",
+      };
+      if (rawOrigin) headers["Access-Control-Allow-Origin"] = rawOrigin;
+      res.writeHead(204, headers);
+      res.end();
+      return;
+    }
+
     let url;
     try {
       url = new URL(req.url || "/", `http://${req.headers.host || `127.0.0.1:${actualPort}`}`);
@@ -488,7 +527,7 @@ export async function startServer({ port = 3499 } = {}) {
       }
       if (method === "POST") {
         const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-        if ((req.headers.origin && !reqOrigin) || (!reqOrigin && fetchSite === "cross-site")) {
+        if ((rawOrigin && !reqOrigin) || (!reqOrigin && fetchSite === "cross-site")) {
           sendJson(res, 403, { error: "forbidden origin" });
           return;
         }
@@ -550,7 +589,7 @@ export async function startServer({ port = 3499 } = {}) {
       return;
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {
-      return sendHydratedIndex(res, url, headOnly);
+      return sendHydratedIndex(res, url, headOnly, { pageToken, htmlCsp: buildHtmlCsp(actualPort) });
     }
     if (url.pathname === "/app.js") {
       return sendStatic(res, path.join(STATIC, "app.js"), "text/javascript; charset=utf-8", headOnly);

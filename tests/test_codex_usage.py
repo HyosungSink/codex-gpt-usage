@@ -326,6 +326,52 @@ try {
   const csp = idxRes.headers.get("content-security-policy") || "";
   assert.ok(csp.includes("object-src 'none'"));
   assert.ok(!csp.includes("frame-ancestors"), "CSP must not block Magpie native desktop window embedding");
+  assert.ok(csp.includes(`connect-src 'self' http://127.0.0.1:${s2.port}`), "CSP must allow sandboxed WKWebView connect-src to explicit loopback origin");
+  const idxHtml = await idxRes.text();
+  const tokMatch = idxHtml.match(/window\.__PAGE_TOKEN__="([a-f0-9]+)"/);
+  assert.ok(tokMatch && tokMatch[1].length >= 32, "Hydrated index must inject per-boot page token");
+  const pageToken = tokMatch[1];
+
+  // 1b. Magpie sandboxed iframe (Origin: null) CORS preflight + token-gated GET/POST
+  const optNull = await fetch(`http://127.0.0.1:${s2.port}/api/data`, {
+    method: "OPTIONS",
+    headers: { Origin: "null", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "x-page-token" },
+  });
+  assert.equal(optNull.status, 204);
+  assert.equal(optNull.headers.get("access-control-allow-origin"), "null");
+  assert.ok((optNull.headers.get("access-control-allow-headers") || "").includes("X-Page-Token"));
+
+  const optEvil = await fetch(`http://127.0.0.1:${s2.port}/api/data`, {
+    method: "OPTIONS",
+    headers: { Origin: "https://evil.example", "Access-Control-Request-Method": "GET" },
+  });
+  assert.equal(optEvil.status, 403);
+
+  const nullGetNoTok = await fetch(`http://127.0.0.1:${s2.port}/api/data?period=today`, {
+    headers: { Origin: "null" },
+  });
+  assert.equal(nullGetNoTok.headers.get("access-control-allow-origin"), null);
+
+  const nullGetWithTok = await fetch(`http://127.0.0.1:${s2.port}/api/data?period=today`, {
+    headers: { Origin: "null", "X-Page-Token": pageToken },
+  });
+  assert.equal(nullGetWithTok.status, 200);
+  assert.equal(nullGetWithTok.headers.get("access-control-allow-origin"), "null");
+
+  const nullPostNoTok = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "null" },
+    body: JSON.stringify({ use_logs_sqlite: false }),
+  });
+  assert.equal(nullPostNoTok.status, 403);
+
+  const nullPostWithTok = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "null", "X-Page-Token": pageToken },
+    body: JSON.stringify({ rows_per_page: 25 }),
+  });
+  assert.equal(nullPostWithTok.status, 200);
+  assert.equal(nullPostWithTok.headers.get("access-control-allow-origin"), "null");
 
   // 2. Host header DNS rebinding defense -> 403
   const badHost = await new Promise((resolve, reject) => {
