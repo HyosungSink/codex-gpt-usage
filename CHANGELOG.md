@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.3.8] - 2026-12-24
+
+### Changed
+- **服务档位标签精简（[`ui/app.js`](ui/app.js)）**：请求明细中的 `service_tier: "priority"` / `"fast"` 标签统一显示为更简洁直观的 **`Fast`**（悬浮 `title` 保留原始 `service_tier` 字段名便于排查）。
+
 ## [1.3.7] - 2026-12-24
 
 ### Improved

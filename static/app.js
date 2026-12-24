@@ -150,10 +150,10 @@
       },
       tiers: {
         default: "标准",
-        priority: "优先 (Priority)",
-        fast: "极速 (Fast)",
-        ultrafast: "超极速 (Ultrafast)",
-        flex: "弹性 (Flex)",
+        priority: "Fast",
+        fast: "Fast",
+        ultrafast: "Ultrafast",
+        flex: "Flex",
         batch: "批处理 (Batch)",
       },
       pageRange: (a, b, tot) => `第 ${a}–${b} 条 · 共 ${tot} 条`,
@@ -421,7 +421,7 @@
       },
       tiers: {
         default: "Standard",
-        priority: "Priority",
+        priority: "Fast",
         fast: "Fast",
         ultrafast: "Ultrafast",
         flex: "Flex",
@@ -3642,7 +3642,9 @@
             const effBadge = r.effort ? `<span class="badge-effort${effCls}">${esc(r.effort)}</span>` : "";
             const tierKey = String(r.service_tier || "default").toLowerCase();
             const tierLabel = tr.tiers[tierKey] || r.service_tier || tr.tiers.default;
-            const tierBadge = r.service_tier && tierKey !== "default" ? `<span class="badge-tier">${esc(tierLabel)}</span>` : "";
+            const tierBadge = r.service_tier && tierKey !== "default"
+              ? `<span class="badge-tier" title="${esc(`service_tier: ${tierKey}`)}">${esc(tierLabel)}</span>`
+              : "";
             const srcBadge = r.timing_source === "sqlite_log"
               ? `<span class="badge-src exact" title="${esc(tr.srcLabels.sqlite_log)}">${esc(tr.srcExact)}</span>`
               : r.timing_source === "rollout"
