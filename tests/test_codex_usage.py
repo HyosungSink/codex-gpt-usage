@@ -323,7 +323,9 @@ try {
 
   const idxRes = await fetch(`http://127.0.0.1:${s2.port}/`);
   assert.equal(idxRes.status, 200);
-  assert.ok((idxRes.headers.get("content-security-policy") || "").includes("object-src 'none'"));
+  const csp = idxRes.headers.get("content-security-policy") || "";
+  assert.ok(csp.includes("object-src 'none'"));
+  assert.ok(!csp.includes("frame-ancestors"), "CSP must not block Magpie native desktop window embedding");
 
   // 2. Host header DNS rebinding defense -> 403
   const badHost = await new Promise((resolve, reject) => {
@@ -365,10 +367,10 @@ try {
   });
   assert.equal(tooBig.status, 413);
 
-  // 6. Valid loopback POST + GET /api/data reflects saved setting
+  // 6. Valid loopback POST (even inside Magpie cross-scheme iframe) + GET /api/data reflects saved setting
   const okSave = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
-    headers: { "Content-Type": "application/json; charset=utf-8", Origin: `http://[::1]:${s2.port}` },
+    headers: { "Content-Type": "application/json; charset=utf-8", Origin: `http://[::1]:${s2.port}`, "Sec-Fetch-Site": "cross-site" },
     body: JSON.stringify({ use_logs_sqlite: false, rows_per_page: 35 }),
   });
   assert.equal(okSave.status, 200);

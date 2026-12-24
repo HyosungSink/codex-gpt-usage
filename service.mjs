@@ -21,7 +21,6 @@ const HTML_CSP = [
   "connect-src 'self'",
   "object-src 'none'",
   "base-uri 'none'",
-  "frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*",
 ].join("; ");
 
 function cleanDate(value) {
@@ -170,7 +169,7 @@ function ensureWorker() {
   return proc;
 }
 
-function sendWorkerRequest(payload, timeoutMs = 15000) {
+function sendWorkerRequest(payload, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     let proc;
     try { proc = ensureWorker(); } catch (err) { reject(err); return; }
@@ -489,7 +488,7 @@ export async function startServer({ port = 3499 } = {}) {
       }
       if (method === "POST") {
         const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-        if ((req.headers.origin && !reqOrigin) || fetchSite === "cross-site") {
+        if ((req.headers.origin && !reqOrigin) || (!reqOrigin && fetchSite === "cross-site")) {
           sendJson(res, 403, { error: "forbidden origin" });
           return;
         }
@@ -564,6 +563,10 @@ export async function startServer({ port = 3499 } = {}) {
     }
     sendJson(res, 404, { error: "not found" }, reqOrigin, headOnly);
   });
+
+  server.requestTimeout = 120000;
+  server.headersTimeout = 60000;
+  server.keepAliveTimeout = 65000;
 
   await new Promise((resolve, reject) => {
     server.once("error", reject);

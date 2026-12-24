@@ -654,7 +654,21 @@
       if (fresh || !silent) qs.set("fresh", "1");
 
       try {
-        const resp = await fetch(`/api/data?${qs.toString()}`, { cache: "no-store" });
+        const reqUrl = `/api/data?${qs.toString()}`;
+        let resp;
+        try {
+          resp = await fetch(reqUrl, { cache: "no-store" });
+        } catch (netErr) {
+          if (seq !== fetchSeq) return;
+          const msg = String(netErr && netErr.message ? netErr.message : netErr);
+          if (/load failed|failed to fetch|networkerror|fetch failed/i.test(msg)) {
+            await new Promise((r) => setTimeout(r, 600));
+            if (seq !== fetchSeq) return;
+            resp = await fetch(reqUrl, { cache: "no-store" });
+          } else {
+            throw netErr;
+          }
+        }
         const payload = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(payload.error || `HTTP ${resp.status}`);
         if (seq !== fetchSeq) return;
