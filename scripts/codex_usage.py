@@ -46,6 +46,8 @@ from urllib.parse import quote as url_quote
 
 CACHE_VERSION = 3
 PARSER_REV = 2
+HEATMAP_WEEKS = 32
+HEATMAP_DAYS = HEATMAP_WEEKS * 7
 SERIES_BUCKET_THRESHOLD = 4000
 SERIES_TARGET_TIME_SLOTS = 1200
 SQLITE_MAX_ROWS_PER_SCAN = 30000
@@ -5070,7 +5072,12 @@ def _emit_heatmap_from_days(by_day: dict[str, list[Any]], start_d: Any, end_d: A
             }
         )
         cur += timedelta(days=1)
-    return {"start_day": start_d.isoformat(), "end_day": end_d.isoformat(), "days": days}
+    return {
+        "weeks": HEATMAP_WEEKS,
+        "start_day": start_d.isoformat(),
+        "end_day": end_d.isoformat(),
+        "days": days,
+    }
 
 
 def _build_heatmap_merged(
@@ -5079,7 +5086,7 @@ def _build_heatmap_merged(
     now_local: datetime,
 ) -> dict[str, Any]:
     end_d = now_local.date()
-    start_d = end_d - timedelta(days=83)
+    start_d = end_d - timedelta(days=HEATMAP_DAYS - 1)
     rec_by_day = _build_day_counts(recent_records)
     days = []
     cur = start_d
@@ -5101,7 +5108,12 @@ def _build_heatmap_merged(
         else:
             days.append({"day": ds, "requests": 0, "tokens": 0, "cost": 0.0})
         cur += timedelta(days=1)
-    return {"start_day": start_d.isoformat(), "end_day": end_d.isoformat(), "days": days}
+    return {
+        "weeks": HEATMAP_WEEKS,
+        "start_day": start_d.isoformat(),
+        "end_day": end_d.isoformat(),
+        "days": days,
+    }
 
 
 def _build_heatmap(
@@ -5110,9 +5122,9 @@ def _build_heatmap(
     *,
     ts_list: list[int] | None = None,
 ) -> dict[str, Any]:
-    # Align 12-week calendar cleanly to today-ending 84 days, slicing via bisect when sorted ts_list is available
+    # Align 32-week calendar cleanly to today-ending 224 days, slicing via bisect when sorted ts_list is available
     end_d = now_local.date()
-    start_d = end_d - timedelta(days=83)
+    start_d = end_d - timedelta(days=HEATMAP_DAYS - 1)
     start_ms = _local_midnight_ms(start_d.year, start_d.month, start_d.day)
     if ts_list is not None and len(ts_list) == len(all_records):
         lo = bisect.bisect_left(ts_list, start_ms)

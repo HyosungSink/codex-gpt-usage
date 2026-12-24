@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.12] - 2026-12-24
+
+### Changed
+- **活跃热力图扩展为近 32 周（[`scripts/codex_usage.py`](scripts/codex_usage.py) / [`ui/app.js`](ui/app.js) / [`ui/style.css`](ui/style.css)）**：
+  - 将后端 `_build_heatmap()` 与 `_build_heatmap_merged()` 的统计窗口从 12 周（84 天）扩展至 **32 周（224 天）**（`HEATMAP_WEEKS = 32`），同步更新中英文标题为「近 32 周活跃」/「32W Activity」；
+  - 将概览 4 卡片升级为统一 2×2 布局并采用响应式自适应方格网格（`repeat(32, minmax(8px, 1fr))` + `aspect-ratio: 1`），充分利用右侧卡片横向空间且在窄屏下平滑缩放不裁切。
+
 ## [1.3.11] - 2026-12-24
 
 ### Fixed
