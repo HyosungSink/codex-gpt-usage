@@ -146,8 +146,9 @@ _RE_LOGS_DB_NAME = re.compile(r"^logs_(\d+)\.sqlite$")
 _RE_ISO_PARTS = re.compile(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$")
 _RE_TZ_COMPACT = re.compile(r"^([+-]\d{2})(\d{2})$")
 _RE_TZ_HOUR = re.compile(r"^([+-]\d{2})$")
+_ABS_PATH_PREFIX = r"(?:/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)/|[A-Za-z]:[/\\])"
 _RE_ABS_PATH = re.compile(
-    r"""(?:'(?:/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)/[^'\r\n]+|[A-Za-z]:\\[^'\r\n]+)'|"(?:/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)/[^"\r\n]+|[A-Za-z]:\\[^"\r\n]+)"|/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)/[^\s:'",)]+|[A-Za-z]:\\[^\s:'",)]+)"""
+    rf"""(?:'{_ABS_PATH_PREFIX}(?:\\.|[^'\r\n])*'?|"{_ABS_PATH_PREFIX}(?:\\.|[^"\r\n])*"?|{_ABS_PATH_PREFIX}[^\s:'",)]+)"""
 )
 _RE_ROLLOUT_MONTH = re.compile(r"(20\d{2})[-/](\d{2})")
 _RE_VALID_SHARD_MONTH = re.compile(r"^(?:20\d{2}-(?:0[1-9]|1[0-2])|other)$")
@@ -190,7 +191,8 @@ def _sanitize_tier(val: Any) -> str:
 
 def _safe_error_text(exc: BaseException, prefix: str = "") -> str:
     """Return a compact, path-redacted error description safe for JSON responses & logs."""
-    raw = _clean_str(str(exc), 160).replace("\r", " ").replace("\n", " ").strip()
+    # Redact paths BEFORE truncating to 140 chars so long quoted paths never lose their closing quote and leak tails
+    raw = _clean_str(str(exc), 2048).replace("\r", " ").replace("\n", " ").strip()
     redacted = _RE_ABS_PATH.sub("<path>", raw)
     if not redacted:
         redacted = exc.__class__.__name__
@@ -498,6 +500,8 @@ def parse_local_date(value: Any) -> tuple[int, int, int] | None:
         return None
     try:
         dt = datetime.strptime(s, "%Y-%m-%d")
+        if dt.year < 1970 or dt.year > 2099:
+            return None
         return dt.year, dt.month, dt.day
     except ValueError:
         return None
@@ -711,12 +715,14 @@ class SqliteTimingStore:
                         for tid, val in raw_act.items():
                             if not isinstance(tid, str) or not tid:
                                 continue
-                            if isinstance(val, dict):
-                                norm_act[tid] = [val]
-                            elif isinstance(val, list):
-                                kept_list = [x for x in val if isinstance(x, dict)]
-                                if kept_list:
-                                    norm_act[tid] = kept_list[-4:]
+                            raw_items = [val] if isinstance(val, dict) else (val if isinstance(val, list) else [])
+                            kept_list: list[dict[str, Any]] = []
+                            for x in raw_items:
+                                norm_sp = self._normalize_active_span(tid, x)
+                                if norm_sp is not None:
+                                    kept_list.append(norm_sp)
+                            if kept_list:
+                                norm_act[tid] = kept_list[-4:]
                         base["active_by_thread"] = norm_act
                     raw_pm = raw.get("pending_meta_by_thread")
                     if isinstance(raw_pm, dict):
@@ -731,6 +737,41 @@ class SqliteTimingStore:
         except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError):
             self._state = self._empty_state()
             self._rebuild_indices()
+
+    @staticmethod
+    def _normalize_active_span(tid: str, raw: Any) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        send_ms = _safe_finite_int(raw.get("send_ms"))
+        if send_ms is None or send_ms <= 0:
+            return None
+        raw_iids = raw.get("item_ids")
+        item_ids = [_clean_str(x, 96).strip() for x in raw_iids if isinstance(x, str) and x.strip()][:32] if isinstance(raw_iids, list) else []
+        raw_rr = raw.get("reasoning_ranges")
+        rr: dict[str, list[int]] = {}
+        if isinstance(raw_rr, dict):
+            for rk, rv in raw_rr.items():
+                if isinstance(rk, str) and isinstance(rv, list) and len(rv) == 2:
+                    s_v = _safe_finite_int(rv[0])
+                    e_v = _safe_finite_int(rv[1])
+                    if s_v is not None and e_v is not None:
+                        rr[rk] = [s_v, e_v]
+        return {
+            "thread_id": _clean_str(raw.get("thread_id") or tid, 64).strip() or tid,
+            "send_ms": send_ms,
+            "first_item_ms": _safe_finite_int(raw.get("first_item_ms")),
+            "first_item_type": _clean_str(raw.get("first_item_type") or "", 32),
+            "first_msg_ms": _safe_finite_int(raw.get("first_msg_ms")),
+            "reasoning_ranges": rr,
+            "reasoning_ms": max(0, _safe_int(raw.get("reasoning_ms"), 0)),
+            "last_item_done_ms": _safe_finite_int(raw.get("last_item_done_ms")),
+            "exec_ms": _safe_finite_int(raw.get("exec_ms")),
+            "done_ms": _safe_finite_int(raw.get("done_ms")),
+            "resp_id": _clean_str(raw.get("resp_id") or "", 96),
+            "item_ids": item_ids,
+            "service_tier": _sanitize_tier(raw.get("service_tier", "")),
+            "effort": _sanitize_effort(raw.get("effort", "")),
+        }
 
     def _save_cache(self) -> None:
         try:
@@ -927,8 +968,9 @@ class SqliteTimingStore:
 
         t_budget_start = time.monotonic()
         cold_cutoff_sec = int(time.time()) - SQLITE_SPAN_RETENTION_SEC
-        used_mode = "immutable_ro"
+        used_mode = self._state.get("wal_mode_used") or "immutable_ro"
         ingested_any = False
+        batches_ok = 0
 
         try:
             for _batch in range(8):
@@ -960,7 +1002,16 @@ class SqliteTimingStore:
                                 cold_cutoff_sec=cold_cutoff_sec,
                             )
                             if not trust2:
-                                break
+                                if _sqlite_sidecars_exist(resolved_db):
+                                    use_immutable = False
+                                    max_id, window_end, rows, _ = self._fetch_batch_once(
+                                        resolved_db,
+                                        use_immutable=False,
+                                        last_id=cur_last_id,
+                                        cold_cutoff_sec=cold_cutoff_sec,
+                                    )
+                                else:
+                                    break
                 except sqlite3.DatabaseError:
                     if use_immutable and _sqlite_sidecars_exist(resolved_db):
                         # Only fall back to standard mode=ro when sidecars actually exist (zero-write guarantee)
@@ -974,6 +1025,7 @@ class SqliteTimingStore:
                     else:
                         raise
 
+                batches_ok += 1
                 used_mode = "immutable_ro" if use_immutable else "wal_ro_short"
 
                 if max_id < cur_last_id:
@@ -1000,9 +1052,12 @@ class SqliteTimingStore:
                 if new_last_id >= max_id or (time.monotonic() - t_budget_start) >= SQLITE_SCAN_BUDGET_SEC:
                     break
 
-            self._state["wal_mode_used"] = used_mode
-            self._state["last_scan_ts"] = round(time.time(), 3)
-            self._state["last_error"] = ""
+            if batches_ok > 0:
+                self._state["wal_mode_used"] = used_mode
+                self._state["last_scan_ts"] = round(time.time(), 3)
+                self._state["last_error"] = ""
+            else:
+                self._state["last_error"] = "sqlite: concurrent modification during immutable read"
             if ingested_any or state_dirty:
                 self._prune_spans(int(time.time() * 1000))
                 self._save_cache()
@@ -1086,8 +1141,9 @@ class SqliteTimingStore:
                                 sp = vlist[match_idx]
                                 rem = vlist[match_idx + 1 :]
                             else:
-                                sp = vlist.pop()
-                                rem = vlist
+                                # All earlier spans in vlist are unstarted dead retry attempts; drop them too
+                                sp = vlist[-1]
+                                rem = []
                             if rem:
                                 active[tid] = rem
                             else:
@@ -1096,14 +1152,24 @@ class SqliteTimingStore:
                             # Bind only when uniquely matching a single active thread's recent span (<= 15s)
                             cands = []
                             for k, vlist in active.items():
-                                if len(vlist) == 1:
-                                    v = vlist[0]
-                                    ref_t = _safe_int(v.get("last_item_done_ms") or v.get("send_ms"), 0)
-                                    if 0 <= ts_ms - ref_t <= 15_000:
-                                        cands.append((k, v))
+                                if not vlist:
+                                    continue
+                                m_idx = None
+                                for c_idx, cand in enumerate(vlist):
+                                    if cand.get("first_item_ms") is not None or cand.get("exec_ms") is not None:
+                                        m_idx = c_idx
+                                        break
+                                v = vlist[m_idx] if m_idx is not None else vlist[-1]
+                                ref_t = _safe_int(v.get("last_item_done_ms") or v.get("send_ms"), 0)
+                                if 0 <= ts_ms - ref_t <= 15_000:
+                                    cands.append((k, m_idx, v))
                             if len(cands) == 1:
-                                k, sp = cands[0]
-                                active.pop(k, None)
+                                k, m_idx, sp = cands[0]
+                                rem = active[k][m_idx + 1 :] if m_idx is not None else []
+                                if rem:
+                                    active[k] = rem
+                                else:
+                                    active.pop(k, None)
                         if sp is not None:
                             sp["resp_id"] = resp_id
                             sp["done_ms"] = ts_ms
@@ -1156,13 +1222,16 @@ class SqliteTimingStore:
                         sp = vlist[-1]
                     if ts_ms - _safe_int(sp.get("send_ms"), 0) > 600_000:
                         continue
-                    if sp["first_item_ms"] is None:
+                    if sp.get("first_item_ms") is None:
                         sp["first_item_ms"] = ts_ms
                         sp["first_item_type"] = itype
-                    if itype == "message" and sp["first_msg_ms"] is None:
+                    if itype == "message" and sp.get("first_msg_ms") is None:
                         sp["first_msg_ms"] = ts_ms
                     if itype == "reasoning" and iid:
                         ranges = sp.setdefault("reasoning_ranges", {})
+                        if not isinstance(ranges, dict):
+                            ranges = {}
+                            sp["reasoning_ranges"] = ranges
                         cur_pair = ranges.get(iid)
                         if not isinstance(cur_pair, list) or len(cur_pair) != 2:
                             ranges[iid] = [ts_ms, ts_ms]
@@ -1171,8 +1240,12 @@ class SqliteTimingStore:
                                 cur_pair[0] = ts_ms
                             if ts_ms > cur_pair[1]:
                                 cur_pair[1] = ts_ms
-                    if iid and iid not in sp["item_ids"] and len(sp["item_ids"]) < 32:
-                        sp["item_ids"].append(iid)
+                    iids_list = sp.setdefault("item_ids", [])
+                    if not isinstance(iids_list, list):
+                        iids_list = []
+                        sp["item_ids"] = iids_list
+                    if iid and iid not in iids_list and len(iids_list) < 32:
+                        iids_list.append(iid)
                     sp["last_item_done_ms"] = ts_ms
                     continue
 
@@ -1219,7 +1292,7 @@ class SqliteTimingStore:
                     active_key: tuple[str, int] = (thread_id, a_idx)
                     if active_key in used:
                         continue
-                    asp_items = set(asp.get("item_ids") or ())
+                    asp_items = {x for x in (asp.get("item_ids") or ()) if isinstance(x, str)}
                     if any(iid in asp_items for iid in item_ids):
                         live_sp = dict(asp)
                         if not live_sp.get("reasoning_ms") and live_sp.get("reasoning_ranges"):
@@ -1635,6 +1708,7 @@ def parse_rollout_file(
     *,
     cancel_event: threading.Event | None = None,
     strip_old_item_ids: bool = False,
+    raise_on_error: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Parse one Codex rollout (*.jsonl or *.jsonl.zst) strictly extracting metering & timing metadata (ZERO text).
 
@@ -1647,7 +1721,7 @@ def parse_rollout_file(
         line_iter = _iter_zst_lines(path, cancel_event) if is_zst else _iter_plain_jsonl_lines(path)
         records, quotas = _parse_rollout_bytes_iter(line_iter, path, cancel_event=cancel_event)
     except (OSError, RuntimeError):
-        if is_zst:
+        if is_zst or raise_on_error:
             raise
         return [], {}
     if strip_old_item_ids and records:
@@ -1656,6 +1730,71 @@ def parse_rollout_file(
             if _safe_int(rec.get("ts_ms"), 0) < cutoff_ms:
                 rec["item_ids"] = []
     return records, quotas
+
+
+def _extract_json_tail_depths(buf: bytes) -> tuple[bytes, bytes, bool]:
+    """Reverse JSON-structural scan of a line tail.
+
+    Returns (payload_d2_bytes, item_d3_bytes, reached_nested_d3):
+    - payload_d2_bytes: strictly top-level scalar fields inside "payload" (depth 2), skipping all nested {}/[].
+    - item_d3_bytes: strictly top-level scalar fields at the tail of the unclosed depth-3 object (e.g. "item").
+    - reached_nested_d3: True if the scan entered an unclosed depth >= 3 object (i.e. saw "item"'s closing brace).
+    """
+    d2_rev: list[int] = []
+    d3_rev: list[int] = []
+    str_rev: list[int] = []
+    in_str = False
+    depth = 0
+    i = len(buf) - 1
+    while i >= 0:
+        b = buf[i]
+        if b == 34:  # '"'
+            # Count consecutive preceding backslashes: even => real quote boundary, odd => escaped \"
+            bs = 0
+            k = i - 1
+            while k >= 0 and buf[k] == 92:  # '\\'
+                bs += 1
+                k -= 1
+            if (bs & 1) == 0:
+                if not in_str:
+                    in_str = True
+                    str_rev.clear()
+                    str_rev.append(b)
+                else:
+                    in_str = False
+                    str_rev.append(b)
+                    if depth == 2:
+                        d2_rev.extend(str_rev)
+                    elif depth == 3:
+                        d3_rev.extend(str_rev)
+                    str_rev.clear()
+                i -= 1
+                continue
+        if in_str:
+            if depth == 2 or depth == 3:
+                str_rev.append(b)
+            i -= 1
+            continue
+        if b == 125 or b == 93:  # '}' or ']'
+            depth += 1
+            if depth == 3 and b == 125:
+                d3_rev.clear()
+        elif b == 123 or b == 91:  # '{' or '['
+            if depth == 3:
+                # A sibling object/array closed within the tail (e.g. trailing "meta":{...}); discard its d3 bytes
+                d3_rev.clear()
+            depth -= 1
+            if depth < 0:
+                break
+        else:
+            if depth == 2:
+                d2_rev.append(b)
+            elif depth == 3:
+                d3_rev.append(b)
+        i -= 1
+    d2_rev.reverse()
+    d3_rev.reverse()
+    return bytes(d2_rev), bytes(d3_rev), (depth >= 3)
 
 
 def _parse_rollout_bytes_iter(
@@ -1840,11 +1979,15 @@ def _parse_rollout_bytes_iter(
                     mn = _RE_NESTED_PAYLOAD_KEY_B.search(after_pt)
                     top_slice = after_pt[: mn.start()] if mn else after_pt
                     if ptype_s == "message":
-                        # Only inspect top-level payload slice before nested content/summary so nested "role" never fools us
+                        # Only inspect top-level payload slice (depth 2) so nested "role"/"id" in content/annotations never fools us
                         mr = _RE_ROLE_B.search(top_slice)
                         role_s = mr.group(1).decode("ascii", "ignore").lower() if mr else ""
-                        if not role_s and is_overflow:
-                            mr_tail = _RE_ROLE_B.findall(tail_part)
+                        tail_d2 = b""
+                        if (not role_s and is_overflow) or is_overflow or ln_len > 262_144:
+                            tail_scan = tail_part if is_overflow else tail_part[-4096:]
+                            tail_d2, _tail_d3, _ = _extract_json_tail_depths(tail_scan)
+                        if not role_s and tail_d2:
+                            mr_tail = _RE_ROLE_B.findall(tail_d2)
                             role_s = mr_tail[-1].decode("ascii", "ignore").lower() if mr_tail else ""
                         if role_s in ("system", "developer"):
                             continue
@@ -1856,9 +1999,8 @@ def _parse_rollout_bytes_iter(
                         else:
                             mi = _RE_ID_B.search(top_slice)
                             iid_s = _clean_str(mi.group(1).decode("utf-8", "ignore"), 96).strip() if mi else ""
-                            if not iid_s and (is_overflow or ln_len > 262_144):
-                                tail_scan = tail_part if is_overflow else tail_part[-2048:]
-                                mi_matches = _RE_ID_B.findall(tail_scan)
+                            if not iid_s and tail_d2 and (is_overflow or ln_len > 262_144):
+                                mi_matches = _RE_ID_B.findall(tail_d2)
                                 iid_s = _clean_str(mi_matches[-1].decode("utf-8", "ignore"), 96).strip() if mi_matches else ""
                             if iid_s or is_overflow or ln_len > 262_144:
                                 _handle_response_item_fields(ts_fast, ptype_s, role_s, iid_s)
@@ -1870,8 +2012,9 @@ def _parse_rollout_bytes_iter(
                             _handle_response_item_fields(ts_fast, ptype_s, "", iid_s)
                             continue
                         if is_overflow or ln_len > 262_144:
-                            tail_scan = tail_part if is_overflow else tail_part[-2048:]
-                            mi_matches = _RE_ID_B.findall(tail_scan)
+                            tail_scan = tail_part if is_overflow else tail_part[-4096:]
+                            tail_d2, _tail_d3, _ = _extract_json_tail_depths(tail_scan)
+                            mi_matches = _RE_ID_B.findall(tail_d2) if tail_d2 else []
                             iid_s = _clean_str(mi_matches[-1].decode("utf-8", "ignore"), 96).strip() if mi_matches else ""
                             _handle_response_item_fields(ts_fast, ptype_s, "", iid_s)
                             continue
@@ -1889,27 +2032,27 @@ def _parse_rollout_bytes_iter(
                     if pt_b == b"item_completed" and (ln_len > 8192 or is_overflow):
                         ts_fast = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
                         head_ic = head_part[:1024]
-                        tail_ic = tail_part if is_overflow else tail_part[-1024:]
+                        tail_ic = tail_part if is_overflow else tail_part[-4096:]
                         mit = _RE_ITEM_TYPE_B.search(head_ic)
                         if mit is not None:
                             itype_s = mit.group(1).decode("ascii", "ignore")
                             mid = _RE_ITEM_ID_B.search(head_ic)
                             iid_s = _clean_str(mid.group(1).decode("utf-8", "ignore"), 96).strip() if mid else ""
-                            # Scan outer payload fields both before "item" and after item's closing "}" (skipping payload+envelope "}}")
+                            # Structural reverse scan isolates depth-2 payload fields (timestamps) and depth-3 item tail (id)
                             head_before_item = head_ic[: mit.start()]
-                            b1 = tail_ic.rfind(b"}")
-                            b2 = tail_ic.rfind(b"}", 0, b1) if b1 > 0 else -1
-                            b3 = tail_ic.rfind(b"}", 0, b2) if b2 > 0 else -1
-                            outer_tail = tail_ic[b3 + 1 : b2] if (b3 >= 0 and b2 > b3) else b""
-                            if b"{" in outer_tail:
-                                outer_tail = b""
-                            outer_scan = head_before_item + b" " + outer_tail
+                            outer_d2, item_d3, reached_item = _extract_json_tail_depths(tail_ic)
+                            if not iid_s and item_d3:
+                                mi_item = _RE_ID_B.findall(item_d3)
+                                if mi_item:
+                                    iid_s = _clean_str(mi_item[-1].decode("utf-8", "ignore"), 96).strip()
+                            outer_scan = head_before_item + b" " + outer_d2
                             ms_matches = _RE_STARTED_MS_OPT_B.findall(outer_scan)
                             mc_matches = _RE_COMPLETED_MS_OPT_B.findall(outer_scan)
                             s_i = int(ms_matches[-1]) if (ms_matches and ms_matches[-1] != b"null") else None
                             c_i = int(mc_matches[-1]) if (mc_matches and mc_matches[-1] != b"null") else None
                             need_id = itype_s in ("Reasoning", "AgentMessage", "Message")
-                            if (not need_id or iid_s) and (s_i is not None or c_i is not None or itype_s in ("UserMessage", "CommandExecution")):
+                            can_trust_tail = reached_item or bool(ms_matches) or bool(mc_matches)
+                            if (not need_id or iid_s) and can_trust_tail and (s_i is not None or c_i is not None or itype_s in ("UserMessage", "CommandExecution")):
                                 _handle_item_completed_fields(ts_fast, itype_s, iid_s, s_i, c_i)
                                 continue
                             if is_overflow or ln_len > 262_144:
@@ -2550,6 +2693,7 @@ class ZstRolloutCache:
         self._init_lock = threading.Lock()
         self._shard_write_lock = threading.Lock()
         self._loaded_disk = False
+        self._unloaded_months: set[str] = set()
         self._enabled_epoch = 0
         self._home_sig = ""
         # rel_key -> {"sig", "month", "max_ts", "rows": list[tuple], "quotas": dict}
@@ -2594,6 +2738,8 @@ class ZstRolloutCache:
                 # epoch bump guarantees in-flight bg workers will NEVER overwrite/unlink disk shards!
                 if self._entries or self._loaded_disk or was_enabled:
                     self._entries.clear()
+                    self._transient_fails.clear()
+                    self._unloaded_months.clear()
                     self._loaded_disk = False
                     self._zst_gen += 1
             else:
@@ -2613,11 +2759,56 @@ class ZstRolloutCache:
                 self._entries.clear()
                 self._failed_sigs.clear()
                 self._transient_fails.clear()
+                self._unloaded_months.clear()
                 self._disc_key = None
+                self._disc_ts = 0.0
                 self._disc_files = []
                 self._loaded_disk = False
                 self._zst_gen += 1
             self._home_sig = hsig
+
+    @staticmethod
+    def _parse_shard_file(sp: Path) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+        raw = json.loads(_read_bounded_gzip(sp).decode("utf-8"))
+        loaded: dict[str, dict[str, Any]] = {}
+        loaded_failed: dict[str, str] = {}
+        if not isinstance(raw, dict) or raw.get("version") != CACHE_VERSION or not isinstance(raw.get("files"), dict):
+            return loaded, loaded_failed
+        raw_month = _clean_str(raw.get("month") or sp.name[:-8], 16)
+        if not _RE_VALID_SHARD_MONTH.match(raw_month):
+            raw_month = _zst_shard_month(sp.name)
+        for k, ent in raw["files"].items():
+            if not isinstance(k, str) or not isinstance(ent, dict):
+                continue
+            sig = ent.get("sig")
+            if not isinstance(sig, str):
+                continue
+            if "r" in ent:
+                rows = _validate_packed_rows(ent.get("r"))
+                if rows is None:
+                    continue
+            else:
+                recs = ent.get("records")
+                if not isinstance(recs, list) or not all(_is_valid_cached_raw_record(r) for r in recs):
+                    continue
+                rows = _pack_raw_records(recs)
+            quotas = ent.get("quotas")
+            if not isinstance(quotas, dict):
+                quotas = {}
+            max_ts = max((r[2] for r in rows), default=0)
+            loaded[k] = {
+                "sig": sig,
+                "month": raw_month,
+                "max_ts": max_ts,
+                "rows": rows,
+                "quotas": quotas,
+            }
+        fmap = raw.get("failed")
+        if isinstance(fmap, dict):
+            for fk, fsig in fmap.items():
+                if isinstance(fk, str) and isinstance(fsig, str):
+                    loaded_failed[fk] = fsig
+        return loaded, loaded_failed
 
     def _load_disk_shards(self) -> None:
         with self._lock:
@@ -2631,6 +2822,7 @@ class ZstRolloutCache:
             _cleanup_stale_tmp_files(self._shard_dir)
             loaded: dict[str, dict[str, Any]] = {}
             loaded_failed: dict[str, str] = {}
+            unloaded_months: set[str] = set()
             if self._shard_dir.is_dir():
                 try:
                     shard_paths = sorted(
@@ -2641,46 +2833,13 @@ class ZstRolloutCache:
                         and p.name.endswith(".json.gz")
                     )
                 except OSError:
-                    shard_paths = []
+                    # Do NOT mark _loaded_disk = True when iterdir() failed transiently (would risk wiping unread shards!)
+                    return
                 for sp in shard_paths:
                     try:
-                        raw = json.loads(_read_bounded_gzip(sp).decode("utf-8"))
-                        if not isinstance(raw, dict) or raw.get("version") != CACHE_VERSION or not isinstance(raw.get("files"), dict):
-                            continue
-                        raw_month = _clean_str(raw.get("month") or sp.name[:-8], 16)
-                        if not _RE_VALID_SHARD_MONTH.match(raw_month):
-                            raw_month = _zst_shard_month(sp.name)
-                        for k, ent in raw["files"].items():
-                            if not isinstance(k, str) or not isinstance(ent, dict):
-                                continue
-                            sig = ent.get("sig")
-                            if not isinstance(sig, str):
-                                continue
-                            if "r" in ent:
-                                rows = _validate_packed_rows(ent.get("r"))
-                                if rows is None:
-                                    continue
-                            else:
-                                recs = ent.get("records")
-                                if not isinstance(recs, list) or not all(_is_valid_cached_raw_record(r) for r in recs):
-                                    continue
-                                rows = _pack_raw_records(recs)
-                            quotas = ent.get("quotas")
-                            if not isinstance(quotas, dict):
-                                quotas = {}
-                            max_ts = max((r[2] for r in rows), default=0)
-                            loaded[k] = {
-                                "sig": sig,
-                                "month": raw_month,
-                                "max_ts": max_ts,
-                                "rows": rows,
-                                "quotas": quotas,
-                            }
-                        fmap = raw.get("failed")
-                        if isinstance(fmap, dict):
-                            for fk, fsig in fmap.items():
-                                if isinstance(fk, str) and isinstance(fsig, str):
-                                    loaded_failed[fk] = fsig
+                        s_files, s_failed = self._parse_shard_file(sp)
+                        loaded.update(s_files)
+                        loaded_failed.update(s_failed)
                     except (gzip.BadGzipFile, EOFError, zlib.error, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError):
                         # Self-heal corrupt shard so it never crashes subsequent queries or restarts
                         try:
@@ -2689,7 +2848,8 @@ class ZstRolloutCache:
                             pass
                         continue
                     except OSError:
-                        # Transient I/O / permission / EMFILE error: skip without deleting valid disk cache
+                        # Transient I/O / permission / EMFILE error: skip without deleting AND mark month unloaded so saves never overwrite it
+                        unloaded_months.add(_zst_shard_month(sp.name))
                         continue
             with self._lock:
                 # Never repopulate RAM if disabled or epoch changed while reading disk!
@@ -2703,6 +2863,7 @@ class ZstRolloutCache:
                 for fk, fsig in loaded_failed.items():
                     if fk not in self._entries and fk not in self._failed_sigs:
                         self._failed_sigs[fk] = fsig
+                self._unloaded_months = unloaded_months
                 if changed:
                     self._zst_gen += 1
                 self._loaded_disk = True
@@ -2716,6 +2877,37 @@ class ZstRolloutCache:
             for month in sorted(months):
                 if not _RE_VALID_SHARD_MONTH.match(month):
                     continue
+                shard_path = self._shard_dir / f"{month}.json.gz"
+                with self._lock:
+                    if not self._loaded_disk or not self._enabled:
+                        return
+                    if expected_epoch is not None and self._enabled_epoch != expected_epoch:
+                        return
+                    is_unloaded = month in self._unloaded_months
+                if is_unloaded:
+                    # Retry loading the previously unread shard before writing; if OSError persists, refuse to overwrite!
+                    if shard_path.is_file():
+                        try:
+                            s_files, s_failed = self._parse_shard_file(shard_path)
+                        except (gzip.BadGzipFile, EOFError, zlib.error, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError):
+                            s_files, s_failed = {}, {}
+                        except OSError:
+                            continue
+                        with self._lock:
+                            if not self._loaded_disk or not self._enabled:
+                                return
+                            if expected_epoch is not None and self._enabled_epoch != expected_epoch:
+                                return
+                            for k, v in s_files.items():
+                                if k not in self._entries:
+                                    self._entries[k] = v
+                            for fk, fsig in s_failed.items():
+                                if fk not in self._entries and fk not in self._failed_sigs:
+                                    self._failed_sigs[fk] = fsig
+                            self._unloaded_months.discard(month)
+                    else:
+                        with self._lock:
+                            self._unloaded_months.discard(month)
                 with self._lock:
                     if not self._loaded_disk or not self._enabled:
                         return
@@ -2731,7 +2923,6 @@ class ZstRolloutCache:
                         for fk, fsig in self._failed_sigs.items()
                         if _zst_shard_month(fk) == month
                     }
-                shard_path = self._shard_dir / f"{month}.json.gz"
                 try:
                     if shard_files or shard_failed:
                         payload = {
@@ -2780,7 +2971,7 @@ class ZstRolloutCache:
                     continue
                 discovered.append((_relative_cache_key(p, codex_home, codex_home_resolved=home_resolved), p, sig))
         with self._lock:
-            if self._disc_key != dkey or now >= self._disc_ts:
+            if (not self._home_sig or self._home_sig == str(codex_home)) and now >= self._disc_ts:
                 self._disc_key = dkey
                 self._disc_ts = now
                 self._disc_files = discovered
@@ -2861,14 +3052,19 @@ class ZstRolloutCache:
     def _bg_loop(self) -> None:
         while not self._stop_event.is_set():
             wait_timeout: float | None = None
+            backend_ok = _detect_zstd_backend()["name"] != "unavailable"
             with self._lock:
-                if self._enabled and self._bg_target is not None and self._transient_fails:
+                if backend_ok and self._enabled and self._bg_target is not None and self._transient_fails:
+                    inc_arch = bool(self._bg_target[1])
                     retry_times = [
-                        tf[2] for tf in self._transient_fails.values() if tf[1] < ZST_MAX_TRANSIENT_RETRIES
+                        tf[2]
+                        for k, tf in self._transient_fails.items()
+                        if tf[1] < ZST_MAX_TRANSIENT_RETRIES
+                        and (inc_arch or not k.startswith("archived_sessions/"))
                     ]
                     if retry_times:
                         wait_timeout = max(0.5, min(retry_times) - time.monotonic())
-            # Sleep indefinitely in steady state (zero idle wakeups); wake cleanly once if a transient OSError backoff expires
+            # Sleep indefinitely in steady state (zero idle wakeups); wake cleanly once if an eligible transient backoff expires
             self._wake_event.wait(timeout=wait_timeout)
             self._wake_event.clear()
             if self._stop_event.is_set():
@@ -2912,12 +3108,18 @@ class ZstRolloutCache:
         with self._lock:
             if self._enabled_epoch != run_epoch or (cooperative and not self._enabled):
                 return {} if cooperative else self.get_status(codex_home, include_archived, enabled=self._enabled)
+            # Prune non-discovered transient entries (e.g. unreadable 0111 dirs) so _bg_loop never spin-loops on un-retried keys
+            for tk in list(self._transient_fails.keys()):
+                if tk not in active_keys and (include_archived or not tk.startswith("archived_sessions/")):
+                    self._transient_fails.pop(tk, None)
             pending: list[tuple[str, Path, str]] = []
             for k, p, sig in discovered:
                 ent = self._entries.get(k)
                 if ent is not None and ent.get("sig") == sig:
+                    self._transient_fails.pop(k, None)
                     continue
                 if self._failed_sigs.get(k) == sig:
+                    self._transient_fails.pop(k, None)
                     continue
                 tf = self._transient_fails.get(k)
                 if tf is not None and tf[0] == sig and (tf[1] >= ZST_MAX_TRANSIENT_RETRIES or now_mono < tf[2]):
@@ -3255,7 +3457,11 @@ class CodexUsageStore:
                 recs = cached.get("records") or []
                 qmap = cached.get("quotas") or {}
             else:
-                recs, qmap = parse_rollout_file(p)
+                try:
+                    recs, qmap = parse_rollout_file(p, raise_on_error=True)
+                except OSError:
+                    # Transient read error: skip caching empty records so recovery doesn't require mtime change
+                    continue
                 self._file_entries[key] = {"sig": sig, "records": recs, "quotas": qmap}
                 dirty = True
             plain_raws.extend(recs)

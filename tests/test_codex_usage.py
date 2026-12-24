@@ -15,6 +15,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "codex_usage.py"
@@ -2081,6 +2082,369 @@ console.log("R4_FE_OK");
             res_r4fe = subprocess.run([node_bin, "--input-type=module", "-e", r4_fe_js], cwd=str(ROOT), capture_output=True, text=True, timeout=15)
             self.assertEqual(res_r4fe.returncode, 0, f"R4 FE test failed: {res_r4fe.stderr}")
             self.assertIn("R4_FE_OK", res_r4fe.stdout)
+
+    def test_round5_audit_regressions(self) -> None:
+        """Regression suite for Round 5 audit fixes across backend, service, boot, and frontend."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) [BE-P2-1] _safe_error_text redacts >160-char quoted space paths, escaped \', and Windows C:/ paths before truncating
+            long_path = "/Users/Secret User Name/" + ("sub folder/" * 18) + "target.sqlite"
+            err1 = module._safe_error_text(OSError(f"cannot open '{long_path}' because permission denied"))
+            self.assertNotIn("Secret", err1)
+            self.assertNotIn("target.sqlite", err1)
+            err2 = module._safe_error_text(OSError(r"open '/Users/O\'Brien/file.db' and C:/Users/Alice/AppData/x.db failed"))
+            self.assertNotIn("Brien", err2)
+            self.assertNotIn("Alice", err2)
+
+            # 2) [BE-P2-2] & [BE-P2-3] Depth-isolated JSON tail scanner blocks nested id/role spoofing and handles trailing meta/content-before-id
+            r5_jsonl = root / "rollout-2026-10-23T12-00-00-11111111-2222-3333-4444-555555555555.jsonl"
+            t0_ms = int(datetime(2026, 10, 23, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+            lines = [
+                json.dumps({
+                    "timestamp": "2026-10-23T12:00:00.100Z",
+                    "type": "session_meta",
+                    "payload": {"id": "11111111-2222-3333-4444-555555555555", "originator": "codex_cli_rs"},
+                }),
+                json.dumps({
+                    "timestamp": "2026-10-23T12:00:00.200Z",
+                    "type": "event_msg",
+                    "payload": {"type": "task_started"},
+                }),
+                # >262 KB assistant message whose nested annotations contain spoofed role="user" and id="fake_nested_id"
+                json.dumps({
+                    "timestamp": "2026-10-23T12:00:01.000Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "content": [
+                            {"type": "output_text", "text": "A" * 270_000, "annotations": [{"role": "user", "id": "fake_nested_id"}]}
+                        ],
+                        "role": "assistant",
+                        "id": "real_msg_id_r5",
+                    },
+                }),
+                # >262 KB item_completed with content BEFORE id AND a trailing sibling meta object
+                json.dumps({
+                    "timestamp": "2026-10-23T12:00:02.000Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "started_at_ms": t0_ms + 1200,
+                        "completed_at_ms": t0_ms + 1900,
+                        "item": {
+                            "type": "AgentMessage",
+                            "content": [{"type": "Text", "text": "B" * 270_000}],
+                            "id": "real_agent_item_id",
+                        },
+                        "meta": {"nested": {"k": "v" * 200}},
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-10-23T12:00:02.500Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp_r5_1",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 5000, "cached_input_tokens": 0, "output_tokens": 100, "reasoning_output_tokens": 0},
+                    },
+                }),
+                # >8 KB CommandExecution item_completed with trailing meta >1200 bytes
+                json.dumps({
+                    "timestamp": "2026-10-23T12:00:04.000Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "started_at_ms": t0_ms + 3000,
+                        "completed_at_ms": t0_ms + 3800,
+                        "item": {"type": "CommandExecution", "id": "cmd_r5", "aggregated_output": "C" * 9500},
+                        "meta": {"trace": "X" * 1500},
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-10-23T12:00:05.000Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp_r5_2",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 6000, "cached_input_tokens": 0, "output_tokens": 120, "reasoning_output_tokens": 0},
+                    },
+                }),
+            ]
+            r5_jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            recs, _ = module.parse_rollout_file(r5_jsonl)
+            self.assertEqual(len(recs), 2)
+            # Spoofed nested role="user" must NOT hijack prev_boundary_ms; fake_nested_id must NOT enter item_ids
+            self.assertEqual(recs[0]["prev_boundary_ms"], t0_ms + 200)
+            self.assertNotIn("fake_nested_id", recs[0]["item_ids"])
+            self.assertIn("real_msg_id_r5", recs[0]["item_ids"])
+            self.assertIn("real_agent_item_id", recs[0]["item_ids"])
+            # CommandExecution completed_at_ms preserved even with 1.5KB trailing meta
+            self.assertEqual(recs[1]["prev_boundary_ms"], t0_ms + 3800)
+
+            # 3) [BE-P1-1] _transient_fails pruning when include_archived=False or file matches _entries
+            home_dir = root / "codex_home_p1"
+            (home_dir / "sessions").mkdir(parents=True, exist_ok=True)
+            zcache = module.ZstRolloutCache(allow_background=False)
+            zcache._shard_dir = root / "zst_shards_p1"
+            zcache._shard_dir.mkdir(parents=True, exist_ok=True)
+            zcache._home_sig = str(home_dir)
+            zcache._loaded_disk = True
+            zcache._transient_fails["archived_sessions/2026/old.jsonl.zst"] = ("1:100", 1, time.monotonic() - 10)
+            zcache._transient_fails["sessions/2026/10/23/gone.jsonl.zst"] = ("1:100", 1, time.monotonic() - 10)
+            zcache.index_pending_sync(home_dir, False, budget_sec=1.0)
+            # Stale non-archived transient fail must be pruned; archived transient fail stays ignored when include_archived=False
+            self.assertNotIn("sessions/2026/10/23/gone.jsonl.zst", zcache._transient_fails)
+            zcache.set_enabled(False)
+            self.assertEqual(zcache._transient_fails, {})
+
+            # 4) [BE-P1-2] _load_disk_shards transient OSError must NOT allow _save_dirty_months to wipe unread disk shard
+            shard_dir = root / "zst_shards_p2"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            shard_path = shard_dir / "2026-10.json.gz"
+            original_payload = {
+                "version": module.CACHE_VERSION,
+                "month": "2026-10",
+                "files": {
+                    "sessions/2026/10/01/old.jsonl.zst": {"sig": "1:100", "r": [], "quotas": {}},
+                },
+                "failed": {},
+            }
+            module._atomic_write_json_gz(shard_path, original_payload)
+            zc2 = module.ZstRolloutCache(allow_background=False)
+            zc2._shard_dir = shard_dir
+            real_gzip_open = gzip.open
+            fail_reads = True
+            def flaky_gzip_open(p, mode="rb", *a, **kw):
+                if fail_reads and "r" in str(mode) and Path(p) == shard_path:
+                    raise OSError("simulated EMFILE")
+                return real_gzip_open(p, mode, *a, **kw)
+            gzip.open = flaky_gzip_open  # type: ignore[assignment]
+            try:
+                zc2._load_disk_shards()
+                self.assertIn("2026-10", zc2._unloaded_months)
+                zc2._entries["sessions/2026/10/02/new.jsonl.zst"] = {
+                    "sig": "2:200", "rows": [], "quotas": {}, "month": "2026-10"
+                }
+                # While read still fails, _save_dirty_months MUST skip writing and preserve old shard intact
+                zc2._save_dirty_months({"2026-10"}, expected_epoch=zc2._enabled_epoch)
+            finally:
+                gzip.open = real_gzip_open  # type: ignore[assignment]
+            with gzip.open(shard_path, "rt", encoding="utf-8") as fh:
+                on_disk = json.load(fh)
+            self.assertIn("sessions/2026/10/01/old.jsonl.zst", on_disk["files"])
+            # Once transient OSError clears, _save_dirty_months merges disk + memory safely
+            zc2._save_dirty_months({"2026-10"}, expected_epoch=zc2._enabled_epoch)
+            with gzip.open(shard_path, "rt", encoding="utf-8") as fh:
+                merged = json.load(fh)
+            self.assertIn("sessions/2026/10/01/old.jsonl.zst", merged["files"])
+            self.assertIn("sessions/2026/10/02/new.jsonl.zst", merged["files"])
+            self.assertNotIn("2026-10", zc2._unloaded_months)
+
+            # 5) [BE-P2-5], [BE-P2-6], [BE-P3-3] SqliteTimingStore dead retry span cleanup + corrupt active_by_thread normalization
+            sq = module.SqliteTimingStore()
+            sq._loaded = True
+            base_sec = 1766570400
+            sq._ingest_rows([
+                (1, base_sec, 0, "th-dead", "feedback_tags", 'endpoint="/responses"'),
+                (2, base_sec + 1, 0, "th-dead", "feedback_tags", 'endpoint="/responses"'),
+                # Completes WITHOUT any intermediate Output item -> match_idx is None, MUST drop dead span #1 too
+                (3, base_sec + 3, 0, "th-dead", "feedback_tags", 'last_model_response_id="resp_dead_end"'),
+            ])
+            self.assertNotIn("th-dead", sq._state["active_by_thread"])
+            # Corrupt active_by_thread loaded from cache must normalize without crashing lookup_with_id
+            corrupt_cache = root / "corrupt_sqlite_cache.json"
+            corrupt_cache.write_text(json.dumps({
+                "version": module.CACHE_VERSION,
+                "spans": [],
+                "active_by_thread": {
+                    "th-bad": [
+                        "not-a-dict",
+                        {"send_ms": "bad"},
+                        {"send_ms": 1000, "item_ids": [123, "ok_id"], "reasoning_ranges": {"r1": [1000, 1200], "bad": "x"}},
+                    ],
+                },
+            }), encoding="utf-8")
+            sq2 = module.SqliteTimingStore()
+            sq2._cache_path = corrupt_cache
+            sq2._load_cache()
+            loaded_list = sq2._state["active_by_thread"].get("th-bad", [])
+            self.assertEqual(len(loaded_list), 1)
+            self.assertEqual(loaded_list[0]["item_ids"], ["ok_id"])
+            sp_c, _ = sq2.lookup_with_id(thread_id="th-bad", response_id="", item_ids=["ok_id"], end_ms=2000)
+            self.assertIsNotNone(sp_c)
+
+            # 6) [BE-P2-7] Extreme dates 0001-01-01 / 9999-12-31 safely rejected instead of raising ValueError/OverflowError
+            self.assertIsNone(module.parse_local_date("0001-01-01"))
+            self.assertIsNone(module.parse_local_date("9999-12-31"))
+            self.assertIsNotNone(module.parse_local_date("2026-12-24"))
+
+            # 7) [BE-P3-2] Transiently unreadable plain .jsonl must NOT be cached as empty []
+            store = module.CodexUsageStore()
+            store._file_cache_path = root / "rollout_cache_tr.json"
+            h_tr = root / "codex_home_tr"
+            sess_tr = h_tr / "sessions" / "2026" / "10" / "23"
+            sess_tr.mkdir(parents=True, exist_ok=True)
+            unreadable = sess_tr / "rollout-2026-10-23T12-00-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl"
+            unreadable.write_text("{}\n", encoding="utf-8")
+            real_parse = module.parse_rollout_file
+            old_home_env = os.environ.get("CODEX_HOME")
+            os.environ["CODEX_HOME"] = str(h_tr)
+            def fail_once(path, *, raise_on_error=False):
+                if raise_on_error:
+                    raise OSError("transient busy")
+                return real_parse(path, raise_on_error=raise_on_error)
+            module.parse_rollout_file = fail_once  # type: ignore[assignment]
+            try:
+                store.load({"include_archived": False, "include_zst": False, "use_logs_sqlite": False})
+                self.assertEqual(len(store._file_entries), 0)
+            finally:
+                module.parse_rollout_file = real_parse  # type: ignore[assignment]
+                if old_home_env is None:
+                    os.environ.pop("CODEX_HOME", None)
+                else:
+                    os.environ["CODEX_HOME"] = old_home_env
+
+            # 8) [SVC-P2-9], [SVC-P2-10], [SVC-P3-4], [BOOT-P1-3], [BOOT-P2-8], [BOOT-P3-6], [FE-P2-17], [FE-P3-8]
+            r5_js = r"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import vm from "node:vm";
+import { startServer } from "./service.mjs";
+
+const srv = await startServer({ port: 0 });
+try {
+  // Fetch pageToken from hydrated index
+  const idxRes = await fetch(srv.url);
+  assert.equal(idxRes.status, 200);
+  const idxHtml = await idxRes.text();
+  const tokMatch = /window\.__PAGE_TOKEN__="([0-9a-f]+)"/.exec(idxHtml);
+  assert.ok(tokMatch, "missing __PAGE_TOKEN__");
+  const token = tokMatch[1];
+
+  // HEAD / returns 200 when static assets present
+  const headRes = await fetch(srv.url, { method: "HEAD" });
+  assert.equal(headRes.status, 200);
+
+  // [SVC-P2-9] & [SVC-P2-10] Malformed Forwarded / X-Forwarded-* MUST fail closed (403) even with valid X-Page-Token
+  const malformedCases = [
+    { Forwarded: 'proto=https; host="foo"bar"baz"' },
+    { Forwarded: 'proto=https; host=""; host="evil.example"' },
+    { Forwarded: 'proto=https; host=a.example; host=b.example' },
+    { Forwarded: 'proto=https; garbage_no_eq; host=evil.example' },
+    { "X-Forwarded-Proto": "javascript", "X-Forwarded-Host": "evil.example" },
+    { "X-Forwarded-Proto": "https" },
+  ];
+  for (const extraHeaders of malformedCases) {
+    const r = await fetch(`${srv.url}api/settings`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://evil.example",
+        "X-Page-Token": token,
+        ...extraHeaders,
+      },
+      body: JSON.stringify({ rows_per_page: 25 }),
+    });
+    assert.equal(r.status, 403, `Expected 403 for malformed forwarded headers ${JSON.stringify(extraHeaders)}, got ${r.status}`);
+  }
+
+  // [SVC-P3-4] >128KB hardCutoff delivers complete 413 JSON response cleanly (no premature TCP RST)
+  const bigStatus = await new Promise((resolve, reject) => {
+    const req = http.request(`${srv.url}api/settings`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Page-Token": token,
+        Origin: srv.url.slice(0, -1),
+      },
+    }, (res) => {
+      let data = "";
+      res.on("data", (c) => { data += c; });
+      res.on("end", () => resolve({ status: res.statusCode, body: data }));
+    });
+    req.on("error", (e) => {
+      // Write-side EPIPE after server pauses is normal; wait for response or reject only if no response arrived
+      if (e.code !== "EPIPE" && e.code !== "ECONNRESET") reject(e);
+    });
+    req.end(JSON.stringify({ pad: "A".repeat(160 * 1024) }));
+  });
+  assert.equal(bigStatus.status, 413, `Expected 413 for >128KB body, got ${bigStatus.status}`);
+  const parsed413 = JSON.parse(bigStatus.body);
+  assert.match(parsed413.error, /too large/i);
+} finally {
+  await srv.stop();
+}
+
+// [BOOT-P1-3], [BOOT-P2-8], [BOOT-P3-6] page/boot.js loopback traversal, 4x/5x encoding, and trimmed lang
+const bootSrc = fs.readFileSync("./page/boot.js", "utf8");
+async function runBoot(locHref, svcUrl, helloLang = "en") {
+  let replaced = null;
+  const docEl = { lang: "en" };
+  const ctx = vm.createContext({
+    URL,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    navigator: { language: "en-US" },
+    document: { documentElement: docEl, getElementById: () => null },
+    location: { href: locHref, replace: (u) => { replaced = u; }, reload: () => {} },
+    window: {
+      magpie: {
+        ready: Promise.resolve({ lang: helloLang, theme: "light" }),
+        options: { get: () => Promise.resolve({ port: 3499 }) },
+        service: svcUrl,
+      },
+    },
+  });
+  vm.runInContext(bootSrc, ctx);
+  await new Promise((r) => setTimeout(r, 30));
+  return { replaced, docLang: docEl.lang };
+}
+
+for (const badLoop of [
+  "http://127.0.0.1:8080/_magpie/service/..%2fadmin",
+  "http://127.0.0.1:8080/_magpie/service/",
+  "http://localhost:8080/_magpie/admin",
+  "http://127.0.0.1:8080/_magpie/service/%25252520/",
+  "http://127.0.0.1:8080/_magpie/service/%252525252e%252525252e/admin",
+]) {
+  const res = await runBoot("http://127.0.0.1:8080/_magpie/page/codex-gpt-usage/index.html", badLoop);
+  assert.ok(
+    res.replaced && res.replaced.startsWith("http://127.0.0.1:8080/_magpie/service/codex-gpt-usage/?"),
+    `Loopback malicious service URL was not rejected: ${badLoop} -> ${res.replaced}`
+  );
+}
+const langRes = await runBoot("http://127.0.0.1:8080/_magpie/page/codex-gpt-usage/index.html", "http://127.0.0.1:3499/", "  zh-CN  ");
+assert.equal(langRes.docLang, "zh-CN");
+assert.ok(langRes.replaced.includes("lang=zh"));
+
+// [FE-P2-17] & [FE-P3-8] Frontend axis tick dedup across ~24h midnight & integerOnly speed ticks
+const feSrc = fs.readFileSync("./ui/app.js", "utf8").replace(
+  '  if (document.readyState === "loading") {',
+  '  globalThis.__T5__ = { formatAxisTickLabels, computeNiceYAxis };\n  if (document.readyState === "loading") {'
+);
+const feCtx = vm.createContext({
+  document: { readyState: "complete", getElementById: () => null, addEventListener: () => {} },
+  window: {}, navigator: { language: "zh-CN" }, location: { search: "" }, URLSearchParams,
+});
+vm.runInContext(feSrc, feCtx);
+const day1 = new Date(2026, 11, 23, 10, 0, 0).getTime();
+const cross24 = [0, 4, 8, 12, 16, 20, 24].map((h) => day1 + h * 3600 * 1000);
+const crossLbls = feCtx.__T5__.formatAxisTickLabels(cross24, 24 * 3600 * 1000);
+assert.notEqual(crossLbls[0], crossLbls[crossLbls.length - 1], `~24h cross-midnight must not duplicate endpoints: ${JSON.stringify(crossLbls)}`);
+assert.ok(crossLbls[0].includes("/") && crossLbls[crossLbls.length - 1].includes("/"));
+const spdAxis = feCtx.__T5__.computeNiceYAxis(1.5, { integerOnly: true });
+assert.ok(Number.isInteger(spdAxis.yMax) && spdAxis.yTicks >= 1 && spdAxis.yMax / spdAxis.yTicks >= 1);
+const spdLabels = Array.from({ length: spdAxis.yTicks + 1 }, (_, i) => String(Math.round((spdAxis.yMax / spdAxis.yTicks) * i)));
+assert.equal(new Set(spdLabels).size, spdLabels.length, `Speed integer ticks must be distinct: ${JSON.stringify(spdLabels)}`);
+
+console.log("R5_ALL_OK");
+"""
+            node_bin = shutil.which("node") or "node"
+            res_r5 = subprocess.run([node_bin, "--input-type=module", "-e", r5_js], cwd=str(ROOT), capture_output=True, text=True, timeout=30)
+            self.assertEqual(res_r5.returncode, 0, f"R5 JS/HTTP test failed:\nSTDOUT:\n{res_r5.stdout}\nSTDERR:\n{res_r5.stderr}")
+            self.assertIn("R5_ALL_OK", res_r5.stdout)
 
 
 if __name__ == "__main__":

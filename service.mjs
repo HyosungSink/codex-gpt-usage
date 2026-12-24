@@ -53,9 +53,12 @@ function isValidForwardedHost(rawHost) {
 const VALID_FWD_TOKEN_RE = /^[a-z0-9!#$%&'*+.^_`|~-]+$/i;
 
 function parseRfc7239Forwarded(headerVal) {
-  const s = String(headerVal || "");
+  const s = Array.isArray(headerVal) ? headerVal.join(", ") : String(headerVal || "");
+  if (!s.trim()) return { proto: "", host: "" };
   let proto = "";
   let host = "";
+  let seenProto = false;
+  let seenHost = false;
   // Quote-aware split of the first comma-separated Forwarded element (RFC 7239 §4 / RFC 9110 §5.6.4)
   const segs = [];
   let cur = "";
@@ -95,53 +98,74 @@ function parseRfc7239Forwarded(headerVal) {
     const seg = rawSeg.trim();
     if (!seg) continue;
     const eq = seg.indexOf("=");
-    if (eq <= 0) continue;
+    if (eq <= 0) return { proto: "", host: "" };
     const k = seg.slice(0, eq).trim().toLowerCase();
-    if (!VALID_FWD_TOKEN_RE.test(k)) continue;
+    if (!VALID_FWD_TOKEN_RE.test(k)) return { proto: "", host: "" };
     let v = seg.slice(eq + 1).trim();
-    if (!v) continue;
+    if (!v) return { proto: "", host: "" };
     if (v.startsWith('"')) {
-      if (!v.endsWith('"') || v.length < 2) return { proto: "", host: "" };
+      if (!/^"(?:[^"\\]|\\.)*"$/.test(v)) return { proto: "", host: "" };
       v = v.slice(1, -1).replace(/\\(.)/g, "$1");
-    } else if (/["\s]/.test(v)) {
+      if (!v || /[\x00-\x1f\x7f]/.test(v)) return { proto: "", host: "" };
+    } else if (/["\\\s\x00-\x1f\x7f]/.test(v)) {
       return { proto: "", host: "" };
     }
-    if (k === "proto" && !proto) proto = v.toLowerCase();
-    else if (k === "host" && !host) host = v;
+    if (k === "proto") {
+      if (seenProto) return { proto: "", host: "" };
+      seenProto = true;
+      proto = v.toLowerCase();
+    } else if (k === "host") {
+      if (seenHost) return { proto: "", host: "" };
+      seenHost = true;
+      host = v;
+    }
   }
   return { proto, host };
 }
 
-function parseForwardedOrigin(req) {
-  const remote = String(req?.socket?.remoteAddress || "");
+function parseForwardedOriginInfo(req) {
+  const strHeader = (h) => (Array.isArray(h) ? h.join(",") : String(h || "")).trim();
+  const xfProtoStr = strHeader(req?.headers?.["x-forwarded-proto"]);
+  const xfHostStr = strHeader(req?.headers?.["x-forwarded-host"]);
+  const fwdStr = strHeader(req?.headers?.forwarded);
+  const hasXfHeaders = Boolean(xfProtoStr || xfHostStr);
+  const hasForwardedHeaders = Boolean(hasXfHeaders || fwdStr);
+  if (!hasForwardedHeaders) {
+    return { origin: "", hasForwardedHeaders: false };
+  }
+  const remote = String(req?.socket?.remoteAddress || "").toLowerCase();
   // Fail closed: only trust forwarded headers when the TCP peer is explicitly local loopback
   if (remote !== "127.0.0.1" && remote !== "::1" && remote !== "::ffff:127.0.0.1") {
-    return "";
+    return { origin: "", hasForwardedHeaders: true };
   }
   // Require a complete (proto, host) pair from the same header family — never cross-mix X-Forwarded-* and Forwarded
-  const xfProto = String(req?.headers?.["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
-  const xfHost = String(req?.headers?.["x-forwarded-host"] || "").split(",")[0].trim();
+  const xfProto = xfProtoStr.split(",")[0].trim().toLowerCase();
+  const xfHost = xfHostStr.split(",")[0].trim();
   let rawProto = "";
   let rawHost = "";
-  if (xfProto && xfHost) {
-    rawProto = xfProto;
-    rawHost = xfHost;
+  if (hasXfHeaders) {
+    if (xfProto && xfHost) {
+      rawProto = xfProto;
+      rawHost = xfHost;
+    }
   } else {
-    const rfc = parseRfc7239Forwarded(req?.headers?.forwarded);
+    const rfc = parseRfc7239Forwarded(fwdStr);
     if (rfc.proto && rfc.host) {
       rawProto = rfc.proto;
       rawHost = rfc.host;
     }
   }
   if ((rawProto !== "http" && rawProto !== "https") || !isValidForwardedHost(rawHost)) {
-    return "";
+    return { origin: "", hasForwardedHeaders: true };
   }
   try {
     const parsed = new URL(`${rawProto}://${rawHost}`);
-    if (!parsed.origin || parsed.origin === "null" || parsed.port === "0") return "";
-    return parsed.origin;
+    if (!parsed.origin || parsed.origin === "null" || parsed.port === "0") {
+      return { origin: "", hasForwardedHeaders: true };
+    }
+    return { origin: parsed.origin, hasForwardedHeaders: true };
   } catch {
-    return "";
+    return { origin: "", hasForwardedHeaders: true };
   }
 }
 
@@ -296,6 +320,7 @@ function rejectPendingFor(targetProc, err) {
 
 function stopWorker(targetProc = workerProc, { reason = "", immediate = false, fast = false, isFatalSpawnError = false } = {}) {
   if (!targetProc) return;
+  try { targetProc._clearStdinFallback?.(); } catch {}
   if (workerProc === targetProc) {
     workerProc = null;
   }
@@ -331,6 +356,14 @@ function ensureWorker() {
   }
   if (isWorkerAlive(workerProc)) {
     return workerProc;
+  }
+  if (workerProc) {
+    const staleProc = workerProc;
+    if (staleProc.pid && staleProc.exitCode === null && staleProc.signalCode === null) {
+      stopWorker(staleProc, { reason: "codex worker stdin no longer writable", fast: true });
+    } else {
+      workerProc = null;
+    }
   }
   let proc;
   try {
@@ -408,17 +441,26 @@ function ensureWorker() {
   });
 
   let stdinFallbackTimer = null;
+  const clearStdinFallback = () => {
+    if (stdinFallbackTimer) {
+      clearTimeout(stdinFallbackTimer);
+      stdinFallbackTimer = null;
+    }
+  };
+  proc._clearStdinFallback = clearStdinFallback;
+  proc.once("exit", clearStdinFallback);
+
   proc.stdin.on("error", (err) => {
     err.workerProc = proc;
-    // If spawn failed (!proc.pid), defer to proc.on("error") so ENOENT/EACCES keeps isFatalSpawnError intact
-    if (!proc.pid) return;
+    // Ignore expected shutdown EPIPE and pre-spawn errors so graceful flush timers and ENOENT/EACCES stay intact
+    if (shuttingDown || !proc.pid) return;
     if (err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED") {
       // Worker is closing: detach workerProc for new requests and let proc.on("close") drain stdout & preserve stderr
       if (workerProc === proc) workerProc = null;
       if (!stdinFallbackTimer) {
         stdinFallbackTimer = setTimeout(() => {
           stdinFallbackTimer = null;
-          if (proc.exitCode === null && proc.signalCode === null) {
+          if (!shuttingDown && proc.exitCode === null && proc.signalCode === null) {
             stopWorker(proc, { reason: err?.message || "codex worker stdin closed", fast: true });
           }
         }, 150);
@@ -430,7 +472,7 @@ function ensureWorker() {
   });
 
   proc.on("error", (err) => {
-    if (stdinFallbackTimer) { clearTimeout(stdinFallbackTimer); stdinFallbackTimer = null; }
+    clearStdinFallback();
     err.workerProc = proc;
     const isFatal = err?.code === "ENOENT" || err?.code === "EACCES";
     if (isFatal) {
@@ -444,7 +486,7 @@ function ensureWorker() {
   });
 
   proc.on("close", (code, signal) => {
-    if (stdinFallbackTimer) { clearTimeout(stdinFallbackTimer); stdinFallbackTimer = null; }
+    clearStdinFallback();
     stderrBuf = safeTailChars(stderrBuf + stderrDecoder.end(), MAX_STDERR_CHARS);
     const tailOut = stdoutLineBuf + stdoutDecoder.end();
     stdoutLineBuf = "";
@@ -503,7 +545,17 @@ function shouldRecycleWorker(err) {
   if (!err || err.isWorkerAppError || err.isShutdownError || err.isFatalSpawnError) return false;
   const failedProc = err.workerProc;
   if (!failedProc || workerProc !== failedProc) return false;
-  if (err.timedOut || failedProc.exitCode !== null || failedProc.signalCode !== null || failedProc.killed) return true;
+  if (
+    err.timedOut ||
+    failedProc.exitCode !== null ||
+    failedProc.signalCode !== null ||
+    failedProc.killed ||
+    !failedProc.stdin ||
+    failedProc.stdin.destroyed ||
+    !failedProc.stdin.writable
+  ) {
+    return true;
+  }
   return ![...pending.values()].some((entry) => entry.proc === failedProc);
 }
 
@@ -671,12 +723,34 @@ function sendStatic(res, filePath, type, headOnly = false, extraCsp = "") {
   }
 }
 
+function hasStaticUiAssets() {
+  try {
+    return (
+      statSync(path.join(STATIC, "app.js")).isFile() &&
+      statSync(path.join(STATIC, "style.css")).isFile()
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", port = 3499, extraOrigin = "" } = {}) {
-  if (res.writableEnded || res.destroyed) return;
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   const nonce = randomBytes(16).toString("base64");
   const htmlCsp = buildHtmlCsp(port, nonce, extraOrigin);
-  // Short-circuit HEAD / without spawning a Python query or building inline HTML
+  // Short-circuit HEAD / without spawning a Python query or building inline HTML, while matching GET /'s 503 check
   if (headOnly) {
+    if (!hasStaticUiAssets()) {
+      res.writeHead(503, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": buildHtmlCsp(port, "", extraOrigin),
+      });
+      res.end();
+      return;
+    }
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
@@ -712,7 +786,7 @@ async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", p
     } catch {} finally {
       if (bootTimer) clearTimeout(bootTimer);
     }
-    if (res.writableEnded || res.destroyed) return;
+    if (res.headersSent || res.writableEnded || res.destroyed) return;
     const bootMs = Math.max(1, Date.now() - t0);
     const bootParts = [];
     if (pageToken) bootParts.push(`window.__PAGE_TOKEN__=${safeInlineJson(pageToken)};`);
@@ -731,14 +805,8 @@ async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", p
     res.end(buf);
   } catch {
     if (res.headersSent || res.writableEnded || res.destroyed) return;
-    // Only emit external-asset fallback shell when static/app.js actually exists; otherwise return 503 error page
-    let hasStaticAssets = false;
-    try {
-      statSync(path.join(STATIC, "app.js"));
-      statSync(path.join(STATIC, "style.css"));
-      hasStaticAssets = true;
-    } catch {}
-    if (!hasStaticAssets) {
+    // Only emit external-asset fallback shell when static/app.js & style.css are regular files; otherwise return 503
+    if (!hasStaticUiAssets()) {
       const errMsg = reqLang === "en"
         ? "Static UI assets are missing (run npm run build)."
         : "静态前端资源缺失（请先执行 npm run build）。";
@@ -955,7 +1023,8 @@ export async function startServer({ port = 3499 } = {}) {
       }
 
       const rawOrigin = typeof req.headers.origin === "string" ? req.headers.origin : "";
-      const forwardedOrigin = parseForwardedOrigin(req);
+      const forwardedInfo = parseForwardedOriginInfo(req);
+      const forwardedOrigin = forwardedInfo.origin;
       const isLoopbackOrigin = isAllowedOrigin(rawOrigin);
       const isForwardedOrigin = Boolean(forwardedOrigin && rawOrigin === forwardedOrigin);
       const isNullOrigin = rawOrigin === "null";
@@ -974,6 +1043,7 @@ export async function startServer({ port = 3499 } = {}) {
           sendJson(res, 403, { error: "forbidden origin" });
           return;
         }
+        if (res.headersSent || res.writableEnded || res.destroyed) return;
         const headers = {
           "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
           "Access-Control-Allow-Headers": "Content-Type, X-Page-Token",
@@ -1013,8 +1083,8 @@ export async function startServer({ port = 3499 } = {}) {
         if (method === "POST") {
           const disallowedFetchSite = Boolean(fetchSite && fetchSite !== "same-origin" && fetchSite !== "none");
           // Plain-HTTP LAN `magpie web` omits Sec-Fetch-Site (non-secure context); enforce 192-bit X-Page-Token,
-          // reject cross-site/same-site fetch metadata, and never bypass an explicit forwardedOrigin mismatch.
-          const sameOriginTokenAuth = Boolean(tokenOk && !disallowedFetchSite && !forwardedOrigin);
+          // reject cross-site/same-site fetch metadata, and fail closed whenever forwarded headers were present (valid or malformed).
+          const sameOriginTokenAuth = Boolean(tokenOk && !disallowedFetchSite && !forwardedInfo.hasForwardedHeaders);
           if (((rawOrigin && !reqOrigin) && !sameOriginTokenAuth) || (!reqOrigin && !sameOriginTokenAuth && disallowedFetchSite)) {
             sendJson(res, 403, { error: "forbidden origin" });
             return;
@@ -1027,7 +1097,7 @@ export async function startServer({ port = 3499 } = {}) {
           try {
             body = await readJsonBody(req);
           } catch (error) {
-            if (res.writableEnded || res.destroyed) return;
+            if (res.headersSent || res.writableEnded || res.destroyed) return;
             const status = error?.statusCode || (/too large/i.test(error?.message) ? 413 : 400);
             sendJson(
               res,
@@ -1039,7 +1109,11 @@ export async function startServer({ port = 3499 } = {}) {
             );
             if (error?.hardCutoff) {
               res.once("finish", () => {
-                try { req.socket?.destroy(); } catch {}
+                try { req.socket?.end(); } catch {}
+                const destroyTimer = setTimeout(() => {
+                  try { req.socket?.destroy(); } catch {}
+                }, 200);
+                if (typeof destroyTimer.unref === "function") destroyTimer.unref();
               });
             }
             return;
@@ -1090,7 +1164,7 @@ export async function startServer({ port = 3499 } = {}) {
         return;
       }
       if (url.pathname === "/" || url.pathname === "/index.html") {
-        return sendHydratedIndex(res, url, headOnly, { pageToken, port: actualPort, extraOrigin: forwardedOrigin });
+        return await sendHydratedIndex(res, url, headOnly, { pageToken, port: actualPort, extraOrigin: forwardedOrigin });
       }
       if (url.pathname === "/app.js") {
         return sendStatic(res, path.join(STATIC, "app.js"), "text/javascript; charset=utf-8", headOnly);

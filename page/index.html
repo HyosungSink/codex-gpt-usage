@@ -15,13 +15,14 @@
   .row { display: flex; align-items: center; gap: 10px; }
   .spin { width: 16px; height: 16px; border: 2px solid var(--ring); border-top-color: var(--accent); border-radius: 50%; animation: s .7s linear infinite; }
   .retry { display: none; padding: 6px 14px; border-radius: 8px; border: 1px solid var(--btn-border); background: var(--btn-bg); color: inherit; font: inherit; cursor: pointer; }
+  .retry:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   @keyframes s { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
 </style>
 </head>
 <body>
-<div class="wait">
-  <div class="row"><span class="spin" id="boot-spin"></span><span id="boot-msg">Opening Codex GPT Telemetry…</span></div>
+<div class="wait" role="status" aria-live="polite">
+  <div class="row"><span class="spin" id="boot-spin" aria-hidden="true"></span><span id="boot-msg">Opening Codex GPT Telemetry…</span></div>
   <button class="retry" id="boot-retry" type="button">Retry</button>
 </div>
 <script src="_magpie/bridge.js"></script>

@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.3.4] - 2026-12-24
+
+### Fixed (Round 5 Full-Stack Audit — 32 Findings Resolved)
+- **后端引擎、并发缓存与 JSON 字节快筛加固（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：
+  - 修复 `ZstRolloutCache._bg_loop()` 在关闭 `include_archived` 或命中已缓存/失败签名时残留 `_transient_fails` 导致的 0.5 秒无限自旋风暴；
+  - 修复 `ZstRolloutCache._load_disk_shards()` 遇瞬时 `OSError` 仍置 `_loaded_disk = True` 并在 `_save_dirty_months()` 覆写抹空未读磁盘分片（引入 `_unloaded_months` 集合，落盘前在写锁下补读合并，持续 `OSError` 则跳过写盘）；
+  - 新增逆向 JSON 结构深度扫描器 `_extract_json_tail_depths()`：隔离 `response_item`（depth 2）与 `item_completed`（depth 2 时间戳 / depth 3 `item.id`），杜绝嵌套 `annotations`/`action`/`meta` 伪造 `id`/`role` 与尾随对象/长尾丢时间戳、`content` 先于 `id` 丢 `item_id`；
+  - 修复 `_safe_error_text()` 先截断再脱敏导致带空格长路径、转义引号 `\'` 与 Windows `C:/` 路径泄漏；修复 `SqliteTimingStore.sync_incremental()` 0 批读取仍误清 `last_error`、HTTP 重试无匹配遗留死 span、无 `tid` 兜底受死重试 span 阻断与坏 `active_by_thread` 缓存崩溃无法自愈；限制 `parse_local_date` 年份区间 `1970..2099`；修复 `_discover_zst()` 跨目录切换竞态与 `CodexUsageStore.load()` 普通 `.jsonl` 瞬时 `OSError` 缓存为空列表。
+- **Magpie 服务、反代协议与引导页安全（[`service.mjs`](service.mjs) / [`page/boot.js`](page/boot.js) / [`page/index.html`](page/index.html)）**：
+  - `service.mjs` 补齐 `return await sendHydratedIndex(...)` 消除未捕获 Promise Rejection 风险；`parseRfc7239Forwarded` 对内嵌未转义引号拼接、空值覆盖、重复 `host`/`proto` 与无等号非法段全量 fail-closed；区分「无转发头」与「畸形转发头」堵住 `POST /api/settings` `sameOriginTokenAuth` fail-open 并对 `::FFFF:127.0.0.1` 忽略大小写；
+  - 统一清理 `proc.stdin` `EPIPE` `150ms` 回退定时器并守卫 `shuttingDown`，在 `ensureWorker()` 与 `shouldRecycleWorker()` 主动回收 `stdin` 不可写的孤儿进程；对齐 `HEAD /` 与 `GET /` 在静态资源缺失时均返回 `503`（校验 `.isFile()`），补齐 `res.headersSent` 防护并让 `>128 KB` `hardCutoff` 平滑 `socket.end()` 冲刷完整 `413` 响应；
+  - `page/boot.js` 将路径穿越与空段校验前置到回环判断之前并强制校验回环 `/_magpie/` 路径前缀，解码循环要求收敛（拦截 4×/5× 编码）；`hello.lang` 先 `.trim()` 并同步 `<html lang>`，`page/index.html` 补齐 `role="status"`、`aria-hidden` 与 `:focus-visible`。
+- **前端图表引擎与无障碍交互（[`ui/app.js`](ui/app.js) / [`ui/style.css`](ui/style.css)）**：
+  - 修复触摸屏点击图表后 `onpointerup` 提前清除 `isChartHovered` 致悬浮框被 0ms 延迟渲染或静默轮询抹除，改为保持锁定直至外部点击/滚动 `hideTooltip()` 后冲刷；拆分独立 `deferredSettingsRender` 标志解决设置页延迟渲染永不冲刷；
+  - 修复 `saveSettingsPatch()` 先渲染后置 `settingsInFlight` 触发重复 `/api/data` 请求；请求明细上下页改用稳定 `data-page-dir` 与焦点降级并在 `refresh()` 解耦 `keepScroll` 与焦点恢复；为低速 `speed` 开启 `integerOnly`、极小 `cost` 增加 5 位小数；
+  - 按 `measureText` 动态扩展 Y 轴左右留白防 6 字符刻度裁切，修复线性 X 轴跨午夜 ~24h 首尾同名与 `mdhms` 宽度守卫；分离参考线半透明线条与全不透明文字色（浅色单模型采用 `--accent-strong` 提升对比度）；补齐 `.model-pill-btn` `aria-pressed`、`tablist` 方向键/Home/End 切签与 `tabpanel` 语义、仅填截止日自定义区间生效。
+
 ## [1.3.3] - 2026-12-24
 
 ### Fixed (Round 4 Full-Stack Audit — 33 Findings Resolved)

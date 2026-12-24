@@ -858,7 +858,7 @@
     return `${mo}/${da}`;
   }
 
-  function formatAxisTickLabels(tickTimes, spanMs) {
+  function formatAxisTickLabels(tickTimes, spanMs, { allowWideSec = true } = {}) {
     const fmt = (ms, mode) => {
       const d = new Date(ms);
       const mo = String(d.getMonth() + 1).padStart(2, "0");
@@ -872,17 +872,17 @@
       return formatAxisTime(ms, spanMs);
     };
     let labels = tickTimes.map((ms) => fmt(ms, "auto"));
-    const hasDup = (arr) => arr.some((v, i) => i > 0 && v === arr[i - 1]);
+    const hasAnyDup = (arr) => new Set(arr).size < arr.length;
     const daySet = new Set(tickTimes.map((ms) => {
       const d = new Date(ms);
       return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
     }));
     const sameDay = daySet.size <= 1;
-    if (hasDup(labels)) {
-      const mode = sameDay || spanMs <= 26 * 3600 * 1000 ? "hms" : "mdhm";
+    if (hasAnyDup(labels)) {
+      const mode = sameDay ? "hms" : "mdhm";
       labels = tickTimes.map((ms) => fmt(ms, mode));
-      // Only add MM/DD HH:mm:ss when ticks span multiple days (date prefix cannot resolve sub-second same-day collisions)
-      if (!sameDay && hasDup(labels)) {
+      // Only add MM/DD HH:mm:ss when ticks span multiple days, still collide, and caller confirms wide labels fit
+      if (!sameDay && allowWideSec && hasAnyDup(labels)) {
         labels = tickTimes.map((ms) => fmt(ms, "mdhms"));
       }
     }
@@ -1009,6 +1009,7 @@
     let savedBadgeTimer = null;
     let silentInFlight = false;
     let deferredSilentRender = false;
+    let deferredSettingsRender = false;
     let lastDataFp = "";
     let searchComposing = false;
     let pendingSearchRender = false;
@@ -1083,8 +1084,11 @@
     }
 
     function hideTooltip() {
+      const wasChartHovered = isChartHovered;
       if (tooltipEl) tooltipEl.style.display = "none";
       if (clearChartOverlay) clearChartOverlay();
+      isChartHovered = false;
+      return wasChartHovered;
     }
 
     function hasActiveSelection() {
@@ -1231,7 +1235,23 @@
       );
     }
 
+    function canFlushDeferredSettingsRender() {
+      return Boolean(
+        deferredSettingsRender &&
+        !isEditableFocused() &&
+        !hasActiveSelection() &&
+        !searchComposing &&
+        !pointerDownInMount
+      );
+    }
+
     function flushDeferredSilentRenderSoon() {
+      if (canFlushDeferredSettingsRender()) {
+        deferredSettingsRender = false;
+        if (state.activeTab !== "settings") deferredSilentRender = false;
+        renderPreservingFocusAndScroll();
+        return;
+      }
       if (!canFlushDeferredSilentRender()) return;
       deferredSilentRender = false;
       renderPreservingFocusAndScroll();
@@ -1444,20 +1464,16 @@
         } else {
           if (kind === "settings" && state.activeTab === "settings") {
             if (isEditableFocused()) {
-              deferredSilentRender = true;
+              deferredSettingsRender = true;
               updateZstProgressInPlace(payload);
             } else {
-              deferredSilentRender = false;
+              deferredSettingsRender = false;
               renderPreservingFocusAndScroll();
             }
           } else {
             deferredSilentRender = false;
-            if (keepScroll) {
-              renderPreservingFocusAndScroll();
-            } else {
-              render();
-              window.scrollTo(0, 0);
-            }
+            deferredSettingsRender = false;
+            renderPreservingFocusAndScroll({ keepScroll });
           }
         }
         scheduleAutoRefresh();
@@ -1512,7 +1528,7 @@
         "data-toggle", "data-action", "data-row-key", "data-tab", "data-period",
         "data-metric", "data-ttft-mode", "data-xscale", "data-add", "data-czoom",
         "data-chart-type", "data-req-model", "data-heat-day",
-        "data-page", "data-clear-model",
+        "data-page-dir", "data-page", "data-clear-model",
       ];
       for (const attr of singleAttrs) {
         const val = el.getAttribute(attr);
@@ -1521,27 +1537,55 @@
       return null;
     }
 
-    function renderPreservingFocusAndScroll() {
-      const sy = window.scrollY;
-      const tblScroll = mount.querySelector(".table-scroll")?.scrollLeft || 0;
-      const bdScroll = mount.querySelector(".breakdown-list")?.scrollTop || 0;
+    function restoreFocusTarget(focusSel) {
+      if (!focusSel) return;
+      const tryFocus = (sel) => {
+        try {
+          const el = mount.querySelector(sel);
+          if (el && !el.disabled && typeof el.focus === "function") {
+            el.focus({ preventScroll: true });
+            return true;
+          }
+        } catch {}
+        return false;
+      };
+      if (tryFocus(focusSel)) return;
+      if (focusSel === '[data-page-dir="prev"]') {
+        if (!tryFocus('[data-page-dir="next"]')) tryFocus("#req-page-size");
+      } else if (focusSel === '[data-page-dir="next"]') {
+        if (!tryFocus('[data-page-dir="prev"]')) tryFocus("#req-page-size");
+      } else if (
+        focusSel === '[data-action="range-apply"]' ||
+        focusSel === '[data-action="range-today"]' ||
+        focusSel === "#custom-start" ||
+        focusSel === "#custom-end"
+      ) {
+        tryFocus('[data-action="toggle-custom"]');
+      } else if (focusSel === '[data-clear-model="1"]') {
+        if (!tryFocus('[data-req-model=""]')) tryFocus("#usage-search");
+      }
+    }
+
+    function renderPreservingFocusAndScroll({ keepScroll = true } = {}) {
+      const sy = keepScroll ? window.scrollY : 0;
+      const tblScroll = keepScroll ? (mount.querySelector(".table-scroll")?.scrollLeft || 0) : 0;
+      const bdScroll = keepScroll ? (mount.querySelector(".breakdown-list")?.scrollTop || 0) : 0;
       const focusSel = captureFocusTarget();
       render();
-      if (sy > 0) window.scrollTo(0, sy);
-      if (tblScroll > 0) {
-        const nextTbl = mount.querySelector(".table-scroll");
-        if (nextTbl) nextTbl.scrollLeft = tblScroll;
+      if (keepScroll) {
+        if (sy > 0) window.scrollTo(0, sy);
+        if (tblScroll > 0) {
+          const nextTbl = mount.querySelector(".table-scroll");
+          if (nextTbl) nextTbl.scrollLeft = tblScroll;
+        }
+        if (bdScroll > 0) {
+          const nextBd = mount.querySelector(".breakdown-list");
+          if (nextBd) nextBd.scrollTop = bdScroll;
+        }
+      } else {
+        window.scrollTo(0, 0);
       }
-      if (bdScroll > 0) {
-        const nextBd = mount.querySelector(".breakdown-list");
-        if (nextBd) nextBd.scrollTop = bdScroll;
-      }
-      if (focusSel) {
-        try {
-          const nextEl = mount.querySelector(focusSel);
-          if (nextEl && typeof nextEl.focus === "function") nextEl.focus({ preventScroll: true });
-        } catch {}
-      }
+      restoreFocusTarget(focusSel);
     }
 
     async function flushSettingsQueue() {
@@ -1591,12 +1635,12 @@
           triggeredReload = true;
           if (state.activeTab === "settings") {
             if (canRenderNow) renderPreservingFocusAndScroll();
-            else { updateSaveBadgeInPlace(); deferredSilentRender = true; }
+            else { updateSaveBadgeInPlace(); deferredSettingsRender = true; }
           }
           void refresh({ keepScroll: true, fresh: true, kind: "settings" });
         } else if (state.activeTab === "settings") {
           if (canRenderNow) renderPreservingFocusAndScroll();
-          else { updateSaveBadgeInPlace(); deferredSilentRender = true; }
+          else { updateSaveBadgeInPlace(); deferredSettingsRender = true; }
         } else if (batchHadRowsChange && state.activeTab === "requests") {
           const view = getRequestView(state.data);
           if (view.windowMissing) {
@@ -1605,7 +1649,7 @@
           } else if (canRenderNow) {
             renderPreservingFocusAndScroll();
           } else {
-            deferredSilentRender = true;
+            deferredSettingsRender = true;
           }
         }
         void triggeredReload;
@@ -1634,7 +1678,7 @@
           renderPreservingFocusAndScroll();
         } else {
           updateSaveBadgeInPlace();
-          deferredSilentRender = true;
+          deferredSettingsRender = true;
         }
         if (confirmedNeedsReload) {
           void refresh({ keepScroll: true, fresh: true, kind: "settings" });
@@ -1680,12 +1724,14 @@
       state.saveState = "saving";
       state.saveError = "";
       clearTimeout(savedBadgeTimer);
-      if (!pointerDownInMount && !searchComposing && (forceRender || !isEditableFocused())) {
+      const shouldRenderNow = !pointerDownInMount && !searchComposing && (forceRender || !isEditableFocused());
+      // Start flushSettingsQueue BEFORE synchronous render so settingsInFlight=true blocks duplicate /api/data fetches
+      void flushSettingsQueue();
+      if (shouldRenderNow) {
         renderPreservingFocusAndScroll();
       } else {
         updateSaveBadgeInPlace();
       }
-      void flushSettingsQueue();
     }
 
     function renderOverview(data) {
@@ -2033,11 +2079,11 @@
       const W = Math.max(240, Math.round(rect.width));
       const H = Math.max(220, Math.round(rect.height));
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const padL = metric === "cost" ? 56 : 48;
-      const padR = isDual ? 50 : 16;
+      let padL = metric === "cost" ? 56 : 48;
+      let padR = isDual ? 50 : 16;
       const padT = isDual ? 26 : 16;
       const padB = 28;
-      const plotW = Math.max(60, W - padL - padR);
+      let plotW = Math.max(60, W - padL - padR);
       const plotH = Math.max(80, H - padT - padB);
       const baseY = padT + plotH;
 
@@ -2311,7 +2357,7 @@
       const primaryCeiling = isDual && yCeilingRaw <= 0 ? yCeilingRawR : yCeilingRaw;
       const { yMax, yTicks } = metric === "cache_hit"
         ? { yMax: 100, yTicks: isCacheZoom ? 5 : 4 }
-        : computeNiceYAxis(primaryCeiling, { integerOnly: metric === "requests" });
+        : computeNiceYAxis(primaryCeiling, { integerOnly: metric === "requests" || metric === "speed" });
       const yMaxR = isDual
         ? computeNiceYAxis(yCeilingRawR > 0 ? yCeilingRawR : yMax, { fixedTicks: yTicks }).yMax
         : 0;
@@ -2376,6 +2422,8 @@
         if (v === 0) return "0";
         if (metric === "tokens" || metric === "requests") return compact(v);
         if (metric === "cost") {
+          if (axisMax < 0.0001) return `$${v.toFixed(6)}`;
+          if (axisMax < 0.001) return `$${v.toFixed(5)}`;
           if (axisMax < 0.05) return `$${v.toFixed(4)}`;
           if (axisMax < 1) return `$${v.toFixed(3)}`;
           if (axisMax >= 100) return `$${Math.round(v)}`;
@@ -2391,6 +2439,58 @@
           return `${sec.toFixed(2)}s`;
         }
         return String(v);
+      };
+
+      // Dynamically expand padL/padR via measureText so 6+ char ticks (e.g. 1250ms, 250.0M, $0.00025) never clip
+      ctx.font = `11px ${cFont}`;
+      let maxLeftTickW = 0;
+      if (!isDual || hasVals1) {
+        for (const val of yTickValues) {
+          const tw = ctx.measureText(fmtTickY(val, yMax)).width;
+          if (tw > maxLeftTickW) maxLeftTickW = tw;
+        }
+      }
+      let maxRightTickW = 0;
+      if (isDual) {
+        for (let i = 0; i < yTickValues.length; i++) {
+          const tw = ctx.measureText(fmtTickY((yMaxR / yTicks) * i, yMaxR)).width;
+          if (tw > maxRightTickW) maxRightTickW = tw;
+        }
+      }
+      const nextPadL = Math.min(Math.floor(W * 0.28), Math.max(padL, Math.ceil(maxLeftTickW) + 14));
+      const nextPadR = isDual
+        ? Math.min(Math.floor(W * 0.28), Math.max(padR, Math.ceil(maxRightTickW) + 14))
+        : padR;
+      if (nextPadL !== padL || nextPadR !== padR) {
+        const oldPadL = padL;
+        const oldPlotW = plotW;
+        padL = nextPadL;
+        padR = nextPadR;
+        plotW = Math.max(60, W - padL - padR);
+        const remapX = (x) => padL + ((x - oldPadL) / oldPlotW) * plotW;
+        for (let g = 0; g < M; g++) globalPx[g] = remapX(globalPx[g]);
+        for (const br of breaks) {
+          br.x0 = remapX(br.x0);
+          br.x1 = remapX(br.x1);
+        }
+        for (const s of seriesList) {
+          for (let j = 0; j < s.len; j++) s.px[j] = remapX(s.px[j]);
+        }
+        if (barSlots) {
+          barSlots.slotPx = plotW / barSlots.slotCount;
+          for (let si = 0; si < barSlots.slotCount; si++) {
+            barSlots.slots[si].cx = padL + (si + 0.5) * barSlots.slotPx;
+          }
+        }
+      }
+
+      const canvasTextColor = (col) => {
+        if (dark) return col;
+        const low = String(col || "").toLowerCase();
+        if (low === "#059669") return cs.getPropertyValue("--accent-strong").trim() || "#047857";
+        if (low === "#0891b2") return "#0e7490";
+        if (low === "#d97706") return "#b45309";
+        return col;
       };
 
       // 1. Subtle Idle-Break Seam Bands + '//' baseline notches (compressed active-time axis)
@@ -2441,6 +2541,8 @@
       ctx.textBaseline = "middle";
       const rightHeaderColor = seriesList.length === 1 ? getDurColor(seriesList[0]) : cMuted;
       const leftHeaderColor = seriesList.length === 1 && isDual ? seriesList[0].color : cMuted;
+      const rightTextColor = seriesList.length === 1 ? canvasTextColor(rightHeaderColor) : cMuted;
+      const leftTextColor = seriesList.length === 1 && isDual ? canvasTextColor(leftHeaderColor) : cMuted;
 
       for (let i = 0; i < yTickValues.length; i++) {
         const val = yTickValues[i];
@@ -2466,7 +2568,7 @@
         }
         if (isDual) {
           const valR = (yMaxR / yTicks) * i;
-          ctx.fillStyle = seriesList.length === 1 ? colorToRgba(rightHeaderColor, 0.85) : cMuted;
+          ctx.fillStyle = seriesList.length === 1 ? rightTextColor : cMuted;
           ctx.textAlign = "left";
           ctx.fillText(fmtTickY(valR, yMaxR), W - padR + 8, y);
         }
@@ -2484,12 +2586,12 @@
         ctx.moveTo(padL, headerY);
         ctx.lineTo(padL + 12, headerY);
         ctx.stroke();
-        ctx.fillStyle = leftHeaderColor;
+        ctx.fillStyle = leftTextColor;
         ctx.textAlign = "left";
         const leftLbl = !hasVals1 ? tr.axisTtftNone : (shortDual ? tr.axisTtftLeftShort : tr.axisTtftLeft);
         ctx.fillText(leftLbl, padL + 16, headerY);
 
-        ctx.fillStyle = rightHeaderColor;
+        ctx.fillStyle = rightTextColor;
         ctx.textAlign = "right";
         const rightLbl = shortDual ? tr.axisDurRightShort : tr.axisDurRight;
         ctx.fillText(rightLbl, W - padR - 17, headerY);
@@ -2586,7 +2688,14 @@
         for (let i = 0; i <= xTickCount; i++) {
           linTimes.push(domainStart + (i / xTickCount) * spanMs);
         }
-        const linLabels = formatAxisTickLabels(linTimes, spanMs);
+        let linLabels = formatAxisTickLabels(linTimes, spanMs, { allowWideSec: true });
+        if (
+          xTickCount > 0 &&
+          linLabels[0].length > 11 &&
+          ctx.measureText(linLabels[0]).width + ctx.measureText(linLabels[xTickCount]).width + 10 > plotW
+        ) {
+          linLabels = formatAxisTickLabels(linTimes, spanMs, { allowWideSec: false });
+        }
         const firstLbl = linLabels[0];
         const lastLbl = linLabels[xTickCount];
         const firstRightEdge = padL + ctx.measureText(firstLbl).width;
@@ -3013,8 +3122,8 @@
         }
       }
 
-      // 5. Average Reference Line(s) for instantaneous metrics
-      const drawRefLine = (yPos, label, align, strokeColor, dash) => {
+      // 5. Average Reference Line(s) for instantaneous metrics (separate translucent stroke from full-opacity WCAG AA label text)
+      const drawRefLine = (yPos, label, align, strokeColor, textColor, dash) => {
         const refY = Math.round(yPos) + 0.5;
         ctx.save();
         ctx.beginPath();
@@ -3028,9 +3137,9 @@
         const tw = ctx.measureText(label).width;
         const bx = align === "left" ? padL + 6 : W - padR - tw - 12;
         const by = refY - 19 >= padT + 2 ? refY - 19 : Math.min(baseY - 18, refY + 4);
-        ctx.fillStyle = colorToRgba(cSurface, 0.9);
+        ctx.fillStyle = colorToRgba(cSurface, 0.94);
         ctx.fillRect(bx, by, tw + 10, 16);
-        ctx.fillStyle = strokeColor;
+        ctx.fillStyle = textColor;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
         ctx.fillText(label, bx + 5, by + 8);
@@ -3044,6 +3153,7 @@
             tr.avgRefTtft(fmtSec(refAvg, state.lang)),
             "left",
             seriesList.length === 1 ? colorToRgba(leftHeaderColor, 0.82) : colorToRgba(cMuted, 0.72),
+            seriesList.length === 1 ? leftTextColor : cMuted,
             [5, 4]
           );
         }
@@ -3053,6 +3163,7 @@
             tr.avgRefDur(fmtSec(refAvgR, state.lang)),
             "right",
             seriesList.length === 1 ? colorToRgba(rightHeaderColor, 0.85) : colorToRgba(cMuted, 0.65),
+            seriesList.length === 1 ? rightTextColor : cMuted,
             [2, 3]
           );
         }
@@ -3062,7 +3173,7 @@
           : metric === "cache_hit"
             ? `${refAvg.toFixed(1)}%`
             : fmtSec(refAvg, state.lang);
-        drawRefLine(yFor(refAvg), tr.avgRef(refText), "right", colorToRgba(cMuted, 0.68), [5, 4]);
+        drawRefLine(yFor(refAvg), tr.avgRef(refText), "right", colorToRgba(cMuted, 0.68), cMuted, [5, 4]);
       }
 
       ctx.restore();
@@ -3080,7 +3191,7 @@
         const my = (clientY - box.top) * (H / box.height);
         if (mx < padL - 6 || mx > W - padR + 6 || my < padT - 6 || my > baseY + 6) {
           octx.clearRect(0, 0, W, H);
-          hideTooltip();
+          if (hideTooltip()) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
           return;
         }
 
@@ -3275,10 +3386,7 @@
         }
         octx.clearRect(0, 0, W, H);
         if (tooltipEl) tooltipEl.style.display = "none";
-        if (canFlushDeferredSilentRender()) {
-          deferredSilentRender = false;
-          renderPreservingFocusAndScroll();
-        }
+        flushDeferredSilentRenderSoon();
       };
       clearChartOverlay = () => {
         isChartHovered = false;
@@ -3300,12 +3408,6 @@
       };
       overCanvas.onpointermove = scheduleHover;
       overCanvas.onpointerdown = scheduleHover;
-      overCanvas.onpointerup = (ev) => {
-        // Touch taps do not fire pointerleave; release hover lock so silent polling is not permanently deferred
-        if (ev.pointerType && ev.pointerType !== "mouse") {
-          isChartHovered = false;
-        }
-      };
       overCanvas.onpointerleave = clearHover;
       overCanvas.onpointercancel = clearHover;
     }
@@ -3359,8 +3461,8 @@
       const models = data.models || [];
       const modelBar = models.length > 1
         ? `<div class="model-filter-bar">
-             <button class="model-pill-btn${!state.selectedModel ? " active" : ""}" data-req-model="" type="button">${esc(tr.allModels)} (${tot.requests || 0})</button>
-             ${models.map((m) => `<button class="model-pill-btn${state.selectedModel === m.model ? " active" : ""}" data-req-model="${esc(m.model)}" type="button"><span class="model-dot" style="background:${hashColor(m.model)}"></span><span>${esc(m.model)} (${m.requests})</span></button>`).join("")}
+             <button class="model-pill-btn${!state.selectedModel ? " active" : ""}" data-req-model="" aria-pressed="${!state.selectedModel ? "true" : "false"}" type="button">${esc(tr.allModels)} (${tot.requests || 0})</button>
+             ${models.map((m) => `<button class="model-pill-btn${state.selectedModel === m.model ? " active" : ""}" data-req-model="${esc(m.model)}" aria-pressed="${state.selectedModel === m.model ? "true" : "false"}" type="button"><span class="model-dot" style="background:${hashColor(m.model)}"></span><span>${esc(m.model)} (${m.requests})</span></button>`).join("")}
            </div>`
         : "";
 
@@ -3471,9 +3573,9 @@
                 </label>
               </div>
               <div class="pagination-controls">
-                <button class="page-btn" data-page="${esc(view.page - 1)}" ${view.page <= 1 ? "disabled" : ""} type="button">‹ ${esc(tr.prev)}</button>
+                <button class="page-btn" data-page-dir="prev" data-page="${esc(view.page - 1)}" ${view.page <= 1 ? "disabled" : ""} type="button">‹ ${esc(tr.prev)}</button>
                 <span class="num">${Number(view.page) || 1} / ${Number(view.totalPages) || 1}</span>
-                <button class="page-btn" data-page="${esc(view.page + 1)}" ${view.page >= view.totalPages ? "disabled" : ""} type="button">${esc(tr.next)} ›</button>
+                <button class="page-btn" data-page-dir="next" data-page="${esc(view.page + 1)}" ${view.page >= view.totalPages ? "disabled" : ""} type="button">${esc(tr.next)} ›</button>
               </div>
             </div>
           </div>
@@ -3685,9 +3787,9 @@
           <header class="topbar">
             <div class="topbar-left">
               <nav class="page-tabs" role="tablist" aria-label="${esc(tr.navLabel)}">
-                <button class="page-tab${state.activeTab === "overview" ? " active" : ""}" role="tab" aria-selected="${state.activeTab === "overview" ? "true" : "false"}" data-tab="overview" type="button">${ICONS.overview}<span>${esc(tr.tabOverview)}</span></button>
-                <button class="page-tab${state.activeTab === "requests" ? " active" : ""}" role="tab" aria-selected="${state.activeTab === "requests" ? "true" : "false"}" data-tab="requests" type="button">${ICONS.list}<span>${esc(tr.tabRequests)}</span><span class="tab-count num">${Number(data.requests_total) || 0}</span></button>
-                <button class="page-tab${state.activeTab === "settings" ? " active" : ""}" role="tab" aria-selected="${state.activeTab === "settings" ? "true" : "false"}" data-tab="settings" type="button">${ICONS.settings}<span>${esc(tr.tabSettings)}</span></button>
+                <button class="page-tab${state.activeTab === "overview" ? " active" : ""}" id="tab-overview" role="tab" aria-selected="${state.activeTab === "overview" ? "true" : "false"}" aria-controls="panel-overview" tabindex="${state.activeTab === "overview" ? "0" : "-1"}" data-tab="overview" type="button">${ICONS.overview}<span>${esc(tr.tabOverview)}</span></button>
+                <button class="page-tab${state.activeTab === "requests" ? " active" : ""}" id="tab-requests" role="tab" aria-selected="${state.activeTab === "requests" ? "true" : "false"}" aria-controls="panel-requests" tabindex="${state.activeTab === "requests" ? "0" : "-1"}" data-tab="requests" type="button">${ICONS.list}<span>${esc(tr.tabRequests)}</span><span class="tab-count num">${Number(data.requests_total) || 0}</span></button>
+                <button class="page-tab${state.activeTab === "settings" ? " active" : ""}" id="tab-settings" role="tab" aria-selected="${state.activeTab === "settings" ? "true" : "false"}" aria-controls="panel-settings" tabindex="${state.activeTab === "settings" ? "0" : "-1"}" data-tab="settings" type="button">${ICONS.settings}<span>${esc(tr.tabSettings)}</span></button>
               </nav>
               <div class="brand-inline">
                 <span class="mode-badge${badge.cls}" data-mode-key="${esc(`mode-badge${badge.cls}|${badge.title || ""}|${badge.label}`)}"${badge.title ? ` title="${esc(badge.title)}"` : ""}><span class="mode-dot" aria-hidden="true"></span>${esc(badge.label)}</span>
@@ -3704,12 +3806,13 @@
           ${state.error ? `<div class="error-banner" role="alert"><span>${esc(state.error)}</span><button class="more-btn" data-action="refresh" type="button">${esc(tr.retry)}</button></div>` : ""}
           ${state.activeTab !== "settings" && state.saveState === "error" ? `<div class="error-banner" role="alert"><span>${esc(tr.settings.saveError)}${state.saveError ? `${state.lang === "zh" ? "：" : ": "}${esc(state.saveError)}` : ""}</span><button class="more-btn" data-action="dismiss-save-err" type="button" aria-label="${esc(tr.dismiss)}">×</button></div>` : ""}
           ${customBar}
-          ${bodyHtml}
+          <main id="panel-${state.activeTab}" role="tabpanel" aria-labelledby="tab-${state.activeTab}">${bodyHtml}</main>
           <footer class="foot">
             <span id="foot-note">${esc(tr.footerNote(data.files || 0, sq, zst))}</span>
           </footer>
         </div>`;
 
+      deferredSettingsRender = false;
       if (searchFocused) {
         const inp = mount.querySelector("#usage-search");
         if (inp) {
@@ -3725,8 +3828,8 @@
         chartResizeObserver.disconnect();
         chartResizeObserver = null;
       }
-      // If requests view needs a server refetch or wider/shifted window (skip while settings POST is in flight to avoid duplicate fetch)
-      if (state.activeTab === "requests" && !state.loading && !settingsInFlight) {
+      // If requests view needs a server refetch or wider/shifted window (skip while settings POST is queued/in-flight to avoid duplicate fetch)
+      if (state.activeTab === "requests" && !state.loading && !settingsInFlight && !queuedPatch && !queuedReset) {
         const view = getRequestView(data);
         if (needsServerRefetch(data)) {
           const refKey = `refetch|${state.period}|${state.customStart}|${state.customEnd}|${state.selectedModel || ""}|${state.search.trim()}`;
@@ -3780,6 +3883,7 @@
           const next = btn.getAttribute("data-tab");
           if (next && next !== state.activeTab) {
             state.activeTab = next;
+            if (typeof btn.focus === "function") btn.focus({ preventScroll: true });
             if (next === "requests" && needsServerRefetch(state.data)) {
               state.page = 1;
               state.fetchOffset = 0;
@@ -3787,13 +3891,29 @@
               return;
             }
             deferredSilentRender = false;
-            render();
-            window.scrollTo(0, 0);
-            const nextTabEl = mount.querySelector(`[data-tab="${next}"]`);
-            if (nextTabEl && typeof nextTabEl.focus === "function") nextTabEl.focus({ preventScroll: true });
+            deferredSettingsRender = false;
+            renderPreservingFocusAndScroll({ keepScroll: false });
           }
         });
       });
+
+      const tablistEl = mount.querySelector("[role='tablist']");
+      if (tablistEl) {
+        const tabOrder = ["overview", "requests", "settings"];
+        tablistEl.addEventListener("keydown", (ev) => {
+          const idx = tabOrder.indexOf(state.activeTab);
+          if (idx < 0) return;
+          let nextIdx = -1;
+          if (ev.key === "ArrowRight") nextIdx = (idx + 1) % tabOrder.length;
+          else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + tabOrder.length) % tabOrder.length;
+          else if (ev.key === "Home") nextIdx = 0;
+          else if (ev.key === "End") nextIdx = tabOrder.length - 1;
+          if (nextIdx < 0 || nextIdx === idx) return;
+          ev.preventDefault();
+          const nextBtn = mount.querySelector(`[data-tab="${tabOrder[nextIdx]}"]`);
+          if (nextBtn) nextBtn.click();
+        });
+      }
 
       mount.querySelectorAll("[data-period]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -3817,12 +3937,14 @@
       }
 
       const applyRange = () => {
-        const s = mount.querySelector("#custom-start")?.value?.trim() || "";
-        const e = mount.querySelector("#custom-end")?.value?.trim() || s;
-        if (!s) return;
+        const rawS = mount.querySelector("#custom-start")?.value?.trim() || "";
+        const rawE = mount.querySelector("#custom-end")?.value?.trim() || "";
+        if (!rawS && !rawE) return;
+        const s = rawS || rawE;
+        const e = rawE || rawS;
         state.period = "custom";
         state.customStart = s;
-        state.customEnd = e || s;
+        state.customEnd = e;
         state.rangeOpen = false;
         state.page = 1;
         state.fetchOffset = 0;
@@ -4130,10 +4252,10 @@
       if (ev.pointerType === "mouse" && ev.button !== 0) return;
       pointerDownInMount = true;
     }, true);
-    // Dismiss pinned touch chart tooltip when tapping anywhere outside the overlay canvas
+    // Dismiss pinned touch chart tooltip when tapping anywhere outside the overlay canvas, then flush deferred silent render
     window.addEventListener("pointerdown", (ev) => {
       if (tooltipEl && tooltipEl.style.display === "block" && ev.target?.id !== "c-over") {
-        hideTooltip();
+        if (hideTooltip()) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
       }
     }, true);
     const onPointerRelease = () => {
@@ -4147,14 +4269,16 @@
     window.addEventListener("dragstart", onPointerRelease, true);
     window.addEventListener("blur", onPointerRelease);
     document.addEventListener("selectionchange", () => {
-      if (deferredSilentRender && !pointerDownInMount && !hasActiveSelection()) {
+      if ((deferredSilentRender || deferredSettingsRender) && !pointerDownInMount && !hasActiveSelection()) {
         setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
       }
     });
     mount.addEventListener("focusout", () => {
       setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
     });
-    window.addEventListener("scroll", hideTooltip, { passive: true });
+    window.addEventListener("scroll", () => {
+      if (hideTooltip()) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
+    }, { passive: true });
     if (window.matchMedia) {
       const mql = window.matchMedia("(prefers-color-scheme: dark)");
       const onThemeChange = () => {

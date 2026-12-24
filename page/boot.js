@@ -17,6 +17,12 @@
     if (typeof document === "undefined" || errorTimer !== null) return;
     errorTimer = setTimeout(showError, 6000);
   };
+  const syncDocLang = () => {
+    if (typeof document !== "undefined" && document.documentElement) {
+      document.documentElement.lang = curLang === "zh" ? "zh-CN" : "en";
+    }
+  };
+  syncDocLang();
   if (msgEl) msgEl.textContent = curLang === "zh" ? "正在打开 Codex GPT 观测…" : "Opening Codex GPT Telemetry…";
   if (retryEl) {
     retryEl.textContent = curLang === "zh" ? "重试" : "Retry";
@@ -55,11 +61,12 @@
   };
   const hasUnsafePathSegment = (rawPath) => {
     const pathOnly = String(rawPath || "").split(/[?#]/)[0];
-    if (/\\|%5c|%00|[\x00-\x1f\x7f]/i.test(pathOnly)) return true;
-    const parts = pathOnly.split(/(?:\/|%2f)/i);
+    if (/\\|%2f|%5c|%00|[\x00-\x1f\x7f]/i.test(pathOnly)) return true;
+    const parts = pathOnly.split("/");
     for (const part of parts) {
       if (!part) continue;
       let cur = part;
+      let converged = false;
       for (let i = 0; i < 3; i++) {
         let next;
         try {
@@ -68,9 +75,13 @@
           return true;
         }
         if (/[\x00-\x1f\x7f]|\\|\//.test(next)) return true;
-        if (next === cur) break;
+        if (next === cur) {
+          converged = true;
+          break;
+        }
         cur = next;
       }
+      if (!converged) return true;
       if (/%2e|%2f|%5c|%00/i.test(cur)) return true;
       const norm = cur.trim();
       if (!norm || norm === "." || norm === "..") {
@@ -92,6 +103,16 @@
   const isAllowedServiceUrl = (candidate, rawInput = "") => {
     if (!candidate || candidate.username || candidate.password) return false;
     if (rawInput && /\\/.test(String(rawInput))) return false;
+    const rawPath = rawInput ? extractRawPath(rawInput) : "";
+    if (hasUnsafePathSegment(candidate.pathname) || (rawPath && hasUnsafePathSegment(rawPath))) {
+      return false;
+    }
+    const touchesMagpiePath =
+      /^\/_magpie(?:\/|$)/i.test(candidate.pathname) ||
+      /^\/_magpie(?:\/|$)/i.test(rawPath);
+    if (touchesMagpiePath && !/^\/_magpie\/service\/[^/]+(?:\/|$)/.test(candidate.pathname)) {
+      return false;
+    }
     if (candidate.protocol === "http:" && isLoopbackHost(candidate.hostname)) return true;
     // Allow official `magpie web` reverse-proxied service on the same origin with a strict non-empty plugin segment
     try {
@@ -99,9 +120,7 @@
       if (
         (candidate.protocol === "http:" || candidate.protocol === "https:") &&
         candidate.origin === loc.origin &&
-        /^\/_magpie\/service\/[^/]+(?:\/|$)/.test(candidate.pathname) &&
-        !hasUnsafePathSegment(candidate.pathname) &&
-        (!rawInput || !hasUnsafePathSegment(extractRawPath(rawInput)))
+        /^\/_magpie\/service\/[^/]+(?:\/|$)/.test(candidate.pathname)
       ) {
         return true;
       }
@@ -136,8 +155,9 @@
 
     const hello = helloRes.status === "fulfilled" ? helloRes.value : null;
     if (typeof hello?.lang === "string" && hello.lang.trim()) {
-      lang = hello.lang.toLowerCase().startsWith("zh") ? "zh" : "en";
+      lang = hello.lang.trim().toLowerCase().startsWith("zh") ? "zh" : "en";
       curLang = lang;
+      syncDocLang();
       if (msgEl) msgEl.textContent = curLang === "zh" ? "正在打开 Codex GPT 观测…" : "Opening Codex GPT Telemetry…";
       if (retryEl) retryEl.textContent = curLang === "zh" ? "重试" : "Retry";
     }
