@@ -2252,7 +2252,10 @@
 
       // Shared X pixel coordinates (Gemini overflow-safe active compression with idle-break seams)
       const globalPx = new Float64Array(M);
-      const idleThresholdMs = rawSpanMs >= 6 * 3600e3 ? 30 * 60e3 : rawSpanMs >= 60 * 60e3 ? 10 * 60e3 : 3 * 60e3;
+      const baseIdleMs = rawSpanMs >= 6 * 3600e3 ? 30 * 60e3 : rawSpanMs >= 60 * 60e3 ? 10 * 60e3 : 3 * 60e3;
+      const idleThresholdMs = decoded.bucketed
+        ? Math.max(baseIdleMs, (rawSpanMs / 1200) * 3.0)
+        : baseIdleMs;
       const breaks = [];
       let domainStart = minTs;
       let domainEnd = maxTs;
@@ -2275,7 +2278,7 @@
               : innerW / breakCount)
           : 0;
         const totalBreakPx = breakCount * breakPx;
-        const activePxBudget = Math.max(20, innerW - totalBreakPx);
+        const activePxBudget = Math.max(0, innerW - totalBreakPx);
         const weightScale = activeWeightSum > 0 ? activePxBudget / activeWeightSum : 0;
 
         let curX = padL + marginPx;

@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.11] - 2026-12-24
+
+### Fixed
+- **「压缩空闲」横轴分桶粒度感知与零溢出预算（[`ui/app.js`](ui/app.js)）**：
+  - 当「全部」等超长跨度视图启用 `1200` 时间槽分桶（`decoded.bucketed`）时，将 `idleThresholdMs` 从固定 30 分钟升级为 `Math.max(baseIdleMs, (rawSpanMs / 1200) * 3.0)`，避免数月跨度下连续相邻时间桶被误判为数百个空闲断点导致瞬时曲线被切碎；同步将 `activePxBudget` 下限收紧为 `Math.max(0, innerW - totalBreakPx)` 保持严格像素守恒。
+
 ## [1.3.10] - 2026-12-24
 
 ### Fixed

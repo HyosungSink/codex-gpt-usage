@@ -2803,6 +2803,10 @@ console.log("R5_ALL_OK");
                 self.assertEqual(saved_cache.get("parser_rev"), module.PARSER_REV)
             finally:
                 self._restore_env(old_env)
+        # Verify bucket-aware idleThresholdMs in ui/app.js (v1.3.11)
+        app_src = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("decoded.bucketed", app_src)
+        self.assertIn("(rawSpanMs / 1200) * 3.0", app_src)
 
 
 if __name__ == "__main__":
