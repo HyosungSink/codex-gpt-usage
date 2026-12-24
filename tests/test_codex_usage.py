@@ -861,15 +861,57 @@ try {
   const rfcCsp = rRfc7239.headers.get("content-security-policy") || "";
   assert.ok(rfcCsp.includes("https://magpie-lan.local:8443"), `Expected RFC 7239 Forwarded origin in CSP: ${rfcCsp}`);
 
+  // Round 4 service.mjs hardening:
+  // 1) Quoted ; and , in RFC 7239 Forwarded must NOT smuggle params or truncate valid header
+  const rQuotedSemi = await fetch(`http://127.0.0.1:${s2.port}/`, {
+    headers: { Forwarded: 'by="a;proto=http;host=evil.example;b=1";proto=https;host="magpie-lan.local:8443"' },
+  });
+  const quotedSemiCsp = rQuotedSemi.headers.get("content-security-policy") || "";
+  assert.ok(!quotedSemiCsp.includes("evil.example"), `Quoted semicolon smuggled host into CSP: ${quotedSemiCsp}`);
+  assert.ok(quotedSemiCsp.includes("https://magpie-lan.local:8443"), `Real Forwarded host lost: ${quotedSemiCsp}`);
+
+  const rQuotedComma = await fetch(`http://127.0.0.1:${s2.port}/`, {
+    headers: { Forwarded: 'by="proxy,1";proto=https;host="magpie-lan.local:8443"' },
+  });
+  assert.ok((rQuotedComma.headers.get("content-security-policy") || "").includes("https://magpie-lan.local:8443"));
+
+  // 2) Cross-family X-Forwarded-* + Forwarded mixing must NOT synthesize an origin
+  const rCrossMix = await fetch(`http://127.0.0.1:${s2.port}/`, {
+    headers: { "X-Forwarded-Proto": "https", Forwarded: "host=evil.example" },
+  });
+  assert.ok(!(rCrossMix.headers.get("content-security-policy") || "").includes("evil.example"));
+
+  // 3) POST /api/settings with known forwardedOrigin + contradicting Origin + X-Page-Token (no Sec-Fetch-Site) -> 403
+  const fwdMismatch = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Forwarded-Proto": "https",
+      "X-Forwarded-Host": "magpie.local",
+      Origin: "http://evil.example",
+      "X-Page-Token": tokM[1],
+    },
+    body: JSON.stringify({ include_zst: false }),
+  });
+  assert.equal(fwdMismatch.status, 403);
+
+  // 4) Real stale-generation stop() test directly via service.mjs startServer (not cached index.mjs stopOnce)
+  const { startServer } = await import("./service.mjs");
+  const rawA = await startServer({ port: 0 });
+  const rawB = await startServer({ port: 0 });
+  // Spawn a live worker on rawB before calling stale rawA.stop()
+  const rLiveB = await fetch(`http://127.0.0.1:${rawB.port}/api/data?period=today`);
+  assert.equal(rLiveB.status, 200);
+  const tStaleStop = Date.now();
+  await rawA.stop();
+  assert.ok(Date.now() - tStaleStop < 500, "Stale generation rawA.stop() must not wait on rawB live worker");
+  await rawB.stop();
+
   // Live port-change recycling in index.mjs without explicit s2.stop()
   const p3 = await getFreePort();
   const s3 = await plugin.server(null, { port: p3 });
   assert.equal(s3.port, p3);
   assert.notEqual(s3, s2);
-  // Stale s2.stop() must return promptly without waiting on s3's live worker
-  const tStop0 = Date.now();
-  await s2.stop();
-  assert.ok(Date.now() - tStop0 < 800, "Stale server stop() must not block on newer generation worker");
   await s3.stop();
 } finally {
   await s2.stop();
@@ -938,12 +980,16 @@ const u4 = await runBoot(
 );
 assert.equal(u4, "https://magpie.local/_magpie/service/codex-gpt-usage/?lang=zh");
 
-// Round 3 boot.js hardening: reject encoded path traversal (%2f / %2e%2e) & bare /_magpie/service/
+// Round 3 + Round 4 boot.js hardening: reject encoded/backslash/whitespace/NUL/triple-encoded traversal & bare /_magpie/service/
 for (const badSvc of [
   "https://magpie.local/_magpie/service/..%2fevil",
   "https://magpie.local/_magpie/service/%2e%2e/evil",
   "https://magpie.local/_magpie/service/codex-gpt-usage/..%2fadmin",
   "https://magpie.local/_magpie/service/",
+  "https://magpie.local\\_magpie\\service\\codex\\..\\other\\",
+  "https://magpie.local/_magpie/service/%20/",
+  "https://magpie.local/_magpie/service/..%00/",
+  "https://magpie.local/_magpie/service/%25252e%25252e/",
 ]) {
   const uBad = await runBoot(
     {
@@ -955,6 +1001,17 @@ for (const badSvc of [
   );
   assert.equal(uBad, "https://magpie.local/_magpie/service/codex-gpt-usage/?lang=en", `Must reject ${badSvc}`);
 }
+
+// Slashless /_magpie/service/<id> must be accepted and normalized with trailing "/"
+const uSlashless = await runBoot(
+  {
+    ready: Promise.resolve({ lang: "en" }),
+    options: { get: () => Promise.resolve({}) },
+    service: "https://magpie.local/_magpie/service/codex-gpt-usage",
+  },
+  "https://magpie.local/_magpie/page/other-slug/index.html"
+);
+assert.equal(uSlashless, "https://magpie.local/_magpie/service/codex-gpt-usage/?lang=en");
 
 // Verify showError uses host hello.lang rather than stale navigator.language
 const errMsgText = await new Promise((resolve) => {
@@ -1826,7 +1883,7 @@ console.log("FRONTEND_VM_OK");
                     else:
                         os.environ[k] = v
 
-            # [SVC-P1-6] ENOENT fast-fail: verify service.mjs fails immediately on missing python3 without double-spawning
+            # [SVC-P1-6] & [SVC-P3-3] ENOENT fast-fail + same-tick stop() must not stall 2100ms
             enoent_js = r"""
 import assert from "node:assert/strict";
 import { startServer } from "./service.mjs";
@@ -1840,6 +1897,13 @@ try {
   const body = await r.json();
   assert.match(String(body.error || ""), /ENOENT|spawn/i);
   assert.ok(elapsed < 1500, `Expected fast fail on ENOENT, took ${elapsed}ms`);
+  // Trigger same-tick spawn fail followed immediately by s.stop()
+  const pFail = fetch(`http://127.0.0.1:${s.port}/api/data?period=today`).catch(() => null);
+  const ts = Date.now();
+  await s.stop();
+  const stopMs = Date.now() - ts;
+  await pFail;
+  assert.ok(stopMs < 800, `stop() on failed spawn stalled for ${stopMs}ms`);
 } finally {
   await s.stop();
 }
@@ -1859,6 +1923,164 @@ console.log("ENOENT_FAST_FAIL_OK");
             )
             self.assertEqual(res_en.returncode, 0, f"ENOENT test failed:\n{res_en.stdout}\n{res_en.stderr}")
             self.assertIn("ENOENT_FAST_FAIL_OK", res_en.stdout)
+
+    def test_round4_parser_sqlite_fd_and_ui_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) [BE-P1-1] & [BE-P2-4]: item_completed >8KB & >256KB outer_tail MUST extract timestamps (not b"}}"),
+            #    handle timestamps before "item", and message >256KB with id after content must keep item_id
+            t0_ms = int(datetime(2026, 10, 22, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+            r4_jsonl = root / "r4_item_completed.jsonl"
+            lines = [
+                json.dumps({"timestamp": "2026-10-22T12:00:00.000Z", "type": "session_meta", "payload": {"id": "sess-r4-001"}}),
+                json.dumps({"timestamp": "2026-10-22T12:00:00.050Z", "type": "turn_context", "payload": {"model": "gpt-6.3-astra"}}),
+                # >9KB CommandExecution where completed_at_ms (t0+200) != line timestamp (t0+900)
+                json.dumps({
+                    "timestamp": "2026-10-22T12:00:00.900Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {"type": "CommandExecution", "id": "cmd_r4_1", "aggregated_output": '{"completed_at_ms":999}' + ("A" * 9500)},
+                        "started_at_ms": t0_ms + 100,
+                        "completed_at_ms": t0_ms + 200,
+                    },
+                }),
+                # >270KB AgentMessage item_completed (exceeds 256KB fast-path threshold)
+                json.dumps({
+                    "timestamp": "2026-10-22T12:00:04.000Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "item": {"type": "AgentMessage", "id": "msg_r4_big", "text": "B" * 270_000},
+                        "started_at_ms": t0_ms + 1500,
+                        "completed_at_ms": t0_ms + 3500,
+                    },
+                }),
+                # >270KB response_item message where "id" appears AFTER "content"
+                '{"timestamp":"2026-10-22T12:00:04.100Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"'
+                + ("C" * 270_000)
+                + '"}],"id":"msg_r4_tail_id"}}',
+                json.dumps({
+                    "timestamp": "2026-10-22T12:00:04.200Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp_r4_1",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 10000, "cached_input_tokens": 0, "output_tokens": 400, "reasoning_output_tokens": 0},
+                    },
+                }),
+                # >9KB CommandExecution with started_at_ms/completed_at_ms BEFORE "item"
+                json.dumps({
+                    "timestamp": "2026-10-22T12:00:05.900Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "item_completed",
+                        "started_at_ms": t0_ms + 5100,
+                        "completed_at_ms": t0_ms + 5200,
+                        "item": {"type": "CommandExecution", "id": "cmd_r4_pre", "aggregated_output": "D" * 9500},
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-10-22T12:00:06.500Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp_r4_2",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 10000, "cached_input_tokens": 0, "output_tokens": 200, "reasoning_output_tokens": 0},
+                    },
+                }),
+            ]
+            r4_jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            recs, _ = module.parse_rollout_file(r4_jsonl)
+            self.assertEqual(len(recs), 2)
+            self.assertEqual(recs[0]["prev_boundary_ms"], t0_ms + 200)
+            self.assertEqual(recs[0]["rollout_first_msg_ms"], t0_ms + 1500)
+            self.assertIn("msg_r4_big", recs[0]["item_ids"])
+            self.assertIn("msg_r4_tail_id", recs[0]["item_ids"])
+            self.assertEqual(recs[1]["prev_boundary_ms"], t0_ms + 5200)
+
+            # 2) [BE-P1-4] _atomic_write_json / _atomic_write_json_gz must NEVER double-close fd on os.replace failure
+            closed_fds: list[int] = []
+            real_close = os.close
+            real_replace = os.replace
+            def tracking_close(fd: int) -> None:
+                closed_fds.append(fd)
+                real_close(fd)
+            def fail_replace(src: str, dst: Any) -> None:
+                raise OSError("simulated replace fail")
+            os.close = tracking_close  # type: ignore[assignment]
+            os.replace = fail_replace  # type: ignore[assignment]
+            try:
+                with self.assertRaises(OSError):
+                    module._atomic_write_json(root / "a.json", {"ok": 1})
+                with self.assertRaises(OSError):
+                    module._atomic_write_json_gz(root / "a.json.gz", {"ok": 1})
+                self.assertEqual(closed_fds, [], f"os.close() was called on already-closed fd: {closed_fds}")
+            finally:
+                os.close = real_close  # type: ignore[assignment]
+                os.replace = real_replace  # type: ignore[assignment]
+
+            # 3) [BE-P2-3] & [BE-P3-1] HTTP retry LIFO/FIFO fix + collision-free tuple active_key
+            sq = module.SqliteTimingStore()
+            sq._loaded = True
+            sq._state["wal_mode_used"] = "wal_ro"
+            base_sec = 1766570400
+            sq._ingest_rows([
+                (1, base_sec, 0, "th-retry", "feedback_tags", 'endpoint="/responses"'),
+                (2, base_sec + 2, 0, "th-retry", "feedback_tags", 'endpoint="/responses"'),
+                (3, base_sec + 3, 0, "th-retry", "codex_core::stream_events_utils", 'Output item item_type="message" item_id="msg_retry_ok"'),
+                (4, base_sec + 5, 0, "th-retry", "feedback_tags", 'last_model_response_id="resp_retry_ok"'),
+            ])
+            sp_ok, _ = sq.lookup_with_id(thread_id="th-retry", response_id="resp_retry_ok", item_ids=["msg_retry_ok"], end_ms=(base_sec + 5) * 1000)
+            self.assertIsNotNone(sp_ok)
+            self.assertEqual(sp_ok["send_ms"], (base_sec + 2) * 1000)
+            self.assertEqual(sp_ok["first_item_ms"], (base_sec + 3) * 1000)
+
+            sq._state["active_by_thread"]["th-tuple"] = [{
+                "thread_id": "th-tuple", "send_ms": 1000, "first_item_ms": 1200, "first_msg_ms": 1200,
+                "reasoning_ranges": {}, "reasoning_ms": 0, "item_ids": ["msg_tup"], "first_item_type": "message",
+            }]
+            _sp_t, tup_key = sq.lookup_with_id(thread_id="th-tuple", response_id="", item_ids=["msg_tup"], end_ms=2000)
+            self.assertEqual(tup_key, ("th-tuple", 0))
+
+            # 4) [BE-P3-2] Path redaction handles spaces & /Volumes/
+            red = module._safe_error_text(OSError("open '/Users/Jane Doe/.codex/logs_2.sqlite' /Volumes/Ext/file failed"))
+            self.assertNotIn("Jane", red)
+            self.assertNotIn("Doe", red)
+            self.assertNotIn("/Volumes", red)
+
+            # 5) [FE-P1-5] System dark mode @media must NOT regress to low-contrast #059669 / #10b981 buttons
+            css_text = (ROOT / "ui" / "style.css").read_text(encoding="utf-8")
+            self.assertNotIn("--accent-btn-bg: #059669", css_text)
+            self.assertNotIn("--accent-btn-hover: #10b981", css_text)
+            self.assertEqual(css_text, (ROOT / "static" / "style.css").read_text(encoding="utf-8"))
+
+            # 6) [FE-P2-17] formatAxisTickLabels same-day 1.5s burst stays HH:mm:ss (never bloats to MM/DD)
+            r4_fe_js = r"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+const src = fs.readFileSync("./ui/app.js", "utf8").replace(
+  '  if (document.readyState === "loading") {',
+  '  globalThis.__T4__ = { formatAxisTickLabels };\n  if (document.readyState === "loading") {'
+);
+const ctx = vm.createContext({
+  document: { readyState: "complete", getElementById: () => null, addEventListener: () => {} },
+  window: {}, navigator: { language: "zh-CN" }, location: { search: "" }, URLSearchParams,
+});
+vm.runInContext(src, ctx);
+const t0 = Date.UTC(2026, 11, 24, 14, 32, 7, 100);
+const lbls = ctx.__T4__.formatAxisTickLabels([t0, t0 + 300, t0 + 600, t0 + 900, t0 + 1200], 1200);
+for (const l of lbls) {
+  assert.ok(!l.includes("/"), `Same-day burst must not add MM/DD prefix: ${l}`);
+}
+console.log("R4_FE_OK");
+"""
+            node_bin = shutil.which("node") or "node"
+            res_r4fe = subprocess.run([node_bin, "--input-type=module", "-e", r4_fe_js], cwd=str(ROOT), capture_output=True, text=True, timeout=15)
+            self.assertEqual(res_r4fe.returncode, 0, f"R4 FE test failed: {res_r4fe.stderr}")
+            self.assertIn("R4_FE_OK", res_r4fe.stdout)
 
 
 if __name__ == "__main__":

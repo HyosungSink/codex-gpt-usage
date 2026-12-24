@@ -11,7 +11,7 @@
   --text-muted: #556275;
   --text-subtle: #64748b;
   --accent: #059669;
-  --accent-strong: #047857;
+  --accent-strong: #065f46;
   --accent-soft: rgba(5, 150, 105, 0.12);
   --accent-btn-bg: #047857;
   --accent-btn-hover: #065f46;
@@ -20,10 +20,10 @@
   --indigo-soft: rgba(67, 56, 202, 0.12);
   --amber: #92400e;
   --amber-soft: rgba(146, 64, 14, 0.13);
-  --rose: #be123c;
-  --rose-soft: rgba(190, 18, 60, 0.12);
-  --green: #047857;
-  --green-soft: rgba(4, 120, 87, 0.12);
+  --rose: #9f1239;
+  --rose-soft: rgba(159, 18, 57, 0.12);
+  --green: #065f46;
+  --green-soft: rgba(6, 95, 70, 0.12);
   --grid-line: rgba(100, 116, 139, 0.16);
   --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.03);
   --shadow-tip: 0 10px 28px rgba(15, 23, 42, 0.14);
@@ -95,8 +95,8 @@
     --accent: #34d399;
     --accent-strong: #6ee7b7;
     --accent-soft: rgba(52, 211, 153, 0.17);
-    --accent-btn-bg: #059669;
-    --accent-btn-hover: #10b981;
+    --accent-btn-bg: #047857;
+    --accent-btn-hover: #065f46;
     --toggle-off-bg: #3b475c;
     --indigo: #818cf8;
     --indigo-soft: rgba(129, 140, 248, 0.19);
@@ -734,6 +734,8 @@ button { cursor: pointer; }
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .chart-meta-pill {
@@ -989,6 +991,12 @@ table.req-table {
 
 .badge-effort { background: var(--surface-subtle); color: var(--text-secondary); }
 .badge-effort.eff-xhigh, .badge-effort.eff-max { background: var(--rose-soft); color: var(--rose); }
+:root[data-theme="dark"] .req-row.expanded .badge-effort.eff-xhigh,
+:root[data-theme="dark"] .req-row.expanded .badge-effort.eff-max { color: #fda4af; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .req-row.expanded .badge-effort.eff-xhigh,
+  :root:not([data-theme="light"]) .req-row.expanded .badge-effort.eff-max { color: #fda4af; }
+}
 .badge-effort.eff-high { background: var(--amber-soft); color: var(--amber); }
 .badge-effort.eff-medium { background: var(--green-soft); color: var(--green); }
 .badge-effort.eff-low { background: var(--indigo-soft); color: var(--indigo); }

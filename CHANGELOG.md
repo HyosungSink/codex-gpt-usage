@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.3.3] - 2026-12-24
+
+### Fixed (Round 4 Full-Stack Audit — 33 Findings Resolved)
+- **后端引擎、零写盘边界与并发信号加固（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：
+  - 修复 `v1.3.2` `item_completed` 字节快筛未跳过末尾双闭合 `}}` 导致 `outer_tail` 恒为 `b"}}"` 的回归（同时扫描 `item` 前后缀并移除废弃正则）；修复 `response_item:message` 在 `id`/`role` 晚于 `content` 时的快筛补扫，并直接跳过 `system`/`developer` 大消息；
+  - `SqliteTimingStore.sync_incremental()` 在回退 `mode=ro` 前二次复检 `_sqlite_sidecars_exist`（彻底杜绝无边车 WAL 库下 SQLite 在 `~/.codex/` 建 `-shm`），并捕获轮转 `OSError` 优雅降级；修复 HTTP 重试时 `active_by_thread` LIFO/FIFO 错配与 `lookup_with_id` 无冲突 `(thread_id, a_idx)` 元组键；
+  - 消除 `run_worker()` `while` 到 `in_readline = True` 之间的 `SIGTERM` 挂死窗口并为超长行排空补齐信号/异常守卫；修复 `_atomic_write_json` / `_atomic_write_json_gz` 在 `os.replace()` 失败时多线程二次 `os.close(fd)`；
+  - `_bg_loop` 按最小退避到期时间精准唤醒（稳态仍零空转），`_evict_deleted_keys` 补齐 `expected_epoch` 校验并清理 `_transient_fails`，`_discover_zst` 防止慢扫覆盖新扫，改用每代次独立 `_cancel_event`；`_load_disk_shards` 仅删除损坏分片（不删瞬时 `OSError`），扩展路径脱敏涵盖空格路径与 `/Volumes/` 等前缀，关闭归档时跳过普通 `.jsonl` 归档键 `stat`。
+- **Magpie 服务、反代协议与引导页（[`service.mjs`](service.mjs) / [`page/boot.js`](page/boot.js) / [`docs/architecture.md`](docs/architecture.md)）**：
+  - 修复 80 端口 `expectedOrigin` 含 `:80` 导致全站 400；实现引号感知 RFC 7239 `parseRfc7239Forwarded`（拦截引号内 `,`/`;` 走私与截断）并禁止跨头族混拼 `X-Forwarded-*` 与 `Forwarded`；`POST /api/settings` `sameOriginTokenAuth` 补齐 `!forwardedOrigin` 校验；
+  - 修复 `proc.stdin` `EPIPE` 早于 `close`/`error` 吞掉 `stderr` 与破坏 `ENOENT` 快速失败，`stop()` 校验 `procRef.pid` 并监听 `error`/`close` 防同 tick 失败 `spawn` 空等 2100ms；`sendHydratedIndex` 缺静态资源时返回 503 并补齐 `res.headersSent` 防护；
+  - `page/boot.js` 拒绝反斜杠、空字节、空白段与多重编码路径穿越，同时对无末尾 `/` 的 `/_magpie/service/<id>` 归一化补 `/`；同步更新 `docs/architecture.md`。
+- **前端图表、交互状态与无障碍（[`ui/app.js`](ui/app.js) / [`ui/style.css`](ui/style.css)）**：
+  - 补齐系统深色模式 `@media (prefers-color-scheme: dark)` 按钮对比度变量及浅色绿色徽章/展开行残余 WCAG AA ≥4.5:1 对比度；修正 `computeDataFingerprint()` 额度字段名（`id`/`remaining_percent`/`resets_at`/`plan_type`）；
+  - 为 `pointerDownInMount` 过滤主键并在 `contextmenu`/`dragstart`/`window.blur`/`visibilitychange` 复位防永久卡死；修复触摸屏点击图表后 `isChartHovered` 钉死悬浮框；修复 `flushSettingsQueue()` 回调弹回翻页、打断 IME/编辑态、双发 `/api/data` 与队列未出队 `xScale`/`additiveMode` 漏回滚；
+  - 统一 `fmtTickY()` 亚 1.5s 刻度单位（消除 `250ms / 0.5s / 1s / 1250ms` 混排），补齐线性 X 轴去重并优化多日短突发与窄屏边界刻度；修复 `.toolbar-group` 窄屏溢出、键盘焦点保持、`[data-select-model]` 选择器歧义、孤立点双绘、ARIA 活区/语义与英文报错冒号本地化。
+
 ## [1.3.2] - 2026-12-24
 
 ### Fixed (Round 3 Full-Stack Audit — 38 Findings Resolved)

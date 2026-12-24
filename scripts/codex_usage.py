@@ -146,7 +146,9 @@ _RE_LOGS_DB_NAME = re.compile(r"^logs_(\d+)\.sqlite$")
 _RE_ISO_PARTS = re.compile(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$")
 _RE_TZ_COMPACT = re.compile(r"^([+-]\d{2})(\d{2})$")
 _RE_TZ_HOUR = re.compile(r"^([+-]\d{2})$")
-_RE_ABS_PATH = re.compile(r"(?:/(?:Users|home|private|var|tmp|opt|etc)/[^\s:'\",)]+|[A-Za-z]:\\[^\s:'\",)]+)")
+_RE_ABS_PATH = re.compile(
+    r"""(?:'(?:/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)/[^'\r\n]+|[A-Za-z]:\\[^'\r\n]+)'|"(?:/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)/[^"\r\n]+|[A-Za-z]:\\[^"\r\n]+)"|/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)/[^\s:'",)]+|[A-Za-z]:\\[^\s:'",)]+)"""
+)
 _RE_ROLLOUT_MONTH = re.compile(r"(20\d{2})[-/](\d{2})")
 _RE_VALID_SHARD_MONTH = re.compile(r"^(?:20\d{2}-(?:0[1-9]|1[0-2])|other)$")
 _RE_LINE_HEAD_B = re.compile(
@@ -155,8 +157,6 @@ _RE_LINE_HEAD_B = re.compile(
 _RE_PTYPE_B = re.compile(rb'"payload"\s*:\s*\{\s*"type"\s*:\s*"([^"]{2,48})"')
 _RE_ROLE_B = re.compile(rb'"role"\s*:\s*"([^"]{1,24})"')
 _RE_ID_B = re.compile(rb'"(?:id|call_id)"\s*:\s*"([^"]{1,96})"')
-_RE_STARTED_MS_B = re.compile(rb'"started_at_ms"\s*:\s*(\d+)')
-_RE_COMPLETED_MS_B = re.compile(rb'"completed_at_ms"\s*:\s*(\d+)')
 _RE_STARTED_MS_OPT_B = re.compile(rb'"started_at_ms"\s*:\s*(\d+|null)')
 _RE_COMPLETED_MS_OPT_B = re.compile(rb'"completed_at_ms"\s*:\s*(\d+|null)')
 _RE_ITEM_TYPE_B = re.compile(rb'"item"\s*:\s*\{[^{}]{0,256}"type"\s*:\s*"([^"]{1,48})"')
@@ -331,6 +331,7 @@ def _atomic_write_json(path: Path, data: Any) -> None:
     fh = None
     try:
         fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1
         try:
             os.fchmod(fh.fileno(), 0o600)
         except (OSError, AttributeError):
@@ -346,7 +347,7 @@ def _atomic_write_json(path: Path, data: Any) -> None:
                 fh.close()
             except OSError:
                 pass
-        else:
+        elif fd >= 0:
             try:
                 os.close(fd)
             except OSError:
@@ -374,6 +375,7 @@ def _atomic_write_json_gz(path: Path, data: Any, *, pre_sanitized: bool = False)
     fh = None
     try:
         fh = os.fdopen(fd, "wb")
+        fd = -1
         try:
             os.fchmod(fh.fileno(), 0o600)
         except (OSError, AttributeError):
@@ -389,7 +391,7 @@ def _atomic_write_json_gz(path: Path, data: Any, *, pre_sanitized: bool = False)
                 fh.close()
             except OSError:
                 pass
-        else:
+        elif fd >= 0:
             try:
                 os.close(fd)
             except OSError:
@@ -941,17 +943,27 @@ class SqliteTimingStore:
                         cold_cutoff_sec=cold_cutoff_sec,
                     )
                     if use_immutable and not trust:
-                        # Sidecar appeared or DB mutated mid-read -> retry once with non-immutable mode=ro
-                        use_immutable = False
-                        max_id, window_end, rows, _ = self._fetch_batch_once(
-                            resolved_db,
-                            use_immutable=False,
-                            last_id=cur_last_id,
-                            cold_cutoff_sec=cold_cutoff_sec,
-                        )
+                        # Re-check sidecars before ever opening without immutable=1 so SQLite never creates -shm in ~/.codex/
+                        if _sqlite_sidecars_exist(resolved_db):
+                            use_immutable = False
+                            max_id, window_end, rows, _ = self._fetch_batch_once(
+                                resolved_db,
+                                use_immutable=False,
+                                last_id=cur_last_id,
+                                cold_cutoff_sec=cold_cutoff_sec,
+                            )
+                        else:
+                            max_id, window_end, rows, trust2 = self._fetch_batch_once(
+                                resolved_db,
+                                use_immutable=True,
+                                last_id=cur_last_id,
+                                cold_cutoff_sec=cold_cutoff_sec,
+                            )
+                            if not trust2:
+                                break
                 except sqlite3.DatabaseError:
-                    if use_immutable:
-                        # Fallback to standard mode=ro if immutable=1 hit a concurrent write/checkpoint
+                    if use_immutable and _sqlite_sidecars_exist(resolved_db):
+                        # Only fall back to standard mode=ro when sidecars actually exist (zero-write guarantee)
                         use_immutable = False
                         max_id, window_end, rows, _ = self._fetch_batch_once(
                             resolved_db,
@@ -994,7 +1006,7 @@ class SqliteTimingStore:
             if ingested_any or state_dirty:
                 self._prune_spans(int(time.time() * 1000))
                 self._save_cache()
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, OSError) as exc:
             self._state["last_error"] = _safe_error_text(exc, prefix="sqlite: ")
             if state_dirty:
                 self._save_cache()
@@ -1063,9 +1075,22 @@ class SqliteTimingStore:
                         resp_id = _clean_str(m_resp.group(1), 96)
                         sp = None
                         if tid and tid in active and active[tid]:
-                            # Pop the oldest open span in this thread (FIFO matches turn completion order)
-                            sp = active[tid].pop(0)
-                            if not active[tid]:
+                            # Prefer the oldest span that actually received stream output (discarding unstarted dead retry spans)
+                            vlist = active[tid]
+                            match_idx = None
+                            for c_idx, cand in enumerate(vlist):
+                                if cand.get("first_item_ms") is not None or cand.get("exec_ms") is not None:
+                                    match_idx = c_idx
+                                    break
+                            if match_idx is not None:
+                                sp = vlist[match_idx]
+                                rem = vlist[match_idx + 1 :]
+                            else:
+                                sp = vlist.pop()
+                                rem = vlist
+                            if rem:
+                                active[tid] = rem
+                            else:
                                 active.pop(tid, None)
                         elif not tid:
                             # Bind only when uniquely matching a single active thread's recent span (<= 15s)
@@ -1168,9 +1193,9 @@ class SqliteTimingStore:
         response_id: str,
         thread_id: str,
         end_ms: int,
-        consumed_spans: set[int] | None = None,
+        consumed_spans: set[int | tuple[str, int]] | None = None,
         allow_ts_fallback: bool = True,
-    ) -> tuple[dict[str, Any] | None, int | None]:
+    ) -> tuple[dict[str, Any] | None, int | tuple[str, int] | None]:
         self._load_cache()
         if self._state.get("wal_mode_used") == "missing":
             return None, None
@@ -1191,7 +1216,7 @@ class SqliteTimingStore:
                 for a_idx, asp in enumerate(vlist):
                     if not isinstance(asp, dict):
                         continue
-                    active_key = -(a_idx + 1) - (hash(thread_id) & 0xFFFF) * 16
+                    active_key: tuple[str, int] = (thread_id, a_idx)
                     if active_key in used:
                         continue
                     asp_items = set(asp.get("item_ids") or ())
@@ -1818,6 +1843,11 @@ def _parse_rollout_bytes_iter(
                         # Only inspect top-level payload slice before nested content/summary so nested "role" never fools us
                         mr = _RE_ROLE_B.search(top_slice)
                         role_s = mr.group(1).decode("ascii", "ignore").lower() if mr else ""
+                        if not role_s and is_overflow:
+                            mr_tail = _RE_ROLE_B.findall(tail_part)
+                            role_s = mr_tail[-1].decode("ascii", "ignore").lower() if mr_tail else ""
+                        if role_s in ("system", "developer"):
+                            continue
                         if role_s == "user":
                             _handle_response_item_fields(ts_fast, ptype_s, role_s, "")
                             continue
@@ -1825,8 +1855,12 @@ def _parse_rollout_bytes_iter(
                             pass  # fall through to json.loads when role is beyond top-level prefix
                         else:
                             mi = _RE_ID_B.search(top_slice)
-                            if mi is not None or is_overflow or ln_len > 262_144:
-                                iid_s = _clean_str(mi.group(1).decode("utf-8", "ignore"), 96).strip() if mi else ""
+                            iid_s = _clean_str(mi.group(1).decode("utf-8", "ignore"), 96).strip() if mi else ""
+                            if not iid_s and (is_overflow or ln_len > 262_144):
+                                tail_scan = tail_part if is_overflow else tail_part[-2048:]
+                                mi_matches = _RE_ID_B.findall(tail_scan)
+                                iid_s = _clean_str(mi_matches[-1].decode("utf-8", "ignore"), 96).strip() if mi_matches else ""
+                            if iid_s or is_overflow or ln_len > 262_144:
                                 _handle_response_item_fields(ts_fast, ptype_s, role_s, iid_s)
                                 continue
                     elif ptype_s == "reasoning" or ptype_s.endswith("_call"):
@@ -1861,11 +1895,17 @@ def _parse_rollout_bytes_iter(
                             itype_s = mit.group(1).decode("ascii", "ignore")
                             mid = _RE_ITEM_ID_B.search(head_ic)
                             iid_s = _clean_str(mid.group(1).decode("utf-8", "ignore"), 96).strip() if mid else ""
-                            # Prefer outer region after item's closing brace and allow explicit null to override inner keys
-                            brace_idx = tail_ic.rfind(b"}")
-                            outer_tail = tail_ic[tail_ic.rfind(b"}", 0, max(0, brace_idx)) :] if brace_idx > 0 else tail_ic
-                            ms_matches = _RE_STARTED_MS_OPT_B.findall(outer_tail)
-                            mc_matches = _RE_COMPLETED_MS_OPT_B.findall(outer_tail)
+                            # Scan outer payload fields both before "item" and after item's closing "}" (skipping payload+envelope "}}")
+                            head_before_item = head_ic[: mit.start()]
+                            b1 = tail_ic.rfind(b"}")
+                            b2 = tail_ic.rfind(b"}", 0, b1) if b1 > 0 else -1
+                            b3 = tail_ic.rfind(b"}", 0, b2) if b2 > 0 else -1
+                            outer_tail = tail_ic[b3 + 1 : b2] if (b3 >= 0 and b2 > b3) else b""
+                            if b"{" in outer_tail:
+                                outer_tail = b""
+                            outer_scan = head_before_item + b" " + outer_tail
+                            ms_matches = _RE_STARTED_MS_OPT_B.findall(outer_scan)
+                            mc_matches = _RE_COMPLETED_MS_OPT_B.findall(outer_scan)
                             s_i = int(ms_matches[-1]) if (ms_matches and ms_matches[-1] != b"null") else None
                             c_i = int(mc_matches[-1]) if (mc_matches and mc_matches[-1] != b"null") else None
                             need_id = itype_s in ("Reasoning", "AgentMessage", "Message")
@@ -2533,7 +2573,8 @@ class ZstRolloutCache:
 
     def request_stop(self) -> None:
         self._stop_event.set()
-        self._cancel_event.set()
+        with self._lock:
+            self._cancel_event.set()
         self._wake_event.set()
 
     def stop(self) -> None:
@@ -2557,14 +2598,18 @@ class ZstRolloutCache:
                     self._zst_gen += 1
             else:
                 self._enabled = True
-                if not self._stop_event.is_set():
-                    self._cancel_event.clear()
+                if not self._stop_event.is_set() and self._cancel_event.is_set():
+                    # Allocate a fresh per-epoch cancel event so any older in-flight epoch stays cancelled!
+                    self._cancel_event = threading.Event()
 
     def _reset_if_home_changed(self, codex_home: Path) -> None:
         hsig = str(codex_home)
         with self._lock:
             if self._home_sig and self._home_sig != hsig:
                 self._enabled_epoch += 1
+                self._cancel_event.set()
+                if not self._stop_event.is_set():
+                    self._cancel_event = threading.Event()
                 self._entries.clear()
                 self._failed_sigs.clear()
                 self._transient_fails.clear()
@@ -2636,12 +2681,15 @@ class ZstRolloutCache:
                             for fk, fsig in fmap.items():
                                 if isinstance(fk, str) and isinstance(fsig, str):
                                     loaded_failed[fk] = fsig
-                    except (OSError, EOFError, zlib.error, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError):
+                    except (gzip.BadGzipFile, EOFError, zlib.error, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError):
                         # Self-heal corrupt shard so it never crashes subsequent queries or restarts
                         try:
                             sp.unlink()
                         except OSError:
                             pass
+                        continue
+                    except OSError:
+                        # Transient I/O / permission / EMFILE error: skip without deleting valid disk cache
                         continue
             with self._lock:
                 # Never repopulate RAM if disabled or epoch changed while reading disk!
@@ -2732,17 +2780,28 @@ class ZstRolloutCache:
                     continue
                 discovered.append((_relative_cache_key(p, codex_home, codex_home_resolved=home_resolved), p, sig))
         with self._lock:
-            self._disc_key = dkey
-            self._disc_ts = now
-            self._disc_files = discovered
+            if self._disc_key != dkey or now >= self._disc_ts:
+                self._disc_key = dkey
+                self._disc_ts = now
+                self._disc_files = discovered
         return list(discovered), True
 
-    def _evict_deleted_keys(self, codex_home: Path, include_archived: bool, active_keys: set[str]) -> set[str]:
+    def _evict_deleted_keys(
+        self,
+        codex_home: Path,
+        include_archived: bool,
+        active_keys: set[str],
+        *,
+        expected_epoch: int | None = None,
+    ) -> set[str]:
         """Evict cached entries whose underlying .jsonl.zst files truly disappeared from disk."""
         dirty_months: set[str] = set()
         with self._lock:
+            if expected_epoch is not None and self._enabled_epoch != expected_epoch:
+                return dirty_months
             dead_entries = [k for k in self._entries.keys() if k not in active_keys]
             dead_failed = [k for k in self._failed_sigs.keys() if k not in active_keys]
+            dead_transient = [k for k in self._transient_fails.keys() if k not in active_keys]
         to_drop_entries: list[str] = []
         for k in dead_entries:
             # Keep archived entries warm without foreground stat storms when include_archived is off
@@ -2759,9 +2818,18 @@ class ZstRolloutCache:
             if not k.startswith("ext:") and (codex_home / k).is_file():
                 continue
             to_drop_failed.append(k)
-        if not to_drop_entries and not to_drop_failed:
+        to_drop_transient: list[str] = []
+        for k in dead_transient:
+            if not include_archived and k.startswith("archived_sessions/"):
+                continue
+            if not k.startswith("ext:") and (codex_home / k).is_file():
+                continue
+            to_drop_transient.append(k)
+        if not to_drop_entries and not to_drop_failed and not to_drop_transient:
             return dirty_months
         with self._lock:
+            if expected_epoch is not None and self._enabled_epoch != expected_epoch:
+                return dirty_months
             changed = False
             for k in to_drop_entries:
                 ent = self._entries.pop(k, None)
@@ -2771,6 +2839,7 @@ class ZstRolloutCache:
             for k in to_drop_failed:
                 if self._failed_sigs.pop(k, None) is not None:
                     dirty_months.add(_zst_shard_month(k))
+            for k in to_drop_transient:
                 self._transient_fails.pop(k, None)
             if changed:
                 self._zst_gen += 1
@@ -2791,8 +2860,16 @@ class ZstRolloutCache:
 
     def _bg_loop(self) -> None:
         while not self._stop_event.is_set():
-            # Sleep indefinitely until foreground nudges us (zero idle wakeups / zero disk polling!)
-            self._wake_event.wait()
+            wait_timeout: float | None = None
+            with self._lock:
+                if self._enabled and self._bg_target is not None and self._transient_fails:
+                    retry_times = [
+                        tf[2] for tf in self._transient_fails.values() if tf[1] < ZST_MAX_TRANSIENT_RETRIES
+                    ]
+                    if retry_times:
+                        wait_timeout = max(0.5, min(retry_times) - time.monotonic())
+            # Sleep indefinitely in steady state (zero idle wakeups); wake cleanly once if a transient OSError backoff expires
+            self._wake_event.wait(timeout=wait_timeout)
             self._wake_event.clear()
             if self._stop_event.is_set():
                 return
@@ -2818,6 +2895,7 @@ class ZstRolloutCache:
         self._load_disk_shards()
         with self._lock:
             run_epoch = self._enabled_epoch
+            cancel_ev = self._cancel_event if cooperative else None
             if cooperative and (not self._enabled or not self._loaded_disk):
                 return {}
         backend = _detect_zstd_backend()["name"]
@@ -2826,7 +2904,9 @@ class ZstRolloutCache:
 
         discovered, _did_scan = self._discover_zst(codex_home, include_archived, force=True)
         active_keys = {k for (k, _p, _s) in discovered}
-        evicted_months = self._evict_deleted_keys(codex_home, include_archived, active_keys)
+        evicted_months = self._evict_deleted_keys(
+            codex_home, include_archived, active_keys, expected_epoch=run_epoch
+        )
 
         now_mono = time.monotonic()
         with self._lock:
@@ -2856,7 +2936,6 @@ class ZstRolloutCache:
         batch_count = 0
         last_flush = t_start
         remaining = len(pending)
-        cancel_ev = self._cancel_event if cooperative else None
 
         try:
             for rel_key, path, sig in pending:
@@ -2940,7 +3019,7 @@ class ZstRolloutCache:
                     # Gentle cooperative pacing (~20% yield) so Codex & UI stay zero-lag
                     file_dt = max(0.0, time.monotonic() - ft0)
                     pause = min(0.08, max(0.005, file_dt * 0.20))
-                    if self._cancel_event.wait(timeout=pause):
+                    if cancel_ev is not None and cancel_ev.wait(timeout=pause):
                         break
         finally:
             if dirty_months:
@@ -2983,7 +3062,9 @@ class ZstRolloutCache:
         discovered, did_scan = self._discover_zst(codex_home, include_archived)
         if did_scan:
             active_keys = {k for (k, _p, _s) in discovered}
-            evicted_months = self._evict_deleted_keys(codex_home, include_archived, active_keys)
+            evicted_months = self._evict_deleted_keys(
+                codex_home, include_archived, active_keys, expected_epoch=snap_epoch
+            )
             if evicted_months:
                 self._save_dirty_months(evicted_months, expected_epoch=snap_epoch)
 
@@ -3186,13 +3267,12 @@ class CodexUsageStore:
                     if prev_q is None or _safe_int(qv.get("ts_ms"), 0) > _safe_int(prev_q.get("ts_ms"), 0):
                         merged_quotas[lid] = qv
 
-        # Evict only files that actually disappeared from disk (keep archived cache warm when toggled off!)
+        # Evict only files that actually disappeared from disk (keep archived cache warm without stat storms when toggled off!)
         for dead in list(self._file_entries.keys()):
             if dead in active_keys:
                 continue
             if not include_archived and dead.startswith("archived_sessions/"):
-                if (codex_home / dead).is_file():
-                    continue
+                continue
             self._file_entries.pop(dead, None)
             dirty = True
 
@@ -3325,7 +3405,7 @@ class CodexUsageStore:
 
         # Two-pass SQLite span join strictly on recent/active turns (O(recent), never touches 100k old history!)
         matched_spans: list[dict[str, Any] | None] = [None] * len(unique_recent)
-        consumed_spans: set[int] = set()
+        consumed_spans: set[int | tuple[str, int]] = set()
         if use_sqlite and sqlite_status.get("mode") != "missing" and unique_recent:
             for idx, raw in enumerate(unique_recent):
                 sp, sid = self._sqlite_store.lookup_with_id(
@@ -3956,6 +4036,8 @@ def run_worker() -> None:
         while not stop_requested:
             try:
                 in_readline = True
+                if stop_requested:
+                    return
                 raw_line = stdin_buf.readline(MAX_WORKER_STDIN_BYTES + 1)
             except (OSError, SystemExit):
                 return
@@ -3965,10 +4047,18 @@ def run_worker() -> None:
                 return
             if len(raw_line) > MAX_WORKER_STDIN_BYTES:
                 if not raw_line.endswith(b"\n"):
-                    while True:
-                        chunk = stdin_buf.readline(MAX_WORKER_STDIN_BYTES)
-                        if not chunk or chunk.endswith(b"\n"):
-                            break
+                    try:
+                        in_readline = True
+                        while not stop_requested:
+                            chunk = stdin_buf.readline(MAX_WORKER_STDIN_BYTES)
+                            if not chunk or chunk.endswith(b"\n"):
+                                break
+                    except (OSError, SystemExit):
+                        return
+                    finally:
+                        in_readline = False
+                    if stop_requested:
+                        return
                 if not _write_ipc_line({"id": None, "ok": False, "error": "request line too large"}):
                     return
                 continue

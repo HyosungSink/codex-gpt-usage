@@ -55,21 +55,27 @@
   };
   const hasUnsafePathSegment = (rawPath) => {
     const pathOnly = String(rawPath || "").split(/[?#]/)[0];
-    if (/\\|%5c/i.test(pathOnly)) return true;
+    if (/\\|%5c|%00|[\x00-\x1f\x7f]/i.test(pathOnly)) return true;
     const parts = pathOnly.split(/(?:\/|%2f)/i);
     for (const part of parts) {
       if (!part) continue;
-      let decoded = part;
-      try {
-        decoded = decodeURIComponent(part);
-      } catch {
+      let cur = part;
+      for (let i = 0; i < 3; i++) {
+        let next;
+        try {
+          next = decodeURIComponent(cur);
+        } catch {
+          return true;
+        }
+        if (/[\x00-\x1f\x7f]|\\|\//.test(next)) return true;
+        if (next === cur) break;
+        cur = next;
+      }
+      if (/%2e|%2f|%5c|%00/i.test(cur)) return true;
+      const norm = cur.trim();
+      if (!norm || norm === "." || norm === "..") {
         return true;
       }
-      const norm = decoded.trim();
-      if (norm === "." || norm === ".." || norm.includes("/") || norm.includes("\\")) {
-        return true;
-      }
-      if (/%2e|%2f|%5c/i.test(decoded)) return true;
     }
     return false;
   };
@@ -77,13 +83,15 @@
     const s = String(rawInput || "");
     if (!s) return "";
     if (/^https?:\/\//i.test(s)) {
-      const idx = s.indexOf("/", s.indexOf("://") + 3);
-      return idx >= 0 ? s.slice(idx) : "/";
+      const rest = s.slice(s.indexOf("://") + 3);
+      const m = /[\/\\?#]/.exec(rest);
+      return m ? rest.slice(m.index) : "/";
     }
     return s;
   };
   const isAllowedServiceUrl = (candidate, rawInput = "") => {
     if (!candidate || candidate.username || candidate.password) return false;
+    if (rawInput && /\\/.test(String(rawInput))) return false;
     if (candidate.protocol === "http:" && isLoopbackHost(candidate.hostname)) return true;
     // Allow official `magpie web` reverse-proxied service on the same origin with a strict non-empty plugin segment
     try {
@@ -91,7 +99,7 @@
       if (
         (candidate.protocol === "http:" || candidate.protocol === "https:") &&
         candidate.origin === loc.origin &&
-        /^\/_magpie\/service\/[^/]+\//.test(candidate.pathname) &&
+        /^\/_magpie\/service\/[^/]+(?:\/|$)/.test(candidate.pathname) &&
         !hasUnsafePathSegment(candidate.pathname) &&
         (!rawInput || !hasUnsafePathSegment(extractRawPath(rawInput)))
       ) {
@@ -99,6 +107,12 @@
       }
     } catch {}
     return false;
+  };
+  const normalizeServiceUrl = (candidate) => {
+    if (candidate && /^\/_magpie\/service\/[^/]+$/.test(candidate.pathname)) {
+      candidate.pathname += "/";
+    }
+    return candidate;
   };
   const inferProxyFallback = () => {
     try {
@@ -140,7 +154,7 @@
       if (rawSvc && (/^https?:\/\//i.test(rawSvc) || rawSvc.startsWith("/_magpie/service/"))) {
         const candidate = new URL(rawSvc, location.href);
         if (isAllowedServiceUrl(candidate, rawSvc)) {
-          target = candidate.href;
+          target = normalizeServiceUrl(candidate).href;
         }
       }
     } catch {}
@@ -150,6 +164,8 @@
       url = new URL(target || fallback, location.href);
       if (!isAllowedServiceUrl(url, target || fallback)) {
         url = new URL(fallback);
+      } else {
+        normalizeServiceUrl(url);
       }
     } catch {
       url = new URL(fallback);

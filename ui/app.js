@@ -873,10 +873,16 @@
     };
     let labels = tickTimes.map((ms) => fmt(ms, "auto"));
     const hasDup = (arr) => arr.some((v, i) => i > 0 && v === arr[i - 1]);
+    const daySet = new Set(tickTimes.map((ms) => {
+      const d = new Date(ms);
+      return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+    }));
+    const sameDay = daySet.size <= 1;
     if (hasDup(labels)) {
-      const mode = spanMs <= 26 * 3600 * 1000 ? "hms" : "mdhm";
+      const mode = sameDay || spanMs <= 26 * 3600 * 1000 ? "hms" : "mdhm";
       labels = tickTimes.map((ms) => fmt(ms, mode));
-      if (hasDup(labels)) {
+      // Only add MM/DD HH:mm:ss when ticks span multiple days (date prefix cannot resolve sub-second same-day collisions)
+      if (!sameDay && hasDup(labels)) {
         labels = tickTimes.map((ms) => fmt(ms, "mdhms"));
       }
     }
@@ -1017,6 +1023,8 @@
     let queuedPatch = null;
     let queuedReset = false;
     let queuedNeedsReload = false;
+    let pendingTouchedScale = false;
+    let pendingTouchedAdd = false;
     let settingsSaveId = 0;
     let settingsEpoch = 0;
     let lastWindowFetchKey = "";
@@ -1123,10 +1131,10 @@
         hmToks += Number(hmDays[i]?.tokens || 0);
       }
       const qBuckets = (d.quota?.buckets || []).map((b) => [
-        b.limit_id || "",
-        b.remaining_pct ?? null,
+        b.id || "",
+        b.remaining_percent ?? null,
         Boolean(b.expired),
-        b.resets_at_ms ?? null,
+        b.resets_at ?? null,
       ]);
       return JSON.stringify([
         d.period, d.start_date, d.end_date, d.requests_total, d.requests_matched, d.requests_offset,
@@ -1136,7 +1144,7 @@
         d.sqlite?.mode, d.sqlite?.last_id, d.sqlite?.last_error, d.sqlite?.spans_cached,
         d.data_bounds?.min_day, d.data_bounds?.max_day,
         hmDays.length, hmReqs, hmToks,
-        d.quota?.updated_ms, qBuckets, d.settings,
+        d.quota?.updated_ms, d.quota?.plan_type || "", qBuckets, d.settings,
       ]);
     }
 
@@ -1147,7 +1155,7 @@
 
     function renderZstBadgeInner(zst, tr) {
       if (!zst || !zst.indexing || !(Number(zst.pending_files) > 0)) return "";
-      return `<span class="zst-badge num" role="status" aria-live="polite"><span class="zst-dot" aria-hidden="true"></span>${esc(tr.zstIndexing(zst.indexed_files || 0, zst.total_files || 0))}</span>`;
+      return `<span class="zst-badge num"><span class="zst-dot" aria-hidden="true"></span><span class="zst-badge-txt">${esc(tr.zstIndexing(zst.indexed_files || 0, zst.total_files || 0))}</span></span>`;
     }
 
     function updateZstProgressInPlace(payload) {
@@ -1183,7 +1191,12 @@
         const nextKey = getZstBadgeKey(zst);
         if (badgeSlot.getAttribute("data-zst-key") !== nextKey) {
           badgeSlot.setAttribute("data-zst-key", nextKey);
-          badgeSlot.innerHTML = renderZstBadgeInner(zst, tr);
+          const existingTxt = badgeSlot.querySelector(".zst-badge-txt");
+          if (nextKey && existingTxt) {
+            existingTxt.textContent = tr.zstIndexing(zst.indexed_files || 0, zst.total_files || 0);
+          } else {
+            badgeSlot.innerHTML = renderZstBadgeInner(zst, tr);
+          }
         }
       }
       const foot = mount.querySelector("#foot-note");
@@ -1400,14 +1413,14 @@
           if (payload.end_date) state.customEnd = payload.end_date;
         }
         // Auto-clear selectedModel when a period switch lands on a range that does not contain that model,
-        // and refetch unfiltered requests slice immediately if the server had filtered by the cleared model.
+        // and refetch unfiltered requests slice immediately if the server had filtered by the cleared model (and period has requests).
         if (kind === "period" && state.selectedModel) {
           const hasSelected = (payload.models || []).some((m) => m.model === state.selectedModel);
           if (!hasSelected) {
             state.selectedModel = null;
             state.page = 1;
             state.fetchOffset = 0;
-            if (payload.requests_filter?.model) {
+            if (payload.requests_filter?.model && (Number(payload.requests_total) || 0) > 0) {
               void refresh({ keepScroll, fresh: false, kind: "filter" });
               return;
             }
@@ -1488,10 +1501,17 @@
       const setK = el.getAttribute("data-set");
       const setV = el.getAttribute("data-val");
       if (setK && setV !== null) return `[data-set="${escAttr(setK)}"][data-val="${escAttr(setV)}"]`;
+      const selMod = el.getAttribute("data-select-model");
+      if (selMod !== null) {
+        const slot = el.getAttribute("data-model-slot");
+        return slot
+          ? `[data-select-model="${escAttr(selMod)}"][data-model-slot="${escAttr(slot)}"]`
+          : `[data-select-model="${escAttr(selMod)}"]`;
+      }
       const singleAttrs = [
         "data-toggle", "data-action", "data-row-key", "data-tab", "data-period",
         "data-metric", "data-ttft-mode", "data-xscale", "data-add", "data-czoom",
-        "data-chart-type", "data-select-model", "data-req-model", "data-heat-day",
+        "data-chart-type", "data-req-model", "data-heat-day",
         "data-page", "data-clear-model",
       ];
       for (const attr of singleAttrs) {
@@ -1530,8 +1550,6 @@
       let batchNeedsReload = false;
       let confirmedNeedsReload = false;
       let batchHadRowsChange = false;
-      let touchedScale = false;
-      let touchedAdd = false;
       try {
         while (queuedReset || queuedPatch) {
           const isReset = queuedReset;
@@ -1539,8 +1557,6 @@
           const stepNeedsReload = queuedNeedsReload;
           if (stepNeedsReload) batchNeedsReload = true;
           if (isReset || patchToSend.rows_per_page !== undefined) batchHadRowsChange = true;
-          if (isReset || patchToSend.default_x_scale !== undefined) touchedScale = true;
-          if (isReset || patchToSend.default_additive_mode !== undefined) touchedAdd = true;
           queuedReset = false;
           queuedPatch = null;
           queuedNeedsReload = false;
@@ -1561,32 +1577,43 @@
             applySettings(saved, isReset);
           }
         }
+        pendingTouchedScale = false;
+        pendingTouchedAdd = false;
         const myId = ++settingsSaveId;
         state.saveState = "saved";
         state.saveError = "";
         if (batchHadRowsChange) {
-          state.page = 1;
-          state.fetchOffset = 0;
           state.fetchLimit = Math.max(250, Number(state.settings.rows_per_page || 20) * 2);
         }
-        if (state.activeTab === "settings") {
-          renderPreservingFocusAndScroll();
+        const canRenderNow = !isEditableFocused() && !searchComposing && !pointerDownInMount;
+        let triggeredReload = false;
+        if (batchNeedsReload) {
+          triggeredReload = true;
+          if (state.activeTab === "settings") {
+            if (canRenderNow) renderPreservingFocusAndScroll();
+            else { updateSaveBadgeInPlace(); deferredSilentRender = true; }
+          }
+          void refresh({ keepScroll: true, fresh: true, kind: "settings" });
+        } else if (state.activeTab === "settings") {
+          if (canRenderNow) renderPreservingFocusAndScroll();
+          else { updateSaveBadgeInPlace(); deferredSilentRender = true; }
         } else if (batchHadRowsChange && state.activeTab === "requests") {
           const view = getRequestView(state.data);
           if (view.windowMissing) {
+            triggeredReload = true;
             void refresh({ keepScroll: true, kind: "settings" });
-          } else {
+          } else if (canRenderNow) {
             renderPreservingFocusAndScroll();
+          } else {
+            deferredSilentRender = true;
           }
         }
-        if (batchNeedsReload) {
-          void refresh({ keepScroll: true, fresh: true, kind: "settings" });
-        }
+        void triggeredReload;
         clearTimeout(savedBadgeTimer);
         savedBadgeTimer = setTimeout(() => {
           if (myId === settingsSaveId && state.saveState === "saved") {
             state.saveState = "";
-            if (!updateSaveBadgeInPlace() && !isEditableFocused() && state.activeTab === "settings") {
+            if (!updateSaveBadgeInPlace() && !isEditableFocused() && !searchComposing && !pointerDownInMount && state.activeTab === "settings") {
               renderPreservingFocusAndScroll();
             }
           }
@@ -1595,13 +1622,20 @@
         queuedReset = false;
         queuedPatch = null;
         queuedNeedsReload = false;
-        // Rollback only the optimistic settings fields touched by the failed batch
+        // Rollback ALL optimistic xScale/additiveMode changes from both in-flight and aborted queued edits
         applySettings(lastConfirmedSettings, false);
-        if (touchedScale) state.xScale = lastConfirmedSettings.default_x_scale || "active";
-        if (touchedAdd) state.additiveMode = lastConfirmedSettings.default_additive_mode || "cumulative";
+        if (pendingTouchedScale) state.xScale = lastConfirmedSettings.default_x_scale || "active";
+        if (pendingTouchedAdd) state.additiveMode = lastConfirmedSettings.default_additive_mode || "cumulative";
+        pendingTouchedScale = false;
+        pendingTouchedAdd = false;
         state.saveState = "error";
         state.saveError = err?.message || String(err);
-        renderPreservingFocusAndScroll();
+        if (!isEditableFocused() && !searchComposing && !pointerDownInMount) {
+          renderPreservingFocusAndScroll();
+        } else {
+          updateSaveBadgeInPlace();
+          deferredSilentRender = true;
+        }
         if (confirmedNeedsReload) {
           void refresh({ keepScroll: true, fresh: true, kind: "settings" });
         }
@@ -1620,13 +1654,23 @@
         queuedReset = true;
         queuedPatch = null;
         queuedNeedsReload = true;
+        pendingTouchedScale = true;
+        pendingTouchedAdd = true;
+        state.page = 1;
+        state.fetchOffset = 0;
         applySettings(defaultSettings, true);
       } else if (patch) {
         queuedPatch = { ...(queuedPatch || {}), ...patch };
         if (needsDataReload) queuedNeedsReload = true;
         applySettings({ ...state.settings, ...patch }, false);
-        if (patch.default_x_scale) state.xScale = patch.default_x_scale;
-        if (patch.default_additive_mode) state.additiveMode = patch.default_additive_mode;
+        if (patch.default_x_scale) {
+          state.xScale = patch.default_x_scale;
+          pendingTouchedScale = true;
+        }
+        if (patch.default_additive_mode) {
+          state.additiveMode = patch.default_additive_mode;
+          pendingTouchedAdd = true;
+        }
         if (patch.rows_per_page !== undefined) {
           state.page = 1;
           state.fetchOffset = 0;
@@ -1636,7 +1680,7 @@
       state.saveState = "saving";
       state.saveError = "";
       clearTimeout(savedBadgeTimer);
-      if (!pointerDownInMount && (forceRender || !isEditableFocused())) {
+      if (!pointerDownInMount && !searchComposing && (forceRender || !isEditableFocused())) {
         renderPreservingFocusAndScroll();
       } else {
         updateSaveBadgeInPlace();
@@ -1671,7 +1715,7 @@
 
       // Card 2: True decode speed & per-model TTFT/speed breakdown
       const miniModels = models.slice(0, 4).map((m) => `
-        <button class="model-mini-row${state.selectedModel === m.model ? " active" : ""}" data-select-model="${esc(m.model)}" type="button">
+        <button class="model-mini-row${state.selectedModel === m.model ? " active" : ""}" data-select-model="${esc(m.model)}" data-model-slot="card" aria-pressed="${state.selectedModel === m.model ? "true" : "false"}" type="button">
           <span class="model-name-wrap">
             <span class="model-dot" style="background:${hashColor(m.model)}"></span>
             <span class="model-name-txt">${esc(m.model)}</span>
@@ -1818,29 +1862,29 @@
 
       // Analytics Card
       const metricBtns = ["ttft", "speed", "tokens", "cost", "cache_hit", "requests"].map((mk) =>
-        `<button class="seg-btn${state.metric === mk ? " active" : ""}" data-metric="${mk}" type="button">${esc(tr.metrics[mk])}</button>`
+        `<button class="seg-btn${state.metric === mk ? " active" : ""}" data-metric="${mk}" aria-pressed="${state.metric === mk ? "true" : "false"}" type="button">${esc(tr.metrics[mk])}</button>`
       ).join("");
 
       let subModeHtml = "";
       if (state.metric === "ttft") {
         subModeHtml = `<div class="seg">${["dual", "ttft", "answer", "thinking", "duration"].map((m) =>
-          `<button class="seg-btn${state.ttftMode === m ? " active" : ""}" data-ttft-mode="${m}" type="button">${esc(tr.ttftModes[m])}</button>`
+          `<button class="seg-btn${state.ttftMode === m ? " active" : ""}" data-ttft-mode="${m}" aria-pressed="${state.ttftMode === m ? "true" : "false"}" type="button">${esc(tr.ttftModes[m])}</button>`
         ).join("")}</div>`;
       } else if ((state.metric === "tokens" || state.metric === "cost") && state.chartType === "area") {
         subModeHtml = `<div class="seg">
-          <button class="seg-btn${state.additiveMode === "cumulative" ? " active" : ""}" data-add="cumulative" type="button">${esc(tr.cumMode)}</button>
-          <button class="seg-btn${state.additiveMode === "per_call" ? " active" : ""}" data-add="per_call" type="button">${esc(tr.perCallMode)}</button>
+          <button class="seg-btn${state.additiveMode === "cumulative" ? " active" : ""}" data-add="cumulative" aria-pressed="${state.additiveMode === "cumulative" ? "true" : "false"}" type="button">${esc(tr.cumMode)}</button>
+          <button class="seg-btn${state.additiveMode === "per_call" ? " active" : ""}" data-add="per_call" aria-pressed="${state.additiveMode === "per_call" ? "true" : "false"}" type="button">${esc(tr.perCallMode)}</button>
         </div>`;
       } else if (state.metric === "cache_hit") {
         subModeHtml = `<div class="seg">
-          <button class="seg-btn${state.cacheZoom ? " active" : ""}" data-czoom="1" type="button">${esc(tr.cacheZoom)}</button>
-          <button class="seg-btn${!state.cacheZoom ? " active" : ""}" data-czoom="0" type="button">${esc(tr.cacheLinear)}</button>
+          <button class="seg-btn${state.cacheZoom ? " active" : ""}" data-czoom="1" aria-pressed="${state.cacheZoom ? "true" : "false"}" type="button">${esc(tr.cacheZoom)}</button>
+          <button class="seg-btn${!state.cacheZoom ? " active" : ""}" data-czoom="0" aria-pressed="${!state.cacheZoom ? "true" : "false"}" type="button">${esc(tr.cacheLinear)}</button>
         </div>`;
       }
 
       const chartTypeSeg = `<div class="seg">
-        <button class="seg-btn icon-only${state.chartType === "area" ? " active" : ""}" data-chart-type="area" title="${esc(tr.chartArea)}" aria-label="${esc(tr.chartArea)}" type="button">${ICONS.area}</button>
-        <button class="seg-btn icon-only${state.chartType === "bar" ? " active" : ""}" data-chart-type="bar" title="${esc(tr.chartBar)}" aria-label="${esc(tr.chartBar)}" type="button">${ICONS.bar}</button>
+        <button class="seg-btn icon-only${state.chartType === "area" ? " active" : ""}" data-chart-type="area" aria-pressed="${state.chartType === "area" ? "true" : "false"}" title="${esc(tr.chartArea)}" aria-label="${esc(tr.chartArea)}" type="button">${ICONS.area}</button>
+        <button class="seg-btn icon-only${state.chartType === "bar" ? " active" : ""}" data-chart-type="bar" aria-pressed="${state.chartType === "bar" ? "true" : "false"}" title="${esc(tr.chartBar)}" aria-label="${esc(tr.chartBar)}" type="button">${ICONS.bar}</button>
       </div>`;
 
       const maxModTok = models.reduce((mx, m) => Math.max(mx, m.tokens || 0), 1);
@@ -1848,7 +1892,7 @@
         ? models.map((m) => {
             const share = Math.max(2, Math.round(((m.tokens || 0) / maxModTok) * 100));
             return `
-              <button class="breakdown-item${state.selectedModel === m.model ? " active" : ""}" data-select-model="${esc(m.model)}" type="button">
+              <button class="breakdown-item${state.selectedModel === m.model ? " active" : ""}" data-select-model="${esc(m.model)}" data-model-slot="sidebar" aria-pressed="${state.selectedModel === m.model ? "true" : "false"}" type="button">
                 <div class="breakdown-top">
                   <span class="model-name-wrap"><span class="model-dot" style="background:${hashColor(m.model)}"></span><span class="model-name-txt">${esc(m.model)}</span></span>
                   <span class="num">${esc(fmtSec(m.avg_ttft_ms, state.lang))}</span>
@@ -1871,8 +1915,8 @@
               <div class="seg">${metricBtns}</div>
               ${subModeHtml}
               <div class="seg">
-                <button class="seg-btn${state.xScale === "active" ? " active" : ""}" data-xscale="active" type="button">${esc(tr.scaleActive)}</button>
-                <button class="seg-btn${state.xScale === "linear" ? " active" : ""}" data-xscale="linear" type="button">${esc(tr.scaleLinear)}</button>
+                <button class="seg-btn${state.xScale === "active" ? " active" : ""}" data-xscale="active" aria-pressed="${state.xScale === "active" ? "true" : "false"}" type="button">${esc(tr.scaleActive)}</button>
+                <button class="seg-btn${state.xScale === "linear" ? " active" : ""}" data-xscale="linear" aria-pressed="${state.xScale === "linear" ? "true" : "false"}" type="button">${esc(tr.scaleLinear)}</button>
               </div>
               ${chartTypeSeg}
               ${ovFilterChip}
@@ -2302,10 +2346,13 @@
 
       let baseCanvas = stage.querySelector("#c-base");
       let overCanvas = stage.querySelector("#c-over");
+      const chartAria = `${tr.metrics[metric] || tr.title} (${state.chartType === "bar" ? tr.chartBar : tr.chartArea})`;
       if (!baseCanvas || !overCanvas) {
-        stage.innerHTML = `<canvas class="chart-canvas" id="c-base"></canvas><canvas class="chart-canvas chart-overlay" id="c-over"></canvas>`;
+        stage.innerHTML = `<canvas class="chart-canvas" id="c-base" role="img" aria-label="${esc(chartAria)}"></canvas><canvas class="chart-canvas chart-overlay" id="c-over" aria-hidden="true"></canvas>`;
         baseCanvas = stage.querySelector("#c-base");
         overCanvas = stage.querySelector("#c-over");
+      } else {
+        baseCanvas.setAttribute("aria-label", chartAria);
       }
       const pxW = Math.round(W * dpr);
       const pxH = Math.round(H * dpr);
@@ -2337,11 +2384,11 @@
         }
         if (metric === "speed") return `${Math.round(v)}`;
         if (metric === "ttft") {
-          if (axisMax < 1000) return `${Math.round(v)}ms`;
+          if (axisMax < 1500) return `${Math.round(v)}ms`;
           const sec = v / 1000;
           if (Math.abs(sec - Math.round(sec)) < 1e-6) return `${Math.round(sec)}s`;
           if (Math.abs(sec * 10 - Math.round(sec * 10)) < 1e-6) return `${sec.toFixed(1)}s`;
-          return axisMax < 2000 ? `${Math.round(v)}ms` : `${sec.toFixed(2)}s`;
+          return `${sec.toFixed(2)}s`;
         }
         return String(v);
       };
@@ -2489,7 +2536,13 @@
 
         let compLabels = tickItems.map((it) => fmtCompressedTick(it.ts, false));
         if (new Set(compLabels).size < compLabels.length) {
-          compLabels = tickItems.map((it) => fmtCompressedTick(it.ts, true));
+          const secLabels = tickItems.map((it) => fmtCompressedTick(it.ts, true));
+          const secFirstW = ctx.measureText(secLabels[0]).width;
+          const secLastW = ctx.measureText(secLabels[secLabels.length - 1]).width;
+          // Only promote to wide MM/DD HH:mm:ss when both boundary labels still fit comfortably without dropping the right edge
+          if (sameSingleDay || secFirstW + secLastW + 10 <= plotW) {
+            compLabels = secLabels;
+          }
         }
 
         // Anchor leftmost and rightmost boundary labels first so the right end is never dropped
@@ -2538,7 +2591,7 @@
         const lastLbl = linLabels[xTickCount];
         const firstRightEdge = padL + ctx.measureText(firstLbl).width;
         const lastLeftEdge = (W - padR) - ctx.measureText(lastLbl).width;
-        const canDrawLast = xTickCount > 0 && lastLeftEdge >= firstRightEdge + 10;
+        const canDrawLast = xTickCount > 0 && lastLbl !== firstLbl && lastLeftEdge >= firstRightEdge + 10;
 
         ctx.textAlign = "left";
         ctx.fillText(firstLbl, padL, baseY + 9);
@@ -2547,17 +2600,20 @@
           ctx.fillText(lastLbl, W - padR, baseY + 9);
         }
 
+        let prevLabel = firstLbl;
         let prevRightEdge = firstRightEdge;
         const rightLimit = canDrawLast ? lastLeftEdge - 10 : (W - padR);
         for (let i = 1; i < xTickCount; i++) {
           const x = padL + (i / xTickCount) * plotW;
           const lbl = linLabels[i];
+          if (lbl === prevLabel || (canDrawLast && lbl === lastLbl)) continue;
           const tw = ctx.measureText(lbl).width;
           const leftEdge = x - tw / 2;
           const rightEdge = leftEdge + tw;
           if (leftEdge < prevRightEdge + 10 || rightEdge > rightLimit) continue;
           ctx.textAlign = "center";
           ctx.fillText(lbl, x, baseY + 9);
+          prevLabel = lbl;
           prevRightEdge = rightEdge;
         }
       }
@@ -2655,8 +2711,11 @@
             if (to === from) {
               const ox = px[from];
               const oy = yFn(ys[from]);
-              const isoR = (overallDense || len > 200) ? (hollowDots ? 1.6 : 1.8) : (hollowDots ? 2.6 : 3.0);
-              drawDot(ox, oy, isoR);
+              // When len <= 200, the full dot pass below draws every point once (avoid bullseye double-ring overlap)
+              if (len > 200) {
+                const isoR = overallDense ? (hollowDots ? 1.5 : 1.7) : (hollowDots ? 1.6 : 1.8);
+                drawDot(ox, oy, isoR);
+              }
               if (clippedFlag && ys[from] > yMaxVal) {
                 drawTopClipTriangle(ox, colorToRgba(color, alpha));
               }
@@ -2718,8 +2777,8 @@
 
           for (let j = 1; j < len; j++) {
             const isTimeGap = xs[j] - xs[j - 1] > gapBreakMs;
-            // Only break on sustained (>3 consecutive) missing-TTFT runs so isolated tool turns don't shatter the curve
-            const isMissingGap = origIdx !== null && (origIdx[j] - origIdx[j - 1] > 3);
+            // Only break when >3 consecutive turns are missing TTFT (origIdx delta > 4) so brief tool turns stay smooth
+            const isMissingGap = origIdx !== null && (origIdx[j] - origIdx[j - 1] > 4);
             if (isTimeGap || isMissingGap) {
               drawSeg(segStart, j - 1);
               if ((isTimeGap && !isActiveScale && !isMissingGap) || (isMissingGap && !isTimeGap)) {
@@ -3241,6 +3300,12 @@
       };
       overCanvas.onpointermove = scheduleHover;
       overCanvas.onpointerdown = scheduleHover;
+      overCanvas.onpointerup = (ev) => {
+        // Touch taps do not fire pointerleave; release hover lock so silent polling is not permanently deferred
+        if (ev.pointerType && ev.pointerType !== "mouse") {
+          isChartHovered = false;
+        }
+      };
       overCanvas.onpointerleave = clearHover;
       overCanvas.onpointercancel = clearHover;
     }
@@ -3474,22 +3539,22 @@
             <div class="settings-row">
               <div class="settings-row-info"><div class="settings-row-label">${esc(st.langLabel)}</div><div class="settings-row-desc">${esc(st.langDesc)}</div></div>
               <div class="seg">
-                <button class="seg-btn${cfg.lang === "auto" ? " active" : ""}" data-set="lang" data-val="auto" type="button">${esc(st.langAuto)}</button>
-                <button class="seg-btn${cfg.lang === "zh" ? " active" : ""}" data-set="lang" data-val="zh" type="button">简体中文</button>
-                <button class="seg-btn${cfg.lang === "en" ? " active" : ""}" data-set="lang" data-val="en" type="button">English</button>
+                <button class="seg-btn${cfg.lang === "auto" ? " active" : ""}" data-set="lang" data-val="auto" aria-pressed="${cfg.lang === "auto" ? "true" : "false"}" type="button">${esc(st.langAuto)}</button>
+                <button class="seg-btn${cfg.lang === "zh" ? " active" : ""}" data-set="lang" data-val="zh" aria-pressed="${cfg.lang === "zh" ? "true" : "false"}" type="button">简体中文</button>
+                <button class="seg-btn${cfg.lang === "en" ? " active" : ""}" data-set="lang" data-val="en" aria-pressed="${cfg.lang === "en" ? "true" : "false"}" type="button">English</button>
               </div>
             </div>
             <div class="settings-row">
               <div class="settings-row-info"><div class="settings-row-label">${esc(st.defaultPeriodLabel)}</div><div class="settings-row-desc">${esc(st.defaultPeriodDesc)}</div></div>
               <div class="seg">
-                ${["1h", "today", "7d", "30d", "all"].map((p) => `<button class="seg-btn${cfg.default_period === p ? " active" : ""}" data-set="default_period" data-val="${p}" type="button">${esc(tr.periods[p])}</button>`).join("")}
+                ${["1h", "today", "7d", "30d", "all"].map((p) => `<button class="seg-btn${cfg.default_period === p ? " active" : ""}" data-set="default_period" data-val="${p}" aria-pressed="${cfg.default_period === p ? "true" : "false"}" type="button">${esc(tr.periods[p])}</button>`).join("")}
               </div>
             </div>
             <div class="settings-row">
               <div class="settings-row-info"><label class="settings-row-label" for="setting-rows">${esc(st.rowsLabel)}</label><div class="settings-row-desc">${esc(st.rowsDesc)}</div></div>
               <div class="toolbar-group">
                 <div class="seg">
-                  ${[15, 20, 50, 100].map((n) => `<button class="seg-btn${cfg.rows_per_page === n ? " active" : ""}" data-set="rows_per_page" data-val="${n}" type="button">${n}</button>`).join("")}
+                  ${[15, 20, 50, 100].map((n) => `<button class="seg-btn${cfg.rows_per_page === n ? " active" : ""}" data-set="rows_per_page" data-val="${n}" aria-pressed="${cfg.rows_per_page === n ? "true" : "false"}" type="button">${n}</button>`).join("")}
                 </div>
                 <input class="num-input compact" id="setting-rows" type="number" min="1" max="500" value="${esc(cfg.rows_per_page)}" aria-label="${esc(tr.pageSizeAria)}"/>
               </div>
@@ -3497,21 +3562,21 @@
             <div class="settings-row">
               <div class="settings-row-info"><div class="settings-row-label">${esc(st.refreshLabel)}</div><div class="settings-row-desc">${esc(st.refreshDesc)}</div></div>
               <div class="seg">
-                ${[0, 5, 10, 30].map((s) => `<button class="seg-btn${cfg.auto_refresh_sec === s ? " active" : ""}" data-set="auto_refresh_sec" data-val="${s}" type="button">${esc(s === 0 ? st.refreshOff : st.refreshSec(s))}</button>`).join("")}
+                ${[0, 5, 10, 30].map((s) => `<button class="seg-btn${cfg.auto_refresh_sec === s ? " active" : ""}" data-set="auto_refresh_sec" data-val="${s}" aria-pressed="${cfg.auto_refresh_sec === s ? "true" : "false"}" type="button">${esc(s === 0 ? st.refreshOff : st.refreshSec(s))}</button>`).join("")}
               </div>
             </div>
             <div class="settings-row">
               <div class="settings-row-info"><div class="settings-row-label">${esc(st.xScaleLabel)}</div><div class="settings-row-desc">${esc(st.xScaleDesc)}</div></div>
               <div class="seg">
-                <button class="seg-btn${cfg.default_x_scale === "active" ? " active" : ""}" data-set="default_x_scale" data-val="active" type="button">${esc(tr.scaleActive)}</button>
-                <button class="seg-btn${cfg.default_x_scale === "linear" ? " active" : ""}" data-set="default_x_scale" data-val="linear" type="button">${esc(tr.scaleLinear)}</button>
+                <button class="seg-btn${cfg.default_x_scale === "active" ? " active" : ""}" data-set="default_x_scale" data-val="active" aria-pressed="${cfg.default_x_scale === "active" ? "true" : "false"}" type="button">${esc(tr.scaleActive)}</button>
+                <button class="seg-btn${cfg.default_x_scale === "linear" ? " active" : ""}" data-set="default_x_scale" data-val="linear" aria-pressed="${cfg.default_x_scale === "linear" ? "true" : "false"}" type="button">${esc(tr.scaleLinear)}</button>
               </div>
             </div>
             <div class="settings-row">
               <div class="settings-row-info"><div class="settings-row-label">${esc(st.addModeLabel)}</div><div class="settings-row-desc">${esc(st.addModeDesc)}</div></div>
               <div class="seg">
-                <button class="seg-btn${cfg.default_additive_mode === "cumulative" ? " active" : ""}" data-set="default_additive_mode" data-val="cumulative" type="button">${esc(tr.cumMode)}</button>
-                <button class="seg-btn${cfg.default_additive_mode === "per_call" ? " active" : ""}" data-set="default_additive_mode" data-val="per_call" type="button">${esc(tr.perCallMode)}</button>
+                <button class="seg-btn${cfg.default_additive_mode === "cumulative" ? " active" : ""}" data-set="default_additive_mode" data-val="cumulative" aria-pressed="${cfg.default_additive_mode === "cumulative" ? "true" : "false"}" type="button">${esc(tr.cumMode)}</button>
+                <button class="seg-btn${cfg.default_additive_mode === "per_call" ? " active" : ""}" data-set="default_additive_mode" data-val="per_call" aria-pressed="${cfg.default_additive_mode === "per_call" ? "true" : "false"}" type="button">${esc(tr.perCallMode)}</button>
               </div>
             </div>
             <div class="settings-row">
@@ -3585,8 +3650,8 @@
         : tr.periods.custom;
 
       const periodSeg = ["1h", "today", "7d", "30d", "all"].map((p) =>
-        `<button class="seg-btn${state.period === p && !state.rangeOpen ? " active" : ""}" data-period="${p}" type="button">${esc(tr.periods[p])}</button>`
-      ).join("") + `<button class="seg-btn${state.period === "custom" || state.rangeOpen ? " active" : ""}" data-action="toggle-custom" type="button">${ICONS.cal}<span>${esc(customLbl)}</span></button>`;
+        `<button class="seg-btn${state.period === p && !state.rangeOpen ? " active" : ""}" data-period="${p}" aria-pressed="${state.period === p && !state.rangeOpen ? "true" : "false"}" type="button">${esc(tr.periods[p])}</button>`
+      ).join("") + `<button class="seg-btn${state.period === "custom" || state.rangeOpen ? " active" : ""}" data-action="toggle-custom" aria-pressed="${state.period === "custom" || state.rangeOpen ? "true" : "false"}" type="button">${ICONS.cal}<span>${esc(customLbl)}</span></button>`;
 
       const todayStr = todayLocalIso();
       const customBar = state.rangeOpen && state.activeTab !== "settings"
@@ -3626,7 +3691,7 @@
               </nav>
               <div class="brand-inline">
                 <span class="mode-badge${badge.cls}" data-mode-key="${esc(`mode-badge${badge.cls}|${badge.title || ""}|${badge.label}`)}"${badge.title ? ` title="${esc(badge.title)}"` : ""}><span class="mode-dot" aria-hidden="true"></span>${esc(badge.label)}</span>
-                <span id="zst-badge-slot" data-zst-key="${esc(getZstBadgeKey(zst))}">${zstBadgeHtml}</span>
+                <span id="zst-badge-slot" role="status" aria-live="polite" data-zst-key="${esc(getZstBadgeKey(zst))}">${zstBadgeHtml}</span>
                 <span class="brand-sub">${esc(tr.updatedAt(fmtUpdatedTime(data.generated_at), state.latencyMs))}</span>
               </div>
             </div>
@@ -3637,7 +3702,7 @@
             </div>
           </header>
           ${state.error ? `<div class="error-banner" role="alert"><span>${esc(state.error)}</span><button class="more-btn" data-action="refresh" type="button">${esc(tr.retry)}</button></div>` : ""}
-          ${state.activeTab !== "settings" && state.saveState === "error" ? `<div class="error-banner" role="alert"><span>${esc(tr.settings.saveError)}${state.saveError ? `：${esc(state.saveError)}` : ""}</span><button class="more-btn" data-action="dismiss-save-err" type="button" aria-label="${esc(tr.dismiss)}">×</button></div>` : ""}
+          ${state.activeTab !== "settings" && state.saveState === "error" ? `<div class="error-banner" role="alert"><span>${esc(tr.settings.saveError)}${state.saveError ? `${state.lang === "zh" ? "：" : ": "}${esc(state.saveError)}` : ""}</span><button class="more-btn" data-action="dismiss-save-err" type="button" aria-label="${esc(tr.dismiss)}">×</button></div>` : ""}
           ${customBar}
           ${bodyHtml}
           <footer class="foot">
@@ -3693,7 +3758,7 @@
       if (p === state.page && !view.windowMissing) return;
       state.page = p;
       if (view.localFilter) {
-        render();
+        renderPreservingFocusAndScroll();
         return;
       }
       const sliceStart = (p - 1) * view.pageSize;
@@ -3705,7 +3770,7 @@
         state.fetchLimit = win.limit;
         void refresh({ keepScroll: true, kind: "filter" });
       } else {
-        render();
+        renderPreservingFocusAndScroll();
       }
     }
 
@@ -3724,6 +3789,8 @@
             deferredSilentRender = false;
             render();
             window.scrollTo(0, 0);
+            const nextTabEl = mount.querySelector(`[data-tab="${next}"]`);
+            if (nextTabEl && typeof nextTabEl.focus === "function") nextTabEl.focus({ preventScroll: true });
           }
         });
       });
@@ -3745,7 +3812,7 @@
         toggleCustom.addEventListener("click", () => {
           state.rangeOpen = !state.rangeOpen;
           deferredSilentRender = false;
-          render();
+          renderPreservingFocusAndScroll();
         });
       }
 
@@ -3809,31 +3876,31 @@
       mount.querySelectorAll("[data-metric]").forEach((btn) => {
         btn.addEventListener("click", () => {
           state.metric = btn.getAttribute("data-metric") || "ttft";
-          render();
+          renderPreservingFocusAndScroll();
         });
       });
       mount.querySelectorAll("[data-ttft-mode]").forEach((btn) => {
         btn.addEventListener("click", () => {
           state.ttftMode = btn.getAttribute("data-ttft-mode") || "dual";
-          render();
+          renderPreservingFocusAndScroll();
         });
       });
       mount.querySelectorAll("[data-xscale]").forEach((btn) => {
         btn.addEventListener("click", () => {
           state.xScale = btn.getAttribute("data-xscale") || "active";
-          render();
+          renderPreservingFocusAndScroll();
         });
       });
       mount.querySelectorAll("[data-add]").forEach((btn) => {
         btn.addEventListener("click", () => {
           state.additiveMode = btn.getAttribute("data-add") || "cumulative";
-          render();
+          renderPreservingFocusAndScroll();
         });
       });
       mount.querySelectorAll("[data-czoom]").forEach((btn) => {
         btn.addEventListener("click", () => {
           state.cacheZoom = btn.getAttribute("data-czoom") === "1";
-          render();
+          renderPreservingFocusAndScroll();
         });
       });
       mount.querySelectorAll("[data-chart-type]").forEach((btn) => {
@@ -3841,7 +3908,7 @@
           const next = btn.getAttribute("data-chart-type");
           if (next === "area" || next === "bar") {
             state.chartType = next;
-            render();
+            renderPreservingFocusAndScroll();
           }
         });
       });
@@ -3852,7 +3919,7 @@
           state.selectedModel = state.selectedModel === m ? null : m;
           state.page = 1;
           state.fetchOffset = 0;
-          render();
+          renderPreservingFocusAndScroll();
         });
       });
 
@@ -3898,7 +3965,7 @@
           state.page = 1;
           state.fetchOffset = 0;
           if (needsServerRefetch(state.data)) void refresh({ keepScroll: false, kind: "filter" });
-          else { cancelObsoleteInflight(); render(); }
+          else { cancelObsoleteInflight(); renderPreservingFocusAndScroll(); }
         });
       });
 
@@ -3909,7 +3976,7 @@
           state.page = 1;
           state.fetchOffset = 0;
           if (state.activeTab === "requests" && needsServerRefetch(state.data)) void refresh({ keepScroll: false, kind: "filter" });
-          else { cancelObsoleteInflight(); render(); }
+          else { cancelObsoleteInflight(); renderPreservingFocusAndScroll(); }
         });
       }
 
@@ -4058,7 +4125,17 @@
         if (state.activeTab === "overview" && state.data) scheduleChartDraw();
       });
     }
-    mount.addEventListener("pointerdown", () => { pointerDownInMount = true; }, true);
+    mount.addEventListener("pointerdown", (ev) => {
+      // Only guard primary button (right-click contextmenu never fires pointerup on macOS)
+      if (ev.pointerType === "mouse" && ev.button !== 0) return;
+      pointerDownInMount = true;
+    }, true);
+    // Dismiss pinned touch chart tooltip when tapping anywhere outside the overlay canvas
+    window.addEventListener("pointerdown", (ev) => {
+      if (tooltipEl && tooltipEl.style.display === "block" && ev.target?.id !== "c-over") {
+        hideTooltip();
+      }
+    }, true);
     const onPointerRelease = () => {
       if (!pointerDownInMount) return;
       pointerDownInMount = false;
@@ -4066,6 +4143,9 @@
     };
     window.addEventListener("pointerup", onPointerRelease, true);
     window.addEventListener("pointercancel", onPointerRelease, true);
+    window.addEventListener("contextmenu", onPointerRelease, true);
+    window.addEventListener("dragstart", onPointerRelease, true);
+    window.addEventListener("blur", onPointerRelease);
     document.addEventListener("selectionchange", () => {
       if (deferredSilentRender && !pointerDownInMount && !hasActiveSelection()) {
         setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
@@ -4101,6 +4181,7 @@
         }
         scheduleAutoRefresh();
       } else {
+        pointerDownInMount = false;
         clearTimeout(autoRefreshTimer);
         autoRefreshTimer = null;
       }
