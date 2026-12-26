@@ -2543,18 +2543,7 @@
       const covPct = pct(tot.ttft_coverage || 0);
       const dark = isDark();
 
-      // Card 1: TTFT core telemetry
-      const card1 = `
-        <div class="kpi-cell">
-          <div class="kpi-head">
-            <span class="kpi-label">${esc(tr.kpi.ttft)}</span>
-            <span class="kpi-pill num">${esc(covPct)}</span>
-          </div>
-          <div class="kpi-value accent num">${esc(fmtSec(tot.avg_ttft_ms, state.lang))}</div>
-          <div class="kpi-sub num">${esc(tr.kpi.ttftSub(tot.sqlite_ttft_count || 0, tot.rollout_ttft_count || 0, covPct))}</div>
-        </div>`;
-
-      // Card 2: True decode speed & per-model TTFT/speed breakdown
+      // Left Card: Unified TTFT + Decode Speed + Model mini-list + Token Mix & Cost
       const miniModels = models.slice(0, 4).map((m) => `
         <button class="model-mini-row${state.selectedModel === m.model ? " active" : ""}" data-select-model="${esc(m.model)}" data-model-slot="card" aria-pressed="${state.selectedModel === m.model ? "true" : "false"}" type="button">
           <span class="model-name-wrap">
@@ -2567,18 +2556,7 @@
           </span>
         </button>`).join("");
 
-      const card2 = `
-        <div class="kpi-cell">
-          <div class="kpi-head">
-            <span class="kpi-label">${esc(tr.kpi.speedTitle)}</span>
-            <span class="kpi-pill num">${esc(pct(tot.cache_hit || 0))}</span>
-          </div>
-          <div class="kpi-value num">${esc(fmtSpeed(tot.avg_speed, "decode", state.lang))}</div>
-          <div class="kpi-sub num">${esc(tr.kpi.speedSub(fmtSec(tot.avg_duration_ms, state.lang), pct(tot.cache_hit || 0), tot.speed_count || 0))}</div>
-          <div class="model-mini-list">${miniModels || `<div class="kpi-sub">${esc(tr.noData)}</div>`}</div>
-        </div>`;
-
-      // Card 3: Token Mix Donut (exact circumference normalization + cache_write slice) + Official Quota
+      // Token Mix Donut (exact circumference normalization + cache_write slice)
       const slices = [
         { key: "cr", label: tr.kpi.cacheRead, val: Number(tot.cache_read || 0), color: dark ? "#34d399" : "#059669" },
         { key: "in", label: tr.kpi.uncachedIn, val: Number(tot.input_uncached || 0), color: dark ? "#818cf8" : "#4338ca" },
@@ -2626,6 +2604,44 @@
           <span class="mix-leg-val num">${esc(compact(s.val))}</span>
         </div>`).join("");
 
+      const leftCard = `
+        <div class="kpi-cell kpi-summary-cell">
+          <div class="kpi-perf-row">
+            <div class="kpi-perf-col">
+              <div class="kpi-head">
+                <span class="kpi-label">${esc(tr.kpi.ttft)}</span>
+                <span class="kpi-pill num">${esc(covPct)}</span>
+              </div>
+              <div class="kpi-value accent num">${esc(fmtSec(tot.avg_ttft_ms, state.lang))}</div>
+              <div class="kpi-sub num">${esc(tr.kpi.ttftSub(tot.sqlite_ttft_count || 0, tot.rollout_ttft_count || 0, covPct))}</div>
+            </div>
+            <div class="kpi-perf-col">
+              <div class="kpi-head">
+                <span class="kpi-label">${esc(tr.kpi.speedTitle)}</span>
+                <span class="kpi-pill num">${esc(pct(tot.cache_hit || 0))}</span>
+              </div>
+              <div class="kpi-value num">${esc(fmtSpeed(tot.avg_speed, "decode", state.lang))}</div>
+              <div class="kpi-sub num">${esc(tr.kpi.speedSub(fmtSec(tot.avg_duration_ms, state.lang), pct(tot.cache_hit || 0), tot.speed_count || 0))}</div>
+            </div>
+          </div>
+          <div class="model-mini-list">${miniModels || `<div class="kpi-sub">${esc(tr.noData)}</div>`}</div>
+          <div class="kpi-mix-block">
+            <div class="kpi-head">
+              <span class="kpi-label">${esc(tr.kpi.mixTitle)}</span>
+              <span class="kpi-pill num">${esc(tr.kpi.estCost)} ${esc(fmtAggCost(tot))}</span>
+            </div>
+            <div class="mix-row">
+              <svg class="donut-svg" viewBox="0 0 78 78" aria-hidden="true">
+                <circle cx="39" cy="39" r="${R}" fill="none" stroke="var(--surface-subtle)" stroke-width="10"/>
+                ${segsSvg}
+                <text x="39" y="42" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text)">${esc(compact(tot.tokens || 0))}</text>
+              </svg>
+              <div class="mix-legend">${legHtml}</div>
+            </div>
+          </div>
+        </div>`;
+
+      // Right Card: 32-week column-major calendar heatmap + Official Quota
       let quotaHtml = "";
       const q = data.quota;
       if (q && Array.isArray(q.buckets) && q.buckets.length) {
@@ -2649,24 +2665,6 @@
         quotaHtml = `<div class="quota-box">${rows}${updTxt}</div>`;
       }
 
-      const card3 = `
-        <div class="kpi-cell">
-          <div class="kpi-head">
-            <span class="kpi-label">${esc(tr.kpi.mixTitle)}</span>
-            <span class="kpi-pill num">${esc(tr.kpi.estCost)} ${esc(fmtAggCost(tot))}</span>
-          </div>
-          <div class="mix-row">
-            <svg class="donut-svg" viewBox="0 0 78 78" aria-hidden="true">
-              <circle cx="39" cy="39" r="${R}" fill="none" stroke="var(--surface-subtle)" stroke-width="10"/>
-              ${segsSvg}
-              <text x="39" y="42" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text)">${esc(compact(tot.tokens || 0))}</text>
-            </svg>
-            <div class="mix-legend">${legHtml}</div>
-          </div>
-          ${quotaHtml}
-        </div>`;
-
-      // Card 4: 32-week column-major calendar heatmap
       const hmDays = data.heatmap?.days || [];
       const hmCols = Math.max(1, Math.ceil(hmDays.length / 7));
       const hmTotalReqs = hmDays.reduce((acc, d) => acc + (Number(d.requests) || 0), 0);
@@ -2680,8 +2678,8 @@
         }
         return `<button class="heat-cell${lv}" type="button" data-heat-day="${esc(d.day)}" data-heat-req="${esc(d.requests)}" data-heat-tok="${esc(d.tokens)}" data-heat-cost="${esc(d.cost)}" aria-label="${esc(`${d.day}: ${d.requests} ${tr.reqUnit}`)}"></button>`;
       }).join("");
-      const card4 = `
-        <div class="kpi-cell">
+      const rightCard = `
+        <div class="kpi-cell kpi-activity-cell">
           <div class="heatmap-wrap">
             <div class="kpi-head">
               <span class="kpi-label">${esc(tr.kpi.heatmapTitle)}</span>
@@ -2700,6 +2698,7 @@
               <span>${esc(tr.kpi.more)}</span>
             </div>
           </div>
+          ${quotaHtml}
         </div>`;
 
       // Analytics Card
@@ -2750,7 +2749,7 @@
         ? `<button class="filter-chip" data-clear-model="1" aria-label="${esc(tr.clearModelFilter(state.selectedModel))}" type="button"><span class="model-dot" style="background:${hashColor(state.selectedModel)}"></span><span>${esc(state.selectedModel)}</span><span aria-hidden="true">×</span></button>`
         : "";
       return `
-        <section class="card overview-bento">${card1}${card2}${card3}${card4}</section>
+        <section class="card overview-bento">${leftCard}${rightCard}</section>
         <section class="card analytics-card">
           <div class="analytics-toolbar">
             <div class="toolbar-group">

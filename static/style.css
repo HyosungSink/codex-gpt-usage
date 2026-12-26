@@ -451,10 +451,10 @@ button { cursor: pointer; }
 }
 .more-btn:hover { color: var(--text); border-color: var(--text-muted); }
 
-/* Hero Bento Grid */
+/* Hero Bento Grid (2-card unified overview) */
 .overview-bento {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
   overflow: hidden;
   margin-bottom: 14px;
 }
@@ -464,17 +464,36 @@ button { cursor: pointer; }
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .overview-bento > .kpi-cell + .kpi-cell {
   border-left: 1px solid var(--border-subtle);
 }
-.overview-bento > .kpi-cell:nth-child(3) {
-  border-left: 0;
-  border-top: 1px solid var(--border-subtle);
+
+.kpi-perf-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
 }
-.overview-bento > .kpi-cell:nth-child(4) {
+
+.kpi-perf-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.kpi-perf-col + .kpi-perf-col {
+  padding-left: 12px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.kpi-mix-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -521,9 +540,8 @@ button { cursor: pointer; }
 .model-mini-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin-top: auto;
-  padding-top: 6px;
+  gap: 3px;
+  padding-top: 8px;
   border-top: 1px dashed var(--border-subtle);
 }
 
@@ -654,8 +672,8 @@ button { cursor: pointer; }
 .heatmap-wrap {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  height: 100%;
+  gap: 6px;
+  flex: 1;
 }
 
 .heatmap-grid {
@@ -1338,17 +1356,22 @@ table.req-table {
 
 @media (max-width: 820px) {
   .shell { padding: 12px 12px 20px; }
+  .overview-bento { grid-template-columns: 1fr; }
+  .overview-bento > .kpi-cell + .kpi-cell { border-left: 0; border-top: 1px solid var(--border-subtle); }
   .analytics-body { grid-template-columns: 1fr; }
   .breakdown-list { border-left: 0; border-top: 1px solid var(--border-subtle); padding-left: 0; padding-top: 10px; max-height: none; }
   .about-grid { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 640px) {
-  .overview-bento { grid-template-columns: 1fr; }
-  .overview-bento > .kpi-cell + .kpi-cell { border-left: 0; border-top: 1px solid var(--border-subtle); }
   .search-wrap { width: 100%; }
   .search-input { width: 100%; }
   .recon-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 520px) {
+  .kpi-perf-row { grid-template-columns: 1fr; gap: 10px; }
+  .kpi-perf-col + .kpi-perf-col { padding-left: 0; padding-top: 10px; border-left: 0; border-top: 1px solid var(--border-subtle); }
 }
 
 /* Quota Reconciliation Page */
