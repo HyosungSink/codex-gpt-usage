@@ -4502,6 +4502,104 @@ console.log("CODEX_V160_RECON_ALL_OK");
         self.assertEqual(len(plus_pools), 1)
         self.assertEqual(plus_pools[0]["key"], "codex:plus")
 
+    def test_v169_flattened_timestamp_recovery_and_resets_in_seconds(self) -> None:
+        """Regression for v1.6.9: recover filename timestamps + resets_in_seconds on flattened historical rollouts."""
+        from datetime import datetime as _dt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # 1) Corrupted 2025 rollout: every line stamped to 2026-05-03T08:41:14.000Z, using legacy resets_in_seconds
+            bad_ts = "2026-05-03T08:41:14.000Z"
+            f_flat = tmp_dir / "rollout-2025-09-28T20-09-50-00000000-0000-7000-8000-000000000001.jsonl"
+            lines_flat = [
+                json.dumps({"timestamp": bad_ts, "type": "session_meta", "payload": {"id": "sess-flat-1", "originator": "codex_vscode"}}),
+                json.dumps({"timestamp": bad_ts, "type": "turn_context", "payload": {"model": "gpt-5-codex"}}),
+                json.dumps({"timestamp": bad_ts, "type": "response_item", "payload": {"type": "message", "role": "user"}}),
+                json.dumps({"timestamp": bad_ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "m1"}}),
+                json.dumps({
+                    "timestamp": bad_ts,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 10_000, "cached_input_tokens": 0, "output_tokens": 500, "reasoning_output_tokens": 0, "total_tokens": 10_500},
+                            "last_token_usage": {"input_tokens": 10_000, "cached_input_tokens": 0, "output_tokens": 500, "reasoning_output_tokens": 0, "total_tokens": 10_500},
+                        },
+                        "rate_limits": {
+                            "primary": {"used_percent": 20, "window_minutes": 299, "resets_in_seconds": 3000},
+                            "secondary": {"used_percent": 7, "window_minutes": 10079, "resets_in_seconds": 590_000},
+                        },
+                    },
+                }),
+                json.dumps({"timestamp": bad_ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "m2"}}),
+                json.dumps({
+                    "timestamp": bad_ts,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 25_000, "cached_input_tokens": 5_000, "output_tokens": 1_500, "reasoning_output_tokens": 0, "total_tokens": 26_500},
+                            "last_token_usage": {"input_tokens": 15_000, "cached_input_tokens": 5_000, "output_tokens": 1_000, "reasoning_output_tokens": 0, "total_tokens": 16_000},
+                        },
+                        "rate_limits": {
+                            "primary": {"used_percent": 22, "window_minutes": 299, "resets_in_seconds": 2700},
+                            "secondary": {"used_percent": 9, "window_minutes": 10079, "resets_in_seconds": 589_700},
+                        },
+                    },
+                }),
+            ]
+            f_flat.write_text("\n".join(lines_flat) + "\n", encoding="utf-8")
+
+            expected_base_ms = int(round(_dt(2025, 9, 28, 20, 9, 50).timestamp() * 1000.0))
+            recs, quotas = module.parse_rollout_file(f_flat)
+            self.assertEqual(len(recs), 2)
+            # First turn at filename ts, second turn +300s from resets_in_seconds delta (590000 - 589700)
+            self.assertEqual(recs[0]["ts_ms"], expected_base_ms)
+            self.assertEqual(recs[1]["ts_ms"], expected_base_ms + 300_000)
+            # Flattened bogus timing anchors must be cleared
+            self.assertIsNone(recs[0]["prev_boundary_ms"])
+            self.assertIsNone(recs[0]["rollout_first_item_ms"])
+            # Quotas timestamp & resets_at recovered to 2025
+            self.assertIn("codex", quotas)
+            self.assertEqual(quotas["codex"]["ts_ms"], expected_base_ms + 300_000)
+            self.assertEqual(quotas["codex"]["secondary"]["resets_at"], int(round((expected_base_ms + 300_000) / 1000.0)) + 589_700)
+
+            q_evs = module._extract_quota_transitions_from_file(f_flat, is_zst=False)
+            self.assertEqual(len(q_evs), 2)
+            self.assertEqual(q_evs[0][0], expected_base_ms)
+            self.assertEqual(q_evs[1][0], expected_base_ms + 300_000)
+            # Both transitions share the EXACT same reconstructed weekly resets_at!
+            self.assertEqual(q_evs[0][8], q_evs[1][8])
+            self.assertEqual(q_evs[0][8], int(round(expected_base_ms / 1000.0)) + 590_000)
+
+            # 2) Normal session resumed 5 days later (Line 1 matches filename -> MUST NOT be remapped!)
+            f_norm = tmp_dir / "rollout-2026-06-01T10-00-00-00000000-0000-7000-8000-000000000002.jsonl"
+            t_start = _dt(2026, 6, 1, 10, 0, 5).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            t_later = _dt(2026, 6, 6, 10, 0, 5).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            lines_norm = [
+                json.dumps({"timestamp": t_start, "type": "session_meta", "payload": {"id": "sess-norm-1"}}),
+                json.dumps({"timestamp": t_later, "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "m3"}}),
+                json.dumps({
+                    "timestamp": t_later,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 5_000, "cached_input_tokens": 0, "output_tokens": 200, "reasoning_output_tokens": 0, "total_tokens": 5_200},
+                            "last_token_usage": {"input_tokens": 5_000, "cached_input_tokens": 0, "output_tokens": 200, "reasoning_output_tokens": 0, "total_tokens": 5_200},
+                        },
+                        "rate_limits": {"primary": {"used_percent": 10, "window_minutes": 300, "resets_at": 1780747205}, "plan_type": "pro"},
+                    },
+                }),
+            ]
+            f_norm.write_text("\n".join(lines_norm) + "\n", encoding="utf-8")
+            recs_n, _ = module.parse_rollout_file(f_norm)
+            self.assertEqual(len(recs_n), 1)
+            self.assertEqual(recs_n[0]["ts_ms"], module.parse_iso_ms(t_later))
+            q_evs_n = module._extract_quota_transitions_from_file(f_norm, is_zst=False)
+            self.assertEqual(len(q_evs_n), 1)
+            self.assertEqual(q_evs_n[0][0], module.parse_iso_ms(t_later))
+
 
 if __name__ == "__main__":
     unittest.main()

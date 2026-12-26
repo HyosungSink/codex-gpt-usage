@@ -4270,11 +4270,12 @@
       return `$${Number(v).toFixed(4)}`;
     }
 
-    function fmtReconDayShort(ms) {
+    function fmtReconDayShort(ms, includeYear = false) {
       const d = new Date(Number(ms) || 0);
       if (Number.isNaN(d.getTime())) return "";
       const p2 = (x) => String(x).padStart(2, "0");
-      return `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+      const md = `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+      return includeYear ? `${String(d.getFullYear()).slice(-2)}-${md}` : md;
     }
 
     function fmtReconPlanName(planType, tr) {
@@ -4283,10 +4284,16 @@
       return p;
     }
 
-    function fmtReconPlanOption(pool, tr) {
+    function fmtReconPlanOption(pool, tr, refYear = null) {
       const name = fmtReconPlanName(pool.plan_type, tr);
-      const d0 = pool.first_ts_ms ? fmtReconDayShort(pool.first_ts_ms) : "";
-      const d1 = pool.last_ts_ms ? fmtReconDayShort(pool.last_ts_ms) : "";
+      const y0 = pool.first_ts_ms ? new Date(Number(pool.first_ts_ms)).getFullYear() : null;
+      const y1 = pool.last_ts_ms ? new Date(Number(pool.last_ts_ms)).getFullYear() : null;
+      const showYr = Boolean(
+        (y0 && y1 && y0 !== y1)
+        || (refYear && ((y0 && y0 !== refYear) || (y1 && y1 !== refYear)))
+      );
+      const d0 = pool.first_ts_ms ? fmtReconDayShort(pool.first_ts_ms, showYr) : "";
+      const d1 = pool.last_ts_ms ? fmtReconDayShort(pool.last_ts_ms, showYr) : "";
       const range = d0 && d1 ? (d0 === d1 ? d1 : `${d0}~${d1}`) : (d1 || d0);
       return range ? `${name} · ${range}` : name;
     }
@@ -4565,9 +4572,11 @@
           planControlHtml = `<span class="recon-plan-badge">${esc(fmtReconPlanName(onlyPlan.plan_type, tr))}</span>`;
         }
       } else if (selLimitGroup && selLimitGroup.plans.length > 1) {
+        const refTs = Number(selLimitGroup.plans[0]?.last_ts_ms || selLimitGroup.plans[0]?.first_ts_ms || 0);
+        const refYear = refTs > 0 ? new Date(refTs).getFullYear() : new Date().getFullYear();
         const opts = selLimitGroup.plans.map((p) => {
           const selected = selPool && p.key === selPool.key ? " selected" : "";
-          const label = fmtReconPlanOption(p, tr);
+          const label = fmtReconPlanOption(p, tr, refYear);
           return `<option value="${esc(p.key)}"${selected}>${esc(label)}</option>`;
         }).join("");
         planControlHtml = `<div class="recon-plan-wrap"><select class="recon-plan-select" data-recon-plan aria-label="${esc(r.planAria)}">${opts}</select></div>`;

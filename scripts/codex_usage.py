@@ -49,7 +49,7 @@ from typing import Any, Iterator
 from urllib.parse import quote as url_quote
 
 CACHE_VERSION = 3
-PARSER_REV = 2
+PARSER_REV = 3
 HEATMAP_WEEKS = 32
 HEATMAP_DAYS = HEATMAP_WEEKS * 7
 SERIES_BUCKET_THRESHOLD = 4000
@@ -74,7 +74,7 @@ EXTRA_COLD_SCAN_TTL_SEC = 60.0
 MAX_DECODE_SPEED_TPS = 2000.0
 MIN_VALID_TS_SEC = 946_684_800  # 2000-01-01T00:00:00Z
 MAX_VALID_TS_SEC = 4_102_444_800  # 2100-01-01T00:00:00Z
-QUOTA_TIMELINE_CACHE_VERSION = 1
+QUOTA_TIMELINE_CACHE_VERSION = 2
 QUOTA_TIMELINE_SYNC_BUDGET_SEC = 3.0
 QUOTA_TIMELINE_FLUSH_SEC = 4.0
 QUOTA_TIMELINE_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
@@ -213,6 +213,8 @@ _RE_ABS_PATH = re.compile(
     rf"""(?:'{_ABS_PATH_PREFIX}(?:\\.|[^'\r\n])*'?|"{_ABS_PATH_PREFIX}(?:\\.|[^"\r\n])*"?|{_ABS_PATH_PREFIX}[^\s:'",)]+)"""
 )
 _RE_ROLLOUT_MONTH = re.compile(r"(20\d{2})[-/](\d{2})(?:[-/](\d{2}))?")
+_RE_ROLLOUT_FILENAME_TS = re.compile(r"rollout-(20\d{2})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-|$)")
+_FLATTENED_TS_DRIFT_MS = 2 * 86_400_000  # >=48h drift from filename (strictly beyond any timezone offset)
 _RE_VALID_SHARD_MONTH = re.compile(r"^(?:jsonl-)?(?:20\d{2}-(?:0[1-9]|1[0-2])[ab]?|other)$")
 _RE_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _RE_LINE_HEAD_B = re.compile(
@@ -1800,16 +1802,119 @@ class SqliteTimingStore:
         }
 
 
-def _extract_safe_quota_bucket(raw: Any) -> dict[str, Any] | None:
+def _extract_resets_in_seconds(raw: Any) -> int:
+    if not isinstance(raw, dict):
+        return 0
+    v = _safe_int(raw.get("resets_in_seconds"), 0)
+    return v if 0 < v <= 40 * 86400 else 0
+
+
+def _parse_rollout_filename_ts_ms(path: Path) -> int | None:
+    m = _RE_ROLLOUT_FILENAME_TS.search(path.name)
+    if m is None:
+        return None
+    try:
+        dt = datetime(
+            int(m.group(1)),
+            int(m.group(2)),
+            int(m.group(3)),
+            int(m.group(4)),
+            int(m.group(5)),
+            int(m.group(6)),
+        )
+        ts_sec = dt.timestamp()
+    except (ValueError, OSError, OverflowError):
+        return None
+    if not (MIN_VALID_TS_SEC <= ts_sec <= MAX_VALID_TS_SEC):
+        return None
+    return int(round(ts_sec * 1000.0))
+
+
+class _FlattenedTsTracker:
+    """Zero-overhead detector & in-memory recovery helper for rollouts whose internal JSON timestamps
+    were flattened to a single timestamp far from the filename date (strictly read-only).
+    """
+
+    __slots__ = ("fn_ms", "first_ts", "cand", "total_lines", "cluster_lines", "prev_ris", "off_ms")
+
+    def __init__(self, path: Path) -> None:
+        self.fn_ms: int | None = _parse_rollout_filename_ts_ms(path)
+        self.first_ts: int | None = None
+        self.cand: bool = False
+        self.total_lines: int = 0
+        self.cluster_lines: int = 0
+        self.prev_ris: int | None = None
+        self.off_ms: int = 0
+
+    def observe_line_ts(self, ts_ms: int | None) -> None:
+        if ts_ms is None or ts_ms <= 0:
+            return
+        if self.first_ts is None:
+            self.first_ts = ts_ms
+            self.cand = bool(self.fn_ms is not None and abs(ts_ms - self.fn_ms) >= _FLATTENED_TS_DRIFT_MS)
+        if not self.cand:
+            return
+        self.total_lines += 1
+        if ts_ms == self.first_ts:
+            self.cluster_lines += 1
+
+    def advance_from_rate_limits(self, rl: Any) -> int:
+        """Reconstruct monotonic intra-session elapsed ms from legacy resets_in_seconds countdowns."""
+        if not self.cand or not isinstance(rl, dict):
+            return self.off_ms
+        sec = rl.get("secondary")
+        pri = rl.get("primary")
+        s_ris = _extract_resets_in_seconds(sec)
+        p_ris = _extract_resets_in_seconds(pri)
+        if s_ris > 0:
+            ris = s_ris
+            s_win = _safe_int(sec.get("window_minutes"), 0) if isinstance(sec, dict) else 0
+            max_step = max(7 * 86400, s_win * 60 + 3600)
+        elif p_ris > 0:
+            ris = p_ris
+            p_win = _safe_int(pri.get("window_minutes"), 0) if isinstance(pri, dict) else 0
+            max_step = max(6 * 3600, p_win * 60 + 1800)
+        else:
+            return self.off_ms
+        if self.prev_ris is not None:
+            step = self.prev_ris - ris
+            if 0 <= step <= max_step:
+                self.off_ms += step * 1000
+            elif step < -120:
+                # Countdown jumped upward (window reset mid-session); advance 1s so ordering stays strict
+                self.off_ms += 1000
+        self.prev_ris = ris
+        return self.off_ms
+
+    @property
+    def is_flattened(self) -> bool:
+        return bool(
+            self.cand
+            and self.fn_ms is not None
+            and self.first_ts is not None
+            and self.total_lines >= 2
+            and (self.cluster_lines / self.total_lines) >= 0.90
+        )
+
+    def in_cluster(self, ts_ms: int) -> bool:
+        return bool(self.first_ts is not None and ts_ms == self.first_ts)
+
+
+def _extract_safe_quota_bucket(raw: Any, *, ts_ms: int | None = None) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     used = _safe_float(raw.get("used_percent"), -1.0)
     if used < 0:
         return None
+    rst = max(0, _safe_int(raw.get("resets_at"), 0))
+    if rst <= 0 and ts_ms is not None and ts_ms > 0:
+        ris = _extract_resets_in_seconds(raw)
+        if ris > 0:
+            rst = _norm_reset_sec(int(round(ts_ms / 1000.0)) + ris)
     return {
         "used_percent": max(0.0, min(100.0, used)),
         "window_minutes": max(0, _safe_int(raw.get("window_minutes"), 0)),
-        "resets_at": max(0, _safe_int(raw.get("resets_at"), 0)),
+        "resets_at": rst,
     }
 
 
@@ -2377,7 +2482,13 @@ def _parse_rollout_bytes_iter(
             "last_item_done_ms": None,
         }
 
-    if resume_state is not None and "tur_records" in resume_state:
+    is_resumed = resume_state is not None and "tur_records" in resume_state
+    ts_tracker = _FlattenedTsTracker(path) if not is_resumed else None
+    tc_cand_offs: list[int] = []
+    tur_cand_offs: list[int] = []
+    q_cand_meta: dict[str, tuple[int, int, int, int]] = {}
+
+    if is_resumed:
         tur_records: list[dict[str, Any]] = resume_state["tur_records"]
         tc_records: list[dict[str, Any]] = resume_state["tc_records"]
         quotas_by_id: dict[str, dict[str, Any]] = resume_state["quotas_by_id"]
@@ -2547,6 +2658,8 @@ def _parse_rollout_bytes_iter(
         head = head_part[:512]
         m_head = _RE_LINE_HEAD_B.match(head)
         if m_head is not None:
+            if ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand):
+                ts_tracker.observe_line_ts(parse_iso_ms(m_head.group(1).decode("ascii", "ignore")))
             ev_b = m_head.group(2)
             if ev_b not in (b"token_usage_record", b"turn_context", b"session_meta", b"response_item", b"event_msg"):
                 continue
@@ -2655,6 +2768,8 @@ def _parse_rollout_bytes_iter(
             continue
 
         ts_ms = parse_iso_ms(obj.get("timestamp"))
+        if m_head is None and ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand):
+            ts_tracker.observe_line_ts(ts_ms)
         ev_type = obj.get("type")
         payload = obj.get("payload")
         if not isinstance(payload, dict):
@@ -2722,6 +2837,8 @@ def _parse_rollout_bytes_iter(
                 and 0 <= (ts_ms - tc_first_abort_candidate_ts) <= 5_000
             ):
                 tc_records.pop()
+                if tc_cand_offs:
+                    tc_cand_offs.pop()
                 tc_step_seq = max(0, tc_step_seq - 1)
             tc_first_abort_candidate_ts = None
             continue
@@ -2745,9 +2862,14 @@ def _parse_rollout_bytes_iter(
 
         if ev_type == "event_msg" and ptype == "token_count":
             rl = payload.get("rate_limits")
+            cand_off_ms = 0
+            if ts_tracker is not None and ts_tracker.cand:
+                cand_off_ms = ts_tracker.advance_from_rate_limits(rl) if isinstance(rl, dict) else ts_tracker.off_ms
             if isinstance(rl, dict) and ts_ms is not None:
-                prim = _extract_safe_quota_bucket(rl.get("primary"))
-                sec = _extract_safe_quota_bucket(rl.get("secondary"))
+                prim_raw_q = rl.get("primary")
+                sec_raw_q = rl.get("secondary")
+                prim = _extract_safe_quota_bucket(prim_raw_q, ts_ms=ts_ms)
+                sec = _extract_safe_quota_bucket(sec_raw_q, ts_ms=ts_ms)
                 cred = _extract_safe_credits(rl.get("credits"))
                 if prim is not None or sec is not None or cred is not None:
                     lid = _clean_str(rl.get("limit_id") or "codex", 48).strip() or "codex"
@@ -2761,6 +2883,13 @@ def _parse_rollout_bytes_iter(
                             "secondary": sec,
                             "credits": cred,
                         }
+                        if ts_tracker is not None and ts_tracker.cand:
+                            q_cand_meta[lid] = (
+                                ts_ms,
+                                cand_off_ms,
+                                _extract_resets_in_seconds(prim_raw_q),
+                                _extract_resets_in_seconds(sec_raw_q),
+                            )
             # Collect legacy token_count fallback independently (only returned if 0 token_usage_record in file)
             info = payload.get("info")
             if isinstance(info, dict) and ts_ms is not None:
@@ -2862,6 +2991,8 @@ def _parse_rollout_bytes_iter(
                             item_ids=list(dict.fromkeys(tc_acc["item_ids"])),
                         )
                     )
+                    if ts_tracker is not None and ts_tracker.cand:
+                        tc_cand_offs.append(cand_off_ms)
                     if is_first_tc and is_inherited_tc and not has_completed_asst:
                         tc_first_abort_candidate_ts = ts_ms
                     else:
@@ -2919,7 +3050,39 @@ def _parse_rollout_bytes_iter(
                     item_ids=list(dict.fromkeys(tur_acc["item_ids"])),
                 )
             )
+            if ts_tracker is not None and ts_tracker.cand:
+                tur_cand_offs.append(ts_tracker.off_ms)
             _consume_turn_end(tur_acc, ts_ms)
+
+    if ts_tracker is not None and ts_tracker.is_flattened and ts_tracker.fn_ms is not None:
+        fn_ms_val = ts_tracker.fn_ms
+        for recs_list, offs_list in ((tur_records, tur_cand_offs), (tc_records, tc_cand_offs)):
+            for idx_r, rec in enumerate(recs_list):
+                raw_r_ts = _safe_int(rec.get("ts_ms"), 0)
+                if raw_r_ts > 0 and ts_tracker.in_cluster(raw_r_ts):
+                    off_v = offs_list[idx_r] if idx_r < len(offs_list) else 0
+                    rec["ts_ms"] = fn_ms_val + off_v
+                    # Flattened files lost intra-turn timing deltas; clear bogus 0ms anchors
+                    rec["prev_boundary_ms"] = None
+                    rec["prev_boundary_kind"] = ""
+                    rec["rollout_first_item_ms"] = None
+                    rec["rollout_first_item_type"] = ""
+                    rec["rollout_first_msg_ms"] = None
+                    rec["rollout_reasoning_ms"] = 0
+                    rec["rollout_last_item_done_ms"] = None
+        for lid_q, q_obj in quotas_by_id.items():
+            raw_q_ts = _safe_int(q_obj.get("ts_ms"), 0)
+            if raw_q_ts > 0 and ts_tracker.in_cluster(raw_q_ts):
+                meta_q = q_cand_meta.get(lid_q)
+                off_q = meta_q[1] if meta_q is not None else 0
+                new_q_ts = fn_ms_val + off_q
+                q_obj["ts_ms"] = new_q_ts
+                if meta_q is not None:
+                    p_ris_q, s_ris_q = meta_q[2], meta_q[3]
+                    if p_ris_q > 0 and isinstance(q_obj.get("primary"), dict):
+                        q_obj["primary"]["resets_at"] = _norm_reset_sec(int(round(new_q_ts / 1000.0)) + p_ris_q)
+                    if s_ris_q > 0 and isinstance(q_obj.get("secondary"), dict):
+                        q_obj["secondary"]["resets_at"] = _norm_reset_sec(int(round(new_q_ts / 1000.0)) + s_ris_q)
 
     if resume_state is not None:
         resume_state["tur_records"] = tur_records
@@ -7205,58 +7368,21 @@ def _extract_quota_transitions_from_file(
     events: list[list[Any]] = []
     last_emitted_by_lid: dict[str, list[Any]] = {}
     last_seen_by_lid: dict[str, list[Any]] = {}
+    ts_tracker = _FlattenedTsTracker(path)
+    cand_raw_rows: list[tuple[int, int, str, str, float | None, int, int, int, float | None, int, int, int, float | None]] = []
 
-    def _consume_line(raw: bytes) -> None:
-        if b'"rate_limits"' not in raw:
-            return
-        if len(raw) > MAX_ROLLOUT_LINE_BYTES:
-            return
-        try:
-            obj = json.loads(raw)
-        except (ValueError, UnicodeDecodeError):
-            return
-        if not isinstance(obj, dict):
-            return
-        payload = obj.get("payload")
-        if not isinstance(payload, dict):
-            return
-        rl = payload.get("rate_limits")
-        if not isinstance(rl, dict):
-            return
-        ts_ms = parse_iso_ms(obj.get("timestamp"))
-        if ts_ms is None or ts_ms <= 0:
-            return
-        prim_raw = rl.get("primary")
-        sec_raw = rl.get("secondary")
-        cred_raw = rl.get("credits")
-        p_used: float | None = None
-        p_win = 0
-        p_rst = 0
-        if isinstance(prim_raw, dict):
-            pu = _safe_float(prim_raw.get("used_percent"), -1.0)
-            if pu >= 0.0:
-                p_used = round(max(0.0, min(100.0, pu)), 2)
-                p_win = max(0, _safe_int(prim_raw.get("window_minutes"), 0))
-                p_rst = _norm_reset_sec(prim_raw.get("resets_at"))
-        s_used: float | None = None
-        s_win = 0
-        s_rst = 0
-        if isinstance(sec_raw, dict):
-            su = _safe_float(sec_raw.get("used_percent"), -1.0)
-            if su >= 0.0:
-                s_used = round(max(0.0, min(100.0, su)), 2)
-                s_win = max(0, _safe_int(sec_raw.get("window_minutes"), 0))
-                s_rst = _norm_reset_sec(sec_raw.get("resets_at"))
-        cred_bal: float | None = None
-        if isinstance(cred_raw, dict) and cred_raw.get("has_credits"):
-            cb = _safe_float(cred_raw.get("balance"), -1.0)
-            if cb >= 0.0:
-                cred_bal = round(cb, 6)
-        if p_used is None and s_used is None and cred_bal is None:
-            return
-
-        lid = _clean_str(rl.get("limit_id") or "codex", 48).strip() or "codex"
-        plan = _clean_str(rl.get("plan_type") or "", 32).strip().lower()
+    def _emit_transition(
+        ts_ms: int,
+        lid: str,
+        plan: str,
+        p_used: float | None,
+        p_win: int,
+        p_rst: int,
+        s_used: float | None,
+        s_win: int,
+        s_rst: int,
+        cred_bal: float | None,
+    ) -> None:
         rec = [ts_ms, lid, plan, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal]
         prev_em = last_emitted_by_lid.get(lid)
         prev_seen = last_seen_by_lid.get(lid)
@@ -7289,6 +7415,85 @@ def _extract_quota_transitions_from_file(
             last_emitted_by_lid[lid] = rec
         last_seen_by_lid[lid] = rec
 
+    def _consume_line(raw: bytes) -> None:
+        if ts_tracker.first_ts is None or ts_tracker.cand:
+            m_head = _RE_LINE_HEAD_B.match(raw[:256])
+            if m_head is not None:
+                ts_tracker.observe_line_ts(parse_iso_ms(m_head.group(1).decode("ascii", "ignore")))
+            elif ts_tracker.first_ts is None and b'"timestamp"' in raw[:512] and len(raw) <= MAX_ROLLOUT_LINE_BYTES:
+                try:
+                    head_obj = json.loads(raw)
+                    if isinstance(head_obj, dict):
+                        ts_tracker.observe_line_ts(parse_iso_ms(head_obj.get("timestamp")))
+                except (ValueError, UnicodeDecodeError):
+                    pass
+        if b'"rate_limits"' not in raw:
+            return
+        if len(raw) > MAX_ROLLOUT_LINE_BYTES:
+            return
+        try:
+            obj = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(obj, dict):
+            return
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            return
+        rl = payload.get("rate_limits")
+        if not isinstance(rl, dict):
+            return
+        ts_ms = parse_iso_ms(obj.get("timestamp"))
+        if ts_ms is None or ts_ms <= 0:
+            return
+        prim_raw = rl.get("primary")
+        sec_raw = rl.get("secondary")
+        cred_raw = rl.get("credits")
+        p_used: float | None = None
+        p_win = 0
+        p_rst = 0
+        p_ris = 0
+        if isinstance(prim_raw, dict):
+            pu = _safe_float(prim_raw.get("used_percent"), -1.0)
+            if pu >= 0.0:
+                p_used = round(max(0.0, min(100.0, pu)), 2)
+                p_win = max(0, _safe_int(prim_raw.get("window_minutes"), 0))
+                p_rst = _norm_reset_sec(prim_raw.get("resets_at"))
+                if p_rst == 0:
+                    p_ris = _extract_resets_in_seconds(prim_raw)
+        s_used: float | None = None
+        s_win = 0
+        s_rst = 0
+        s_ris = 0
+        if isinstance(sec_raw, dict):
+            su = _safe_float(sec_raw.get("used_percent"), -1.0)
+            if su >= 0.0:
+                s_used = round(max(0.0, min(100.0, su)), 2)
+                s_win = max(0, _safe_int(sec_raw.get("window_minutes"), 0))
+                s_rst = _norm_reset_sec(sec_raw.get("resets_at"))
+                if s_rst == 0:
+                    s_ris = _extract_resets_in_seconds(sec_raw)
+        cred_bal: float | None = None
+        if isinstance(cred_raw, dict) and cred_raw.get("has_credits"):
+            cb = _safe_float(cred_raw.get("balance"), -1.0)
+            if cb >= 0.0:
+                cred_bal = round(cb, 6)
+        if p_used is None and s_used is None and cred_bal is None:
+            return
+
+        lid = _clean_str(rl.get("limit_id") or "codex", 48).strip() or "codex"
+        plan = _clean_str(rl.get("plan_type") or "", 32).strip().lower()
+        if ts_tracker.cand:
+            off_ms = ts_tracker.advance_from_rate_limits(rl)
+            cand_raw_rows.append((ts_ms, off_ms, lid, plan, p_used, p_win, p_rst, p_ris, s_used, s_win, s_rst, s_ris, cred_bal))
+            return
+
+        if p_rst == 0 and p_ris > 0:
+            p_rst = _norm_reset_sec(int(round(ts_ms / 1000.0)) + p_ris)
+        if s_rst == 0 and s_ris > 0:
+            s_rst = _norm_reset_sec(int(round(ts_ms / 1000.0)) + s_ris)
+        _emit_transition(ts_ms, lid, plan, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal)
+
     if is_zst:
         for raw in _iter_zst_lines(path, cancel_event=cancel_event):
             if cancel_event is not None and cancel_event.is_set():
@@ -7300,6 +7505,15 @@ def _extract_quota_transitions_from_file(
                 if cancel_event is not None and cancel_event.is_set():
                     return []
                 _consume_line(raw)
+
+    if cand_raw_rows:
+        use_remap = ts_tracker.is_flattened and ts_tracker.fn_ms is not None
+        fn_ms_val = ts_tracker.fn_ms or 0
+        for (raw_ts, off_ms, lid, plan, p_used, p_win, p_rst, p_ris, s_used, s_win, s_rst, s_ris, cred_bal) in cand_raw_rows:
+            eff_ts = (fn_ms_val + off_ms) if (use_remap and ts_tracker.in_cluster(raw_ts)) else raw_ts
+            eff_p_rst = p_rst if p_rst > 0 else (_norm_reset_sec(int(round(eff_ts / 1000.0)) + p_ris) if p_ris > 0 else 0)
+            eff_s_rst = s_rst if s_rst > 0 else (_norm_reset_sec(int(round(eff_ts / 1000.0)) + s_ris) if s_ris > 0 else 0)
+            _emit_transition(eff_ts, lid, plan, p_used, p_win, eff_p_rst, s_used, s_win, eff_s_rst, cred_bal)
 
     # Always keep the final observation per limit_id so flat tails extend to end-of-session
     for lid, tail_rec in last_seen_by_lid.items():
