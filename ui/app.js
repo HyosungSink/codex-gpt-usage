@@ -4755,7 +4755,14 @@
               <button class="recon-subtab${subTab === "chart" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "chart"}" data-recon-subtab="chart">${esc(r.subTabChart)}</button>
               <button class="recon-subtab${subTab === "table" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "table"}" data-recon-subtab="table">${esc(r.subTabTable)}<span class="recon-subtab-cnt num">${visibleEps.length}</span></button>
             </div>
-            ${subTab === "chart" ? `<span class="recon-subnav-note">${esc(r.subnavNote)}</span>` : ""}
+            ${subTab === "chart" ? `
+              <div class="recon-subnav-right">
+                <div class="seg" role="group" aria-label="${esc(tr.settings.xScaleLabel)}">
+                  <button class="seg-btn${state.xScale === "active" ? " active" : ""}" data-recon-scale="active" aria-pressed="${state.xScale === "active" ? "true" : "false"}" type="button">${esc(tr.scaleActive)}</button>
+                  <button class="seg-btn${state.xScale === "linear" ? " active" : ""}" data-recon-scale="linear" aria-pressed="${state.xScale === "linear" ? "true" : "false"}" type="button">${esc(tr.scaleLinear)}</button>
+                </div>
+                <span class="recon-subnav-note">${esc(r.subnavNote)}</span>
+              </div>` : ""}
           </div>
           ${subTab === "table" ? tableCard : chartCard}`;
       }
@@ -4824,12 +4831,115 @@
       const colImplied = dark ? "#fbbf24" : "#d97706";
       const colUnaccBg = dark ? "rgba(251,191,36,0.16)" : "rgba(245,158,11,0.14)";
       const colUnaccBorder = dark ? "#fbbf24" : "#d97706";
+      const colBreakBg = dark ? "rgba(148,163,184,0.11)" : "rgba(100,116,139,0.09)";
+      const colBreakLine = dark ? "rgba(148,163,184,0.28)" : "rgba(100,116,139,0.26)";
+      const isActiveScale = state.xScale !== "linear";
 
-      const xFull = (ts) => padL + ((ts - fullStart) / fullSpan) * plotW;
-      const tsFromBrushX = (x) => {
-        const frac = Math.max(0, Math.min(1, (x - padL) / plotW));
-        return Math.round(fullStart + frac * fullSpan);
+      // Overflow-safe piecewise-linear active-time X scale that folds long unchanged/idle gaps
+      // while remaining strictly monotonic and invertible (xOf <-> tsOf) for both chart & curtain brush.
+      const buildReconXScale = (pointList, dStart, dEnd, leftX, widthPx, compress) => {
+        const dSpan = Math.max(1000, dEnd - dStart);
+        if (!compress || widthPx <= 20) {
+          return {
+            breaks: [],
+            xOf: (ts) => leftX + ((ts - dStart) / dSpan) * widthPx,
+            tsOf: (x) => Math.round(dStart + Math.max(0, Math.min(1, (x - leftX) / widthPx)) * dSpan),
+          };
+        }
+        const knots = [dStart];
+        for (let i = 0; i < pointList.length; i++) {
+          const tVal = Number(pointList[i][0] || 0);
+          if (tVal > dStart && tVal < dEnd && tVal > knots[knots.length - 1]) {
+            knots.push(tVal);
+          }
+        }
+        if (dEnd > knots[knots.length - 1]) knots.push(dEnd);
+        const K = knots.length;
+        if (K < 3) {
+          return {
+            breaks: [],
+            xOf: (ts) => leftX + ((ts - dStart) / dSpan) * widthPx,
+            tsOf: (x) => Math.round(dStart + Math.max(0, Math.min(1, (x - leftX) / widthPx)) * dSpan),
+          };
+        }
+        // Adaptive idle threshold so multi-week charts fold multi-hour/day flat plateaus while 1h/today fold >10m-30m gaps
+        const idleThresholdMs = dSpan >= 7 * 86400e3
+          ? 6 * 3600e3
+          : dSpan >= 24 * 3600e3
+            ? 2 * 3600e3
+            : dSpan >= 4 * 3600e3
+              ? 30 * 60e3
+              : 10 * 60e3;
+
+        let breakCount = 0;
+        let activeWeightSum = 0;
+        for (let i = 1; i < K; i++) {
+          const dt = knots[i] - knots[i - 1];
+          if (dt > idleThresholdMs) breakCount++;
+          else activeWeightSum += 0.55 + 0.45 * Math.sqrt(dt / idleThresholdMs);
+        }
+        if (breakCount === 0) {
+          return {
+            breaks: [],
+            xOf: (ts) => leftX + ((ts - dStart) / dSpan) * widthPx,
+            tsOf: (x) => Math.round(dStart + Math.max(0, Math.min(1, (x - leftX) / widthPx)) * dSpan),
+          };
+        }
+        // Strict width conservation: breaks never exceed 24% of plot width and last knot always lands exactly at leftX + widthPx
+        const maxTotalBreakPx = widthPx * 0.24;
+        const breakPx = activeWeightSum > 0
+          ? Math.min(18, maxTotalBreakPx / breakCount)
+          : widthPx / breakCount;
+        const activePxBudget = Math.max(0, widthPx - breakCount * breakPx);
+        const weightScale = activeWeightSum > 0 ? activePxBudget / activeWeightSum : 0;
+
+        const knotX = new Float64Array(K);
+        const breaks = [];
+        let curX = leftX;
+        knotX[0] = curX;
+        for (let i = 1; i < K; i++) {
+          const dt = knots[i] - knots[i - 1];
+          if (dt > idleThresholdMs) {
+            const x0 = curX;
+            curX += breakPx;
+            breaks.push({ x0, x1: curX, dt, fromTs: knots[i - 1], toTs: knots[i] });
+          } else {
+            curX += (0.55 + 0.45 * Math.sqrt(dt / idleThresholdMs)) * weightScale;
+          }
+          knotX[i] = curX;
+        }
+        knotX[K - 1] = leftX + widthPx;
+
+        const xOf = (ts) => {
+          if (ts <= knots[0]) return knotX[0];
+          if (ts >= knots[K - 1]) return knotX[K - 1];
+          let lo = 0, hi = K - 1;
+          while (lo + 1 < hi) {
+            const mid = (lo + hi) >> 1;
+            if (knots[mid] <= ts) lo = mid;
+            else hi = mid;
+          }
+          const spanSeg = Math.max(1, knots[hi] - knots[lo]);
+          return knotX[lo] + ((ts - knots[lo]) / spanSeg) * (knotX[hi] - knotX[lo]);
+        };
+        const tsOf = (x) => {
+          if (x <= knotX[0]) return knots[0];
+          if (x >= knotX[K - 1]) return knots[K - 1];
+          let lo = 0, hi = K - 1;
+          while (lo + 1 < hi) {
+            const mid = (lo + hi) >> 1;
+            if (knotX[mid] <= x) lo = mid;
+            else hi = mid;
+          }
+          const dxSeg = Math.max(1e-6, knotX[hi] - knotX[lo]);
+          return Math.round(knots[lo] + ((x - knotX[lo]) / dxSeg) * (knots[hi] - knots[lo]));
+        };
+        return { breaks, xOf, tsOf };
       };
+
+      const fullScale = buildReconXScale(pts, fullStart, fullEnd, padL, plotW, isActiveScale);
+      const xFull = fullScale.xOf;
+      const tsFromBrushX = fullScale.tsOf;
 
       const viewState = {
         domStart: state.reconZoom ? Math.max(fullStart, state.reconZoom.start) : fullStart,
@@ -4923,9 +5033,6 @@
         octx.clearRect(0, 0, W, H);
         const domStart = viewState.domStart;
         const domEnd = viewState.domEnd;
-        const span = Math.max(1000, domEnd - domStart);
-        const xOf = (ts) => padL + ((ts - domStart) / span) * plotW;
-        viewState.xOf = xOf;
 
         // Visible slice including 1 anchor point before domStart for clean step entry
         let startIdx = 0;
@@ -4940,6 +5047,36 @@
         }
         viewState.visPts = vis;
         if (!vis.length) return;
+
+        const mainScale = buildReconXScale(vis, domStart, domEnd, padL, plotW, isActiveScale);
+        const xOf = mainScale.xOf;
+        const breaks = mainScale.breaks;
+        viewState.xOf = xOf;
+
+        // Draw folded idle-gap vertical bands across both panels when active compression is enabled
+        if (breaks.length) {
+          ctx.save();
+          for (const br of breaks) {
+            const bw = Math.max(2, br.x1 - br.x0);
+            ctx.fillStyle = colBreakBg;
+            ctx.fillRect(br.x0, topY0, bw, topY1 - topY0);
+            ctx.fillRect(br.x0, botY0, bw, botY1 - botY0);
+            ctx.strokeStyle = colBreakLine;
+            ctx.lineWidth = 1;
+            ctx.setLineDash([2, 3]);
+            ctx.beginPath();
+            ctx.moveTo(br.x0, topY0);
+            ctx.lineTo(br.x0, topY1);
+            ctx.moveTo(br.x1, topY0);
+            ctx.lineTo(br.x1, topY1);
+            ctx.moveTo(br.x0, botY0);
+            ctx.lineTo(br.x0, botY1);
+            ctx.moveTo(br.x1, botY0);
+            ctx.lineTo(br.x1, botY1);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
 
         // Panel headers
         ctx.font = "600 10.5px -apple-system, BlinkMacSystemFont, sans-serif";
@@ -5185,11 +5322,15 @@
           ctx.moveTo(padL, ry);
           ctx.lineTo(padL + plotW, ry);
           ctx.stroke();
-          ctx.fillStyle = colImplied;
           ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
           ctx.textAlign = "right";
           const refLbl = isCredits ? r.refAvg(fmtReconUpc(refVal)) : r.refAvg(fmtReconMoney(refVal));
-          ctx.fillText(refLbl, padL + plotW - 4, Math.max(botY0 + 10, ry - 4));
+          const lblY = Math.max(botY0 + 11, ry - 4);
+          const tw = ctx.measureText(refLbl).width;
+          ctx.fillStyle = colorToRgba(colSurface, 0.86);
+          ctx.fillRect(padL + plotW - tw - 8, lblY - 10, tw + 6, 13);
+          ctx.fillStyle = colImplied;
+          ctx.fillText(refLbl, padL + plotW - 4, lblY);
           ctx.restore();
         }
 
@@ -5232,18 +5373,32 @@
         }
         ctx.restore();
 
-        // Shared X-axis time ticks at bottom
-        const xTicks = Math.max(3, Math.min(7, Math.floor(plotW / 110)));
+        // Shared X-axis time ticks + subtle fold markers (`//`) at bottom
+        const xTicks = Math.max(3, Math.min(7, Math.floor(plotW / 115)));
         ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
         ctx.fillStyle = colAxis;
         ctx.textAlign = "center";
+        const tickCenters = [];
         for (let xi = 0; xi <= xTicks; xi++) {
           const frac = xi / xTicks;
-          const ts = domStart + span * frac;
           const x = padL + plotW * frac;
+          const ts = mainScale.tsOf(x);
           const lbl = fmtReconTime(ts);
-          const clampedX = Math.max(padL + 30, Math.min(padL + plotW - 30, x));
+          const clampedX = Math.max(padL + 34, Math.min(padL + plotW - 34, x));
+          if (tickCenters.length && Math.abs(clampedX - tickCenters[tickCenters.length - 1]) < 74) continue;
+          tickCenters.push(clampedX);
           ctx.fillText(lbl, clampedX, H - 7);
+        }
+        if (breaks.length) {
+          ctx.save();
+          ctx.font = "600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.fillStyle = colAxis;
+          ctx.textAlign = "center";
+          for (const br of breaks) {
+            const cx = (br.x0 + br.x1) / 2;
+            ctx.fillText("//", cx, botY1 + 10);
+          }
+          ctx.restore();
         }
       };
 
@@ -5271,8 +5426,8 @@
       if (bCanvas) {
         let dragMode = ""; // "left" | "right" | "move" | "new"
         let dragOriginX = 0;
-        let dragInitStart = fullStart;
-        let dragInitEnd = fullEnd;
+        let dragInitX0 = padL;
+        let dragInitX1 = padL + plotW;
 
         const hitBrush = (x) => {
           if (Math.abs(x - viewState.selX0) <= 10) return "left";
@@ -5289,20 +5444,22 @@
             bCanvas.style.cursor = mode === "left" || mode === "right" ? "ew-resize" : mode === "move" ? "grab" : "crosshair";
             return;
           }
-          const minSpan = Math.max(60_000, Math.round(fullSpan * 0.015));
+          const minSpan = Math.max(60_000, Math.round(fullSpan * 0.01));
           if (dragMode === "left") {
             viewState.domStart = Math.max(fullStart, Math.min(viewState.domEnd - minSpan, tsFromBrushX(x)));
           } else if (dragMode === "right") {
             viewState.domEnd = Math.min(fullEnd, Math.max(viewState.domStart + minSpan, tsFromBrushX(x)));
           } else if (dragMode === "move") {
-            const dxMs = Math.round(((x - dragOriginX) / plotW) * fullSpan);
-            const curSpan = dragInitEnd - dragInitStart;
-            let ns = dragInitStart + dxMs;
-            let ne = ns + curSpan;
-            if (ns < fullStart) { ns = fullStart; ne = fullStart + curSpan; }
-            if (ne > fullEnd) { ne = fullEnd; ns = fullEnd - curSpan; }
-            viewState.domStart = ns;
-            viewState.domEnd = ne;
+            const selW = Math.max(6, dragInitX1 - dragInitX0);
+            const dx = x - dragOriginX;
+            let nx0 = dragInitX0 + dx;
+            let nx1 = nx0 + selW;
+            if (nx0 < padL) { nx0 = padL; nx1 = padL + selW; }
+            if (nx1 > padL + plotW) { nx1 = padL + plotW; nx0 = padL + plotW - selW; }
+            const ns = tsFromBrushX(nx0);
+            const ne = Math.max(ns + minSpan, tsFromBrushX(nx1));
+            viewState.domStart = Math.max(fullStart, Math.min(fullEnd - minSpan, ns));
+            viewState.domEnd = Math.min(fullEnd, ne);
           } else if (dragMode === "new") {
             const tA = tsFromBrushX(dragOriginX);
             const tB = tsFromBrushX(x);
@@ -5322,8 +5479,8 @@
           const x = ev.clientX - rect.left;
           dragMode = hitBrush(x);
           dragOriginX = x;
-          dragInitStart = viewState.domStart;
-          dragInitEnd = viewState.domEnd;
+          dragInitX0 = viewState.selX0;
+          dragInitX1 = viewState.selX1;
           reconBrushDragging = true;
           hideTooltip();
           if (typeof bCanvas.setPointerCapture === "function") {
@@ -6241,6 +6398,14 @@
           const st = btn.getAttribute("data-recon-subtab") || "chart";
           if (st === state.reconSubTab) return;
           state.reconSubTab = st;
+          renderPreservingFocusAndScroll({ keepScroll: true });
+        });
+      });
+      mount.querySelectorAll("[data-recon-scale]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mode = btn.getAttribute("data-recon-scale");
+          if ((mode !== "active" && mode !== "linear") || mode === state.xScale) return;
+          state.xScale = mode;
           renderPreservingFocusAndScroll({ keepScroll: true });
         });
       });

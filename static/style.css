@@ -1578,6 +1578,13 @@ table.req-table {
   flex-wrap: wrap;
 }
 
+.recon-subnav-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .recon-subnav {
   display: inline-flex;
   align-items: center;

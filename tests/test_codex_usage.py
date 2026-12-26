@@ -4171,6 +4171,7 @@ const noopCtx = {
   scale() {}, clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {}, closePath() {},
   moveTo() {}, lineTo() {}, arc() {}, stroke() {}, fill() {}, save() {}, restore() {},
   rect() {}, clip() {}, setLineDash() {}, translate() {}, rotate() {}, fillText() {},
+  measureText(s) { return { width: String(s || "").length * 6 }; },
   roundRect() {},
   createLinearGradient() { return { addColorStop() {} }; },
 };
@@ -4263,6 +4264,7 @@ assert.ok(appEl.innerHTML.includes("reconcile-page"), "Reconcile tab must render
 assert.ok(appEl.innerHTML.includes("prolite") && appEl.innerHTML.includes("recon-plan-"), "Plan selector must render prolite");
 assert.ok(!appEl.innerHTML.includes("data-recon-limit="), "Single unified Codex pool must not render redundant limit-pool pills");
 assert.ok(appEl.innerHTML.includes("reconcile-chart-stage"), "Stacked chart stage must render");
+assert.ok(appEl.innerHTML.includes('data-recon-scale="active"') && appEl.innerHTML.includes('data-recon-scale="linear"'), "Reconcile chart must render idle-compression scale toggle");
 assert.ok(appEl.innerHTML.includes("reconcile-brush-stage"), "Curtain brush stage must render");
 assert.ok(typeof overCan.onpointermove === "function", "Chart hover handler must attach");
 assert.ok(typeof brushCan.onpointerdown === "function", "Curtain brush drag handler must attach");
