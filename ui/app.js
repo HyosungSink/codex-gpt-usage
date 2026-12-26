@@ -56,10 +56,6 @@
       kpi: {
         ttft: "平均首字耗时 (TTFT)",
         ttftSub: (exact, roll, cov) => `精确日志 ${exact} · 会话估算 ${roll} · 覆盖 ${cov}`,
-        p50: "中位数 P50",
-        p95: "P95 慢尾",
-        ansTtft: "正文首字均值",
-        thinkAvg: "思考均值",
         speedTitle: "真实解码速度",
         speedSub: (dur, hit, n) => `平均总耗时 ${dur} · 缓存命中 ${hit} · ${n} 次稳态测速`,
         mixTitle: "Token 构成与费用",
@@ -459,10 +455,6 @@
       kpi: {
         ttft: "Avg Time to First Token",
         ttftSub: (exact, roll, cov) => `Exact log ${exact} · Rollout est. ${roll} · Coverage ${cov}`,
-        p50: "Median P50",
-        p95: "P95 Tail",
-        ansTtft: "Avg Answer TTFT",
-        thinkAvg: "Avg Thinking",
         speedTitle: "True Decode Speed",
         speedSub: (dur, hit, n) => `Avg duration ${dur} · Cache hit ${hit} · ${n} timed calls`,
         mixTitle: "Token Mix & Cost",
@@ -2560,12 +2552,6 @@
           </div>
           <div class="kpi-value accent num">${esc(fmtSec(tot.avg_ttft_ms, state.lang))}</div>
           <div class="kpi-sub num">${esc(tr.kpi.ttftSub(tot.sqlite_ttft_count || 0, tot.rollout_ttft_count || 0, covPct))}</div>
-          <div class="ttft-stat-grid">
-            <div class="mini-stat"><div class="mini-stat-label">${esc(tr.kpi.p50)}</div><div class="mini-stat-val num">${esc(fmtSec(tot.p50_ttft_ms, state.lang))}</div></div>
-            <div class="mini-stat"><div class="mini-stat-label">${esc(tr.kpi.p95)}</div><div class="mini-stat-val num">${esc(fmtSec(tot.p95_ttft_ms, state.lang))}</div></div>
-            <div class="mini-stat"><div class="mini-stat-label">${esc(tr.kpi.ansTtft)}</div><div class="mini-stat-val num">${esc(fmtSec(tot.avg_tt_answer_ms, state.lang))}</div></div>
-            <div class="mini-stat"><div class="mini-stat-label">${esc(tr.kpi.thinkAvg)}</div><div class="mini-stat-val num">${esc(fmtSec(tot.avg_thinking_ms, state.lang))}</div></div>
-          </div>
         </div>`;
 
       // Card 2: True decode speed & per-model TTFT/speed breakdown
