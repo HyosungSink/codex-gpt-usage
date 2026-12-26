@@ -1490,20 +1490,86 @@
     let mountVisible = true;
     let bgPaused = Boolean(document.hidden);
     let bgPauseTimer = null;
+    let bgGraceUntil = !document.hidden ? Date.now() + BG_POLL_PAUSE_MS : 0;
+    let pendingPointerResume = false;
+    let lastActivityGraceBumpAt = 0;
 
     function isForegroundActive() {
-      return !document.hidden && windowFocused && mountVisible;
+      return !document.hidden && mountVisible && (windowFocused || Date.now() < bgGraceUntil);
     }
 
-    function syncBackgroundPollState({ fromResume = false } = {}) {
-      if (isForegroundActive()) {
+    function armBgPauseTimer(delayMs = BG_POLL_PAUSE_MS) {
+      if (bgPauseTimer) {
+        clearTimeout(bgPauseTimer);
+        bgPauseTimer = null;
+      }
+      const waitMs = Math.max(500, Number(delayMs) || BG_POLL_PAUSE_MS);
+      bgPauseTimer = setTimeout(() => {
+        bgPauseTimer = null;
+        if (!isForegroundActive()) {
+          bgPaused = true;
+          const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+          if (!isZstIndexing) {
+            clearTimeout(autoRefreshTimer);
+            autoRefreshTimer = null;
+          }
+        } else if (!windowFocused && !document.hidden) {
+          armBgPauseTimer(Math.max(500, bgGraceUntil - Date.now()));
+        }
+      }, waitMs);
+    }
+
+    function extendVisibleGrace({ allowResume = false } = {}) {
+      if (document.hidden || !mountVisible) return;
+      bgGraceUntil = Date.now() + BG_POLL_PAUSE_MS;
+      if (allowResume && bgPaused) {
+        syncBackgroundPollState({ fromResume: true });
+      } else if (!windowFocused && !bgPaused) {
+        armBgPauseTimer(BG_POLL_PAUSE_MS);
+      }
+    }
+
+    function syncBackgroundPollState({ fromResume = false, deferSilentRefresh = false } = {}) {
+      if (document.hidden) {
         if (bgPauseTimer) {
           clearTimeout(bgPauseTimer);
           bgPauseTimer = null;
         }
+        bgGraceUntil = 0;
+        bgPaused = true;
+        pointerDownInMount = false;
+        pendingPointerResume = false;
+        const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+        if (!isZstIndexing) {
+          clearTimeout(autoRefreshTimer);
+          autoRefreshTimer = null;
+        }
+        return;
+      }
+      if (!mountVisible) {
+        bgGraceUntil = 0;
+        if (!bgPaused && !bgPauseTimer) {
+          armBgPauseTimer(BG_POLL_PAUSE_MS);
+        }
+        return;
+      }
+      // Visible panel (!document.hidden && mountVisible):
+      // Grant fresh 60s grace whenever resuming (e.g. switching back via Magpie sidebar without iframe focus)
+      if (fromResume && !windowFocused) {
+        bgGraceUntil = Date.now() + BG_POLL_PAUSE_MS;
+      }
+      if (windowFocused || Date.now() < bgGraceUntil) {
         const wasPaused = bgPaused;
         bgPaused = false;
-        if (fromResume && wasPaused && state.data) {
+        if (windowFocused) {
+          if (bgPauseTimer) {
+            clearTimeout(bgPauseTimer);
+            bgPauseTimer = null;
+          }
+        } else {
+          armBgPauseTimer(Math.max(500, bgGraceUntil - Date.now()));
+        }
+        if (fromResume && wasPaused && !deferSilentRefresh && state.data) {
           const autoSec = Number(state.settings.auto_refresh_sec || 0);
           const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
           if (
@@ -1524,33 +1590,9 @@
         }
         return;
       }
-      if (document.hidden) {
-        if (bgPauseTimer) {
-          clearTimeout(bgPauseTimer);
-          bgPauseTimer = null;
-        }
-        bgPaused = true;
-        pointerDownInMount = false;
-        const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
-        if (!isZstIndexing) {
-          clearTimeout(autoRefreshTimer);
-          autoRefreshTimer = null;
-        }
-        return;
-      }
-      // Unfocused desktop window or CSS-hidden iframe: pause background polling after 60s so backend idle auto-sleep can reclaim RAM
+      // Visible but unfocused desktop/iframe window past grace window: pause after 60s of inactivity & zero new requests
       if (!bgPaused && !bgPauseTimer) {
-        bgPauseTimer = setTimeout(() => {
-          bgPauseTimer = null;
-          if (!isForegroundActive()) {
-            bgPaused = true;
-            const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
-            if (!isZstIndexing) {
-              clearTimeout(autoRefreshTimer);
-              autoRefreshTimer = null;
-            }
-          }
-        }, BG_POLL_PAUSE_MS);
+        armBgPauseTimer(BG_POLL_PAUSE_MS);
       }
     }
 
@@ -1778,6 +1820,10 @@
           scheduleAutoRefresh();
           return;
         }
+        // New requests arrived while panel is visible (even if unfocused in side panel) -> keep live grace window alive!
+        if (!document.hidden && mountVisible && !windowFocused) {
+          extendVisibleGrace();
+        }
         // Guard silent poll against clobbering Settings edits, custom range picker, active input, chart hover, text selection, or active click
         if (silent && (state.activeTab === "settings" || state.rangeOpen || isEditableFocused() || isChartHovered || hasActiveSelection() || pointerDownInMount)) {
           deferredSilentRender = true;
@@ -1787,20 +1833,13 @@
         }
         if (searchComposing && state.activeTab === "requests") {
           pendingSearchRender = true;
+        } else if (state.activeTab === "settings" && isEditableFocused()) {
+          deferredSettingsRender = true;
+          updateZstProgressInPlace(payload);
         } else {
-          if (kind === "settings" && state.activeTab === "settings") {
-            if (isEditableFocused()) {
-              deferredSettingsRender = true;
-              updateZstProgressInPlace(payload);
-            } else {
-              deferredSettingsRender = false;
-              renderPreservingFocusAndScroll();
-            }
-          } else {
-            deferredSilentRender = false;
-            deferredSettingsRender = false;
-            renderPreservingFocusAndScroll({ keepScroll });
-          }
+          deferredSilentRender = false;
+          deferredSettingsRender = false;
+          renderPreservingFocusAndScroll({ keepScroll });
         }
         scheduleAutoRefresh();
       } catch (err) {
@@ -1933,9 +1972,9 @@
           if (stepNeedsReload) batchNeedsReload = true;
           if (isReset || patchToSend.rows_per_page !== undefined) batchHadRowsChange = true;
           queuedReset = false;
+          queuedNeedsReload = false;
           if (!isReset) {
             queuedPatch = null;
-            queuedNeedsReload = false;
           }
 
           const body = isReset ? { reset: true } : patchToSend;
@@ -2021,8 +2060,11 @@
         if (pendingTouchedAdd) state.additiveMode = lastConfirmedSettings.default_additive_mode || "cumulative";
         pendingTouchedScale = false;
         pendingTouchedAdd = false;
+        state.fetchLimit = Math.max(250, Number(lastConfirmedSettings.rows_per_page || 20) * 2);
+        lastWindowFetchKey = "";
         state.saveState = "error";
         state.saveError = err?.message || String(err);
+        settingsInFlight = false;
         if (!isEditableFocused() && !searchComposing && !pointerDownInMount) {
           renderPreservingFocusAndScroll();
         } else {
@@ -4311,7 +4353,7 @@
       if (state.activeTab === "requests" && !state.loading && !settingsInFlight && !queuedPatch && !queuedReset) {
         const view = getRequestView(data);
         if (needsServerRefetch(data)) {
-          const refKey = `refetch|${state.period}|${state.customStart}|${state.customEnd}|${state.selectedModel || ""}|${state.search.trim()}`;
+          const refKey = `refetch|${state.period}|${state.customStart}|${state.customEnd}|${state.selectedSource}|${state.selectedModel || ""}|${state.search.trim()}`;
           if (lastWindowFetchKey !== refKey) {
             lastWindowFetchKey = refKey;
             state.page = 1;
@@ -4320,7 +4362,7 @@
           }
         } else if (view.windowMissing) {
           const win = computeFetchWindow(view.sliceStart, view.pageSize);
-          const winKey = `${state.period}|${state.customStart}|${state.customEnd}|${state.selectedModel || ""}|${state.search.trim()}|${win.offset}|${win.limit}`;
+          const winKey = `${state.period}|${state.customStart}|${state.customEnd}|${state.selectedSource}|${state.selectedModel || ""}|${state.search.trim()}|${win.offset}|${win.limit}`;
           if (lastWindowFetchKey !== winKey) {
             lastWindowFetchKey = winKey;
             state.fetchOffset = win.offset;
@@ -4361,6 +4403,10 @@
         btn.addEventListener("click", () => {
           const next = btn.getAttribute("data-tab");
           if (next && next !== state.activeTab) {
+            if (next !== "requests" && searchTimer) {
+              clearTimeout(searchTimer);
+              searchTimer = null;
+            }
             state.activeTab = next;
             if (typeof btn.focus === "function") btn.focus({ preventScroll: true });
             if (next === "requests" && needsServerRefetch(state.data)) {
@@ -4840,14 +4886,32 @@
       });
     }
     mount.addEventListener("pointerdown", (ev) => {
-      if (!windowFocused) {
-        windowFocused = true;
-        syncBackgroundPollState({ fromResume: true });
-      }
-      // Only guard primary button (right-click contextmenu never fires pointerup on macOS)
+      // Only guard primary button (right-click contextmenu never fires pointerup or focus on macOS)
       if (ev.pointerType === "mouse" && ev.button !== 0) return;
       pointerDownInMount = true;
+      if (!windowFocused && typeof document.hasFocus === "function" && document.hasFocus()) {
+        windowFocused = true;
+      }
+      if (bgPaused) {
+        pendingPointerResume = true;
+        syncBackgroundPollState({ fromResume: true, deferSilentRefresh: true });
+      } else if (!windowFocused) {
+        extendVisibleGrace();
+      }
     }, true);
+    const bumpPassiveActivity = () => {
+      if (document.hidden || !mountVisible) return;
+      const now = Date.now();
+      if (bgPaused) {
+        lastActivityGraceBumpAt = now;
+        extendVisibleGrace({ allowResume: true });
+      } else if (!windowFocused && now - lastActivityGraceBumpAt >= 5000) {
+        lastActivityGraceBumpAt = now;
+        extendVisibleGrace();
+      }
+    };
+    mount.addEventListener("wheel", bumpPassiveActivity, { passive: true });
+    mount.addEventListener("pointermove", bumpPassiveActivity, { passive: true });
     // Dismiss pinned touch chart tooltip when tapping anywhere outside the overlay canvas, then flush deferred silent render
     window.addEventListener("pointerdown", (ev) => {
       if (tooltipEl && tooltipEl.style.display === "block" && ev.target?.id !== "c-over") {
@@ -4855,9 +4919,29 @@
       }
     }, true);
     const onPointerRelease = () => {
-      if (!pointerDownInMount) return;
+      const hadPointerResume = pendingPointerResume;
+      pendingPointerResume = false;
+      if (!pointerDownInMount && !hadPointerResume) return;
       pointerDownInMount = false;
-      setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
+      setTimeout(() => {
+        flushDeferredSilentRenderSoon();
+        if (
+          hadPointerResume &&
+          !state.loading &&
+          !silentInFlight &&
+          !settingsInFlight &&
+          !isEditableFocused() &&
+          !searchTimer &&
+          state.activeTab !== "settings" &&
+          state.data
+        ) {
+          const autoSec = Number(state.settings.auto_refresh_sec || 0);
+          const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+          if (autoSec > 0 || isZstIndexing) {
+            void refresh({ silent: true, keepScroll: true, kind: "silent" });
+          }
+        }
+      }, 0);
     };
     window.addEventListener("pointerup", onPointerRelease, true);
     window.addEventListener("pointercancel", onPointerRelease, true);
@@ -4866,6 +4950,7 @@
     window.addEventListener("blur", () => {
       onPointerRelease();
       windowFocused = false;
+      bgGraceUntil = !document.hidden && mountVisible ? Date.now() + BG_POLL_PAUSE_MS : 0;
       syncBackgroundPollState();
     });
     window.addEventListener("focus", () => {
@@ -4908,7 +4993,7 @@
     document.addEventListener("visibilitychange", () => {
       syncBackgroundPollState({ fromResume: !document.hidden });
     });
-    if (!isForegroundActive()) {
+    if (!windowFocused || document.hidden || !mountVisible) {
       syncBackgroundPollState();
     }
 
@@ -4924,6 +5009,10 @@
         applySettings(state.data.settings, true);
       }
       if (state.data.period && state.period === "default") state.period = state.data.period;
+      if (state.data.period === "custom") {
+        if (state.data.start_date) state.customStart = state.data.start_date;
+        if (state.data.end_date) state.customEnd = state.data.end_date;
+      }
       render();
       scheduleAutoRefresh();
     } else {

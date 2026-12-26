@@ -2246,7 +2246,7 @@ def _parse_rollout_file_incremental(
             recs, quotas = _parse_rollout_bytes_iter(line_iter, path, resume_state=state_obj)
             new_tail = (
                 (st_fd.st_ino, consumed_end, bytes(tail64_buf), state_obj)
-                if (ends_with_nl and consumed_end > 0)
+                if (ends_with_nl and consumed_end == file_size and consumed_end > 0 and tail64_buf.endswith(b"\n"))
                 else None
             )
             return list(recs), dict(quotas), new_tail
@@ -4230,8 +4230,8 @@ class HistColumnStore:
                     if a1 - a0 == len(rb) and rid_buf[a0:a1] == rb:
                         excluded.add(i)
                         found_in_win = True
-                if not found_in_win and ts_hint < ts_a[-1] + 5000:
-                    # Only fall back to full scan if the timestamp hint sits inside or before the historical range
+                if not found_in_win:
+                    # rid_hashes already confirmed a hash match in hist_col -> always fall back even across >5s clock drift
                     fallback_rids.add(rb)
             if fallback_rids:
                 for i in range(n):
@@ -6071,16 +6071,25 @@ class ZstRolloutCache:
             else:
                 ext_items.append(item)
 
-        def _load_shard_raw(month: str) -> tuple[dict[str, Any] | None, int, bool]:
+        def _load_shard_raw(month: str) -> tuple[dict[str, Any] | None, int, bool, str, str]:
             sp = self._shard_dir / f"{month}.json.gz"
-            if not sp.is_file():
-                return None, PARSER_REV, False
             try:
-                try:
-                    big = sp.stat().st_size >= 1_500_000
-                except OSError:
-                    big = False
+                st_sp = sp.stat()
+            except FileNotFoundError:
+                return None, PARSER_REV, False, "", "missing"
+            except OSError:
+                return None, PARSER_REV, False, "", "transient"
+            if not sp.is_file():
+                return None, PARSER_REV, False, "", "missing"
+            shard_sig = f"{st_sp.st_size}:{st_sp.st_mtime_ns}"
+            big = st_sp.st_size >= 1_500_000
+            try:
                 raw_bytes = _read_bounded_gzip(sp)
+            except (gzip.BadGzipFile, EOFError, zlib.error, ValueError):
+                return None, PARSER_REV, big, shard_sig, "corrupt"
+            except OSError:
+                return None, PARSER_REV, big, shard_sig, "transient"
+            try:
                 raw_obj = json.loads(raw_bytes.decode("utf-8"))
                 del raw_bytes
                 if (
@@ -6091,11 +6100,11 @@ class ZstRolloutCache:
                     s_rev = _safe_int(raw_obj.get("parser_rev"), 1)
                     r_files = raw_obj.pop("files")
                     del raw_obj
-                    return r_files, s_rev, big
+                    return r_files, s_rev, big, shard_sig, "ok"
                 del raw_obj
-            except (OSError, gzip.BadGzipFile, EOFError, zlib.error, json.JSONDecodeError, ValueError, KeyError):
-                pass
-            return None, PARSER_REV, False
+                return None, PARSER_REV, big, shard_sig, "corrupt"
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, KeyError, TypeError):
+                return None, PARSER_REV, big, shard_sig, "corrupt"
 
         def _process_group(items: list[tuple[str, dict[str, Any], str]]) -> None:
             if not items:
@@ -6110,9 +6119,14 @@ class ZstRolloutCache:
                 raw_files: dict[str, Any] | None = None
                 shard_rev = PARSER_REV
                 shard_big = False
+                shard_stat_sig = ""
+                shard_status = "ok"
                 disk_loaded_once = False
+                disk_retried = False
+                ghost_evict: list[tuple[str, str]] = []
+                corrupt_shard = False
                 if need_disk:
-                    raw_files, shard_rev, shard_big = _load_shard_raw(month)
+                    raw_files, shard_rev, shard_big, shard_stat_sig, shard_status = _load_shard_raw(month)
                     disk_loaded_once = True
                 shared_str_cache: dict[str, str] = {}
                 for zk, ent, z_sid in grp:
@@ -6120,21 +6134,32 @@ class ZstRolloutCache:
                     from_disk = False
                     if rows is None:
                         if raw_files is None and not disk_loaded_once:
-                            raw_files, shard_rev, big_now = _load_shard_raw(month)
+                            raw_files, shard_rev, big_now, shard_stat_sig, shard_status = _load_shard_raw(month)
                             shard_big = shard_big or big_now
                             disk_loaded_once = True
                         raw_ent = raw_files.pop(zk, None) if raw_files is not None else None
-                        if raw_ent is None and disk_loaded_once:
-                            # Defensive reload in case a concurrent flush wrote this entry right after our first read
-                            rf_retry, rev_retry, big_retry = _load_shard_raw(month)
-                            shard_big = shard_big or big_retry
-                            if rf_retry is not None:
-                                raw_ent = rf_retry.pop(zk, None)
-                                if raw_ent is not None:
-                                    raw_files = rf_retry
-                                    shard_rev = rev_retry
-                                else:
-                                    rf_retry.clear()
+                        if raw_ent is None and disk_loaded_once and not disk_retried and shard_status != "corrupt":
+                            # Retry AT MOST ONCE per month, and only if the shard file changed (or was missing/transient)
+                            disk_retried = True
+                            should_retry = shard_status in ("missing", "transient")
+                            if not should_retry:
+                                try:
+                                    st_cur = (self._shard_dir / f"{month}.json.gz").stat()
+                                    should_retry = f"{st_cur.st_size}:{st_cur.st_mtime_ns}" != shard_stat_sig
+                                except OSError:
+                                    should_retry = True
+                            if should_retry:
+                                rf_retry, rev_retry, big_retry, sig_retry, st_retry = _load_shard_raw(month)
+                                shard_big = shard_big or big_retry
+                                shard_stat_sig = sig_retry
+                                shard_status = st_retry
+                                if rf_retry is not None:
+                                    raw_ent = rf_retry.pop(zk, None)
+                                    if raw_ent is not None:
+                                        raw_files = rf_retry
+                                        shard_rev = rev_retry
+                                    else:
+                                        rf_retry.clear()
                         if isinstance(raw_ent, dict):
                             if "r" in raw_ent:
                                 raw_r = raw_ent.pop("r", None)
@@ -6148,11 +6173,53 @@ class ZstRolloutCache:
                             if rows and shard_rev < PARSER_REV and not rows[0][3]:
                                 rows = None
                             from_disk = True
+                        elif shard_status != "transient":
+                            ghost_evict.append((zk, str(ent.get("sig") or "")))
+                            if shard_status == "corrupt":
+                                corrupt_shard = True
                         del raw_ent
                     if rows:
                         on_entry(zk, z_sid, rows)
                     if from_disk:
                         del rows
+                # Self-heal permanently missing/corrupt evicted ghost entries so next snapshot re-indexes cleanly
+                if corrupt_shard:
+                    sp_bad = self._shard_dir / f"{month}.json.gz"
+                    with self._shard_write_lock:
+                        try:
+                            if sp_bad.is_file():
+                                sp_bad.unlink()
+                        except OSError:
+                            pass
+                        with self._manifest_lock:
+                            cm = self._read_manifest_disk()
+                            if cm.pop(sp_bad.name, None) is not None:
+                                self._write_manifest_disk(cm)
+                if ghost_evict:
+                    evicted_any = False
+                    with self._lock:
+                        for gk, gsig in ghost_evict:
+                            cur_ent = self._entries.get(gk)
+                            if cur_ent is not None and cur_ent.get("rows") is None and str(cur_ent.get("sig") or "") == gsig:
+                                self._entries.pop(gk, None)
+                                evicted_any = True
+                        if evicted_any:
+                            self._zst_gen += 1
+                    if evicted_any and not corrupt_shard:
+                        shard_name = f"{month}.json.gz"
+                        with self._manifest_lock:
+                            cm = self._read_manifest_disk()
+                            m_obj = cm.get(shard_name)
+                            if isinstance(m_obj, dict) and isinstance(m_obj.get("files"), dict):
+                                m_changed = False
+                                for gk, _gsig in ghost_evict:
+                                    if m_obj["files"].pop(gk, None) is not None:
+                                        m_changed = True
+                                if not m_obj["files"] and not m_obj.get("failed"):
+                                    cm.pop(shard_name, None)
+                                    m_changed = True
+                                if m_changed:
+                                    self._write_manifest_disk(cm)
                 # Drop remaining unused entries in this shard immediately before loading the next month
                 if raw_files is not None:
                     raw_files.clear()
@@ -6346,8 +6413,9 @@ class ZstRolloutCache:
                 is_jsonl_month = month.startswith("jsonl-")
                 shard_path = self._shard_dir / f"{month}.json.gz"
                 with self._lock:
-                    if not self._loaded_disk:
-                        return
+                    family_loaded = self._loaded_jsonl_disk if is_jsonl_month else self._loaded_zst_disk
+                    if not family_loaded:
+                        continue
                     if not is_jsonl_month and not self._enabled:
                         continue
                     if expected_epoch is not None and not is_jsonl_month and self._enabled_epoch != expected_epoch:
@@ -6372,8 +6440,9 @@ class ZstRolloutCache:
                                 disk_rows_map[dk] = dv["rows"]
                         if is_unloaded:
                             with self._lock:
-                                if not self._loaded_disk:
-                                    return
+                                family_loaded_u = self._loaded_jsonl_disk if is_jsonl_month else self._loaded_zst_disk
+                                if not family_loaded_u:
+                                    continue
                                 if not is_jsonl_month and (not self._enabled or (expected_epoch is not None and self._enabled_epoch != expected_epoch)):
                                     continue
                                 for k, v in s_files.items():
@@ -6387,8 +6456,9 @@ class ZstRolloutCache:
                         with self._lock:
                             self._unloaded_months.discard(month)
                 with self._lock:
-                    if not self._loaded_disk:
-                        return
+                    family_loaded_w = self._loaded_jsonl_disk if is_jsonl_month else self._loaded_zst_disk
+                    if not family_loaded_w:
+                        continue
                     if not is_jsonl_month and (not self._enabled or (expected_epoch is not None and self._enabled_epoch != expected_epoch)):
                         continue
                     retain_ms = self._retain_rows_since_ms
@@ -6695,10 +6765,14 @@ class ZstRolloutCache:
         with self._lock:
             run_epoch = self._enabled_epoch
             cancel_ev = self._cancel_event if cooperative else None
-            if cooperative and (not self._loaded_disk or (not self._enabled and not want_jsonl)):
-                return {}
+            can_zst = bool(want_zst and self._loaded_zst_disk and (self._enabled or not cooperative))
+            can_jsonl = bool(want_jsonl and self._loaded_jsonl_disk)
+            if not can_zst and not can_jsonl:
+                return {} if cooperative else self.get_status(
+                    codex_home, include_archived, enabled=include_zst, sources=src_tuple, cold_cutoff_sec=cold_cutoff_sec
+                )
         backend = _detect_zstd_backend()["name"]
-        if backend == "unavailable" and not want_jsonl:
+        if backend == "unavailable" and not can_jsonl:
             return {} if cooperative else self.get_status(
                 codex_home, include_archived, enabled=include_zst, sources=src_tuple, cold_cutoff_sec=cold_cutoff_sec
             )
@@ -6708,11 +6782,11 @@ class ZstRolloutCache:
             include_archived,
             force=True,
             sources=src_tuple,
-            include_zst=want_zst,
-            cold_cutoff_sec=cold_cutoff_sec,
-            cold_jsonl_override=cold_jsonl_override,
+            include_zst=can_zst,
+            cold_cutoff_sec=(cold_cutoff_sec if can_jsonl else None),
+            cold_jsonl_override=(cold_jsonl_override if can_jsonl else None),
         )
-        has_cold = any(not item[4] for item in discovered)
+        has_cold = bool(can_jsonl and any(not item[4] for item in discovered))
         active_keys = {item[0] for item in discovered}
         evicted_months = self._evict_deleted_keys(
             codex_home,
@@ -6720,7 +6794,7 @@ class ZstRolloutCache:
             active_keys,
             expected_epoch=run_epoch,
             sources=src_tuple,
-            include_zst=want_zst,
+            include_zst=can_zst,
             has_cold_jsonl=has_cold,
         )
 
@@ -7120,6 +7194,7 @@ class CodexUsageStore:
         self._hist_by_source_cache: dict[str, dict[str, Any]] = {}
         self._hist_summary_hash: str = ""
         self._hist_summary_data: dict[str, Any] | None = None
+        self._hist_summary_scope: tuple[Any, ...] = ()
         self._hist_overlap_cache: dict[
             tuple[Any, ...],
             tuple[dict[str, list[Any]], dict[str, dict[str, list[Any]]], dict[str, int]],
@@ -7156,6 +7231,7 @@ class CodexUsageStore:
         self._hist_by_source_cache.clear()
         self._hist_summary_hash = ""
         self._hist_summary_data = None
+        self._hist_summary_scope = ()
         self._hist_overlap_cache.clear()
         self._recent_zst_unpacked.clear()
 
@@ -7246,6 +7322,10 @@ class CodexUsageStore:
         self._zst_meta_key = None
         self._zst_meta_val = None
         self._zst_cache.invalidate_discovery()
+        self._hist_summary_hash = ""
+        self._hist_summary_data = None
+        self._hist_summary_scope = ()
+        self._hist_overlap_cache.clear()
         self._enriched_key = None
         self._enriched_cache = None
         self._report_cache.clear()
@@ -7683,6 +7763,7 @@ class CodexUsageStore:
         memo_key = (
             self._cache_gen,
             zst_gen,
+            bool(zst_status.get("indexing")),
             sources_sig,
             codex_home_exists,
             include_zst,
@@ -7928,18 +8009,20 @@ class CodexUsageStore:
                         model_h = row[5] or "unknown"
                         rid_h = row[3]
                         if rid_h:
+                            if rid_h not in ov_rids:
+                                continue
                             if rid_h in seen_oh_rids:
                                 continue
                             seen_oh_rids.add(rid_h)
-                            is_hit = rid_h in ov_rids
                         else:
+                            if not ov_fps:
+                                continue
                             fp_h = (ts_h, model_h, inp_h, cr_h, out_h, reas_h)
+                            if fp_h not in ov_fps:
+                                continue
                             if fp_h in seen_oh_fps:
                                 continue
                             seen_oh_fps.add(fp_h)
-                            is_hit = fp_h in ov_fps
-                        if not is_hit:
-                            continue
                         excluded_src_counts[z_sid] = excluded_src_counts.get(z_sid, 0) + 1
                         slot_h = (ts_h // 1000) // 900
                         d_ex = day_c.get(slot_h)
@@ -8017,13 +8100,25 @@ class CodexUsageStore:
             self._hist_source_counts = {}
             self._hist_series_cache.clear()
             self._hist_by_source_cache.clear()
+            self._hist_summary_hash = ""
             self._hist_summary_data = None
+            self._hist_summary_scope = ()
+            self._hist_overlap_cache.clear()
         elif self._hist_col is not None and self._hist_key == hist_key:
             hist_summary_data = self._hist_summary_data
             _compute_hist_overlap(self._hist_col)
         else:
             # Compute deterministic privacy-safe summary hash covering shards, sources, flags, cutoff, pricing, and TZ
             shard_sigs = self._zst_cache.get_shard_sigs()
+            pricing_digest = _current_pricing_digest()
+            summary_scope = (
+                tuple((s_id, bool(s_en)) for s_id, _sp, _sl, s_en in sources_sig),
+                bool(include_zst),
+                bool(include_archived),
+                sq_cutoff_ms,
+                str(tz_sig),
+                pricing_digest,
+            )
             key_blob = json.dumps(
                 [
                     [[s_id, bool(s_en)] for s_id, _sp, _sl, s_en in sources_sig],
@@ -8031,7 +8126,7 @@ class CodexUsageStore:
                     bool(include_archived),
                     sq_cutoff_ms,
                     str(tz_sig),
-                    _current_pricing_digest(),
+                    pricing_digest,
                     len(hist_tagged),
                     shard_sigs,
                 ],
@@ -8042,9 +8137,16 @@ class CodexUsageStore:
             loaded_summary = None
             if not need_hist:
                 loaded_summary = self._try_load_hist_summary(summary_hash)
+                if loaded_summary is not None:
+                    self._hist_summary_scope = summary_scope
                 # While background indexing is actively flushing shards every 4s, reuse previous in-memory summary
-                # on 1h/today/7d polls instead of repeatedly building and discarding a full 900K HistColumnStore!
-                if loaded_summary is None and zst_status.get("indexing") and self._hist_summary_data is not None:
+                # on 1h/today/7d polls ONLY when sources/flags/cutoff/TZ/pricing scope still matches identically!
+                if (
+                    loaded_summary is None
+                    and zst_status.get("indexing")
+                    and self._hist_summary_data is not None
+                    and self._hist_summary_scope == summary_scope
+                ):
                     loaded_summary = self._hist_summary_data
             if loaded_summary is not None:
                 # Lazy fast-path: zero full historical scan (~18KB summary + surgical bisect overlap check!)
@@ -8169,6 +8271,7 @@ class CodexUsageStore:
                         "bounds_by_source": bounds_by_src,
                     }
                     self._save_hist_summary(summary_hash, summary_payload)
+                    self._hist_summary_scope = summary_scope
                     hist_summary_data = self._hist_summary_data
 
                     # If caller only asked for 1h/today/7d and history is large, release column arrays immediately!
@@ -8187,6 +8290,10 @@ class CodexUsageStore:
                     self._hist_agg = None
                     self._hist_by_day = None
                     self._hist_source_counts = {}
+                    self._hist_summary_hash = ""
+                    self._hist_summary_data = None
+                    self._hist_summary_scope = ()
+                    self._hist_overlap_cache.clear()
 
         # Two-pass SQLite span join strictly on recent/active turns per source (O(recent), never touches 100k+ history!)
         matched_spans: list[dict[str, Any] | None] = [None] * len(unique_recent)

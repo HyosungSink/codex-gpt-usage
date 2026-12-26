@@ -77,16 +77,26 @@ def _iso_ms(ms: int) -> str:
 
 
 class CodexUsageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._saved_extra_homes = os.environ.pop("CODEX_EXTRA_HOMES", None)
+
+    def tearDown(self) -> None:
+        if self._saved_extra_homes is None:
+            os.environ.pop("CODEX_EXTRA_HOMES", None)
+        else:
+            os.environ["CODEX_EXTRA_HOMES"] = self._saved_extra_homes
+
     def _env_sandbox(self, tmp: Path) -> tuple[dict[str, str | None], Path]:
         codex_home = tmp / "codex_home"
         cache_dir = tmp / "cache"
         settings_path = tmp / "config" / "settings.json"
         (codex_home / "sessions" / "2026" / "12" / "24").mkdir(parents=True)
-        keys = ("HOME", "CODEX_HOME", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_SETTINGS_PATH")
+        keys = ("HOME", "CODEX_HOME", "CODEX_EXTRA_HOMES", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_SETTINGS_PATH")
         old = {k: os.environ.get(k) for k in keys}
         os.environ["HOME"] = str(tmp / "home")
         (tmp / "home").mkdir(exist_ok=True)
         os.environ["CODEX_HOME"] = str(codex_home)
+        os.environ.pop("CODEX_EXTRA_HOMES", None)
         os.environ["CODEX_USAGE_CACHE_DIR"] = str(cache_dir)
         os.environ["CODEX_USAGE_SETTINGS_PATH"] = str(settings_path)
         return old, codex_home
@@ -1883,16 +1893,33 @@ console.log("FRONTEND_VM_OK");
                 zc._evict_deleted_keys(codex_home, False, set())
                 self.assertEqual(len(zc._entries), 1, "Stale active_keys evicted an existing .zst file!")
 
-                # [BE-P1-3]: backoff-only pending file must NOT stick indexing=True
+                # [BE-P1-3]: backoff-only pending file must NOT stick indexing=True (even with allow_bg=True!)
                 bad_key = "sessions/2026/10/20/rollout-2026-10-20T13-00-00-backoff.jsonl.zst"
                 backoff_file = codex_home / bad_key
                 backoff_file.write_bytes(b"transient")
                 st_b = backoff_file.stat()
-                zc._transient_fails[bad_key] = ([st_b.st_size, st_b.st_mtime_ns], 1, time.monotonic() + 60.0)
-                zc._disc_key = None
-                _ents, _zgen, status = zc.get_snapshot(codex_home, False, enabled=True)
-                self.assertFalse(status["indexing"], "Backoff-only pending file must not report indexing=True")
-                self.assertEqual(status["pending_files"], 1)
+                sig_b = f"{st_b.st_size}:{st_b.st_mtime_ns}"
+                bg_spawned: list[bool] = []
+                orig_ensure_bg = zc._ensure_bg_thread
+                zc._allow_bg = True
+                zc._ensure_bg_thread = lambda *a, **kw: bg_spawned.append(True)  # type: ignore[assignment]
+                try:
+                    zc._transient_fails[bad_key] = (sig_b, 1, time.monotonic() + 60.0)
+                    zc._disc_key = None
+                    _ents, _zgen, status = zc.get_snapshot(codex_home, False, enabled=True)
+                    self.assertFalse(status["indexing"], "Backoff-only pending file must not report indexing=True")
+                    self.assertEqual(status["pending_files"], 1)
+                    self.assertEqual(bg_spawned, [], "Backoff-only pending file must not spawn bg thread")
+
+                    # Once backoff expires, the same file MUST flip indexing=True and schedule bg thread
+                    zc._transient_fails[bad_key] = (sig_b, 1, time.monotonic() - 1.0)
+                    zc._disc_key = None
+                    _ents2, _zgen2, status2 = zc.get_snapshot(codex_home, False, enabled=True)
+                    self.assertTrue(status2["indexing"], "Expired backoff file must report indexing=True")
+                    self.assertEqual(len(bg_spawned), 1)
+                finally:
+                    zc._allow_bg = False
+                    zc._ensure_bg_thread = orig_ensure_bg  # type: ignore[assignment]
             finally:
                 for k, v in old_env.items():
                     if v is None:
@@ -2206,6 +2233,7 @@ console.log("R4_FE_OK");
             zcache._shard_dir.mkdir(parents=True, exist_ok=True)
             zcache._home_sig = str(home_dir)
             zcache._loaded_disk = True
+            zcache._loaded_zst_disk = True
             zcache._transient_fails["archived_sessions/2026/old.jsonl.zst"] = ("1:100", 1, time.monotonic() - 10)
             zcache._transient_fails["sessions/2026/10/23/gone.jsonl.zst"] = ("1:100", 1, time.monotonic() - 10)
             zcache.index_pending_sync(home_dir, False, budget_sec=1.0)
@@ -3713,6 +3741,188 @@ try {
             )
             self.assertEqual(res_svc.returncode, 0, f"v1.5.1 service test failed:\n{res_svc.stdout}\n{res_svc.stderr}")
             self.assertIn("CODEX_V151_SVC_OK", res_svc.stdout)
+
+    def test_v152_audit_regressions(self) -> None:
+        """Regression suite for v1.5.2 audit fixes: single-retry ghost eviction, per-family shard guards, summary scope/indexing memo, >5s rid drift, framing, worker drain, iframe grace."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) C-P1-1: stream_entries_rows retries at most ONCE per month & self-heals ghost rows=None entries
+            zc = module.ZstRolloutCache(allow_background=False)
+            zc._shard_dir = root / "zst_c1"
+            zc._shard_dir.mkdir(parents=True, exist_ok=True)
+            bad_shard = zc._shard_dir / "2026-09.json.gz"
+            bad_shard.write_bytes(b"not-a-valid-gzip-stream")
+            zc._loaded_disk = True
+            zc._loaded_zst_disk = True
+            tagged = []
+            for idx in range(8):
+                k = f"sessions/2026/09/0{idx+1}/rollout-ghost-{idx}.jsonl.zst"
+                ent = {"sig": f"10:{idx}", "rows": None, "quotas": {}, "month": "2026-09", "min_ts": 1000, "max_ts": 2000, "row_count": 1}
+                zc._entries[k] = ent
+                tagged.append((k, ent, "primary"))
+            read_calls = 0
+            orig_read_gz = module._read_bounded_gzip
+            def count_read_gz(p, *a, **kw):
+                nonlocal read_calls
+                read_calls += 1
+                return orig_read_gz(p, *a, **kw)
+            module._read_bounded_gzip = count_read_gz  # type: ignore[assignment]
+            try:
+                gen_before = zc._zst_gen
+                zc.stream_entries_rows(tagged, lambda _zk, _sid, _r: None)
+                self.assertEqual(read_calls, 1, f"Corrupt shard must be read once, not O(N)={read_calls} times")
+                self.assertEqual(len(zc._entries), 0, "Ghost rows=None entries on corrupt shard must be evicted")
+                self.assertGreater(zc._zst_gen, gen_before)
+                self.assertFalse(bad_shard.exists(), "Corrupt shard must be unlinked for self-healing")
+            finally:
+                module._read_bounded_gzip = orig_read_gz  # type: ignore[assignment]
+
+            # 2) C-P1-2: Per-family _loaded_zst_disk guard protects .zst shards when cold .jsonl is loaded
+            zc2 = module.ZstRolloutCache(allow_background=False)
+            zc2._shard_dir = root / "zst_c2"
+            zc2._shard_dir.mkdir(parents=True, exist_ok=True)
+            zst_shard = zc2._shard_dir / "2026-10.json.gz"
+            module._atomic_write_json_gz(zst_shard, {
+                "version": module.CACHE_VERSION,
+                "parser_rev": module.PARSER_REV,
+                "month": "2026-10",
+                "files": {"sessions/2026/10/01/keep.jsonl.zst": {"sig": "1:1", "r": [], "quotas": {}}},
+                "failed": {},
+            })
+            before_bytes = zst_shard.read_bytes()
+            zc2._loaded_disk = True
+            zc2._loaded_jsonl_disk = True
+            zc2._loaded_zst_disk = True
+            zc2._entries["jsonl:primary:sessions/2026/08/01/cold.jsonl"] = {"sig": "2:2", "rows": [], "quotas": {}, "month": "jsonl-2026-08a"}
+            zc2._entries["sessions/2026/10/01/keep.jsonl.zst"] = {"sig": "1:1", "rows": [], "quotas": {}, "month": "2026-10"}
+            zc2.set_enabled(False)
+            # _loaded_disk stays True because cold .jsonl remains, while _loaded_zst_disk became False
+            self.assertTrue(zc2._loaded_disk)
+            self.assertFalse(zc2._loaded_zst_disk)
+            zc2.set_enabled(True)
+            zc2._save_dirty_months({"2026-10"})
+            self.assertTrue(zst_shard.exists(), "Per-family guard must NOT unlink 2026-10.json.gz when _loaded_zst_disk=False")
+            self.assertEqual(zst_shard.read_bytes(), before_bytes)
+
+            # 3) C-P2-1: HistColumnStore.find_overlap_indices catches >5s drifted response_id beyond ts_a[-1]
+            hc = module.HistColumnStore(capacity=2)
+            base_ts = 1_760_000_000_000
+            packed = module._pack_raw_records([{
+                "session_id": "s-drift",
+                "step": 1,
+                "ts_ms": base_ts,
+                "response_id": "resp_clock_drift_1",
+                "raw_model": "gpt-6.2-sol",
+                "model": "gpt-6.2-sol",
+                "effort": "high",
+                "service_tier": "",
+                "originator": "Codex",
+                "input_tokens": 1000,
+                "cached_input_tokens": 200,
+                "cache_write_tokens": 0,
+                "output_tokens": 50,
+                "reasoning_tokens": 10,
+                "prev_boundary_ms": None,
+                "prev_boundary_kind": "",
+                "rollout_first_item_ms": None,
+                "rollout_first_item_type": "",
+                "rollout_first_msg_ms": None,
+                "rollout_reasoning_ms": 0,
+                "rollout_done_ms": None,
+                "has_tool_call": False,
+                "has_message": True,
+                "item_ids": [],
+            }])
+            seen_r: set[str] = set()
+            seen_f: dict[int, int | list[int]] = {}
+            hc.append_packed_rows(packed, module._current_tz_sig(), "primary", seen_r, seen_f, tier_cache={}, eff_cache={}, price_cache={})
+            hc.finalize(seen_r, seen_f)
+            ov = hc.find_overlap_indices({"resp_clock_drift_1": base_ts + 120_000}, set())
+            self.assertEqual(ov, {0}, "Duplicate response_id with >5s clock drift beyond ts_a[-1] must still deduplicate")
+
+            # 4) C-P1-3: invalidate_sources_cache clears _hist_summary_data / _hist_summary_scope / _hist_overlap_cache
+            st = module.CodexUsageStore(allow_bg_zst=False)
+            st._hist_summary_hash = "abc"
+            st._hist_summary_data = {"by_day": {"2026-10-01": [1, 100, 0.1]}}
+            st._hist_summary_scope = ("old",)
+            st._hist_overlap_cache[("k",)] = ({}, {}, {})
+            st.invalidate_sources_cache()
+            self.assertIsNone(st._hist_summary_data)
+            self.assertEqual(st._hist_summary_scope, ())
+            self.assertEqual(st._hist_overlap_cache, {})
+
+            # 5) C-P2-4, BOTH-P1-2, C-P1-4, BOTH-P1-1: service.mjs proxy stale token + strict origin + ui/app.js invariants
+            env_s = dict(os.environ)
+            env_s["HOME"] = str(root / "home")
+            env_s["CODEX_HOME"] = str(root / "codex")
+            env_s["CODEX_USAGE_CACHE_DIR"] = str(root / "cache")
+            env_s["CODEX_USAGE_SETTINGS_PATH"] = str(root / "cfg" / "settings.json")
+            env_s.pop("CODEX_EXTRA_HOMES", None)
+            svc_js = r"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { startServer } from "./service.mjs";
+
+const appSrc = fs.readFileSync("./ui/app.js", "utf8");
+assert.ok(appSrc.includes("extendVisibleGrace") && appSrc.includes("bgGraceUntil") && appSrc.includes("pendingPointerResume"), "ui/app.js missing iframe smart grace");
+assert.ok(appSrc.includes("state.selectedSource}|${state.selectedModel"), "lastWindowFetchKey must include selectedSource");
+
+const srv = await startServer({ port: 0 });
+try {
+  const staleTok = "0".repeat(48);
+  // Proxied localhost on another port (e.g. magpie web :8080) with stale token -> 401 reload_required (no ACAO)
+  const rLocal = await fetch(`${srv.url}api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "http://localhost:8080", "X-Page-Token": staleTok },
+    body: JSON.stringify({ lang: "en" }),
+  });
+  assert.equal(rLocal.status, 401);
+  assert.equal(rLocal.headers.get("access-control-allow-origin"), null);
+  assert.equal((await rLocal.json()).reload_required, true);
+
+  // IPv6 ULA HTTP LAN origin -> 401 reload_required (no ACAO)
+  const rV6 = await fetch(`${srv.url}api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "http://[fd00::1]:8080", "X-Page-Token": staleTok },
+    body: JSON.stringify({ lang: "en" }),
+  });
+  assert.equal(rV6.status, 401);
+  assert.equal(rV6.headers.get("access-control-allow-origin"), null);
+
+  // Same-origin HTTPS proxy (Sec-Fetch-Site: same-origin, no Forwarded) -> 401 reload_required (no ACAO)
+  const rSame = await fetch(`${srv.url}api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://mybox.example", "Sec-Fetch-Site": "same-origin", "X-Page-Token": staleTok },
+    body: JSON.stringify({ lang: "en" }),
+  });
+  assert.equal(rSame.status, 401);
+  assert.equal(rSame.headers.get("access-control-allow-origin"), null);
+
+  // Malformed LAN origin http://.local or userinfo http://user@10.0.0.1/x MUST still get 403
+  for (const badOrigin of ["http://.local", "http://user@10.0.0.1/x", "https://evil.example"]) {
+    const rBad = await fetch(`${srv.url}api/settings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: badOrigin, "X-Page-Token": staleTok },
+      body: JSON.stringify({ lang: "en" }),
+    });
+    assert.equal(rBad.status, 403, `Expected 403 for ${badOrigin}, got ${rBad.status}`);
+  }
+  console.log("CODEX_V152_SVC_OK");
+} finally {
+  await srv.stop();
+}
+"""
+            res_svc = subprocess.run(
+                ["node", "--input-type=module", "-e", svc_js],
+                cwd=str(ROOT),
+                env=env_s,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(res_svc.returncode, 0, f"v1.5.2 service test failed:\n{res_svc.stdout}\n{res_svc.stderr}")
+            self.assertIn("CODEX_V152_SVC_OK", res_svc.stdout)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.5.2] - 2026-12-27
+
+### Fixed
+- **深度只读审计二轮加固（[`scripts/codex_usage.py`](scripts/codex_usage.py) / [`service.mjs`](service.mjs) / [`ui/app.js`](ui/app.js)）**：
+  - **嵌入 iframe 智能可见 + 活跃感知暂停策略（`BOTH-P1-1`）**：修复 Magpie 侧边栏切换标签回访时因 `windowFocused=false` 导致看板永久冻结的问题；切回可见（`mountVisible: false → true`）立即恢复并触发静默刷新，在失焦但可见期间若持续收到新请求或面板内交互自动续期 60 秒宽限，静默满 60 秒后仍干净暂停以保障后端休眠回 `0 MB`；修复 macOS 右键未聚焦窗口永久锁死 `windowFocused=true` 与左键点击前抢发并发静默请求的竞态；
+  - **单帧精确 `Buffer` `0x0a` 分帧与 Worker 退出排空（`BOTH-P1-2` / `C-P1-4`）**：`service.mjs` stdout 改用原始 `Buffer` 逐帧 `indexOf(0x0a)` 校验字节上限，杜绝多帧合并 chunk 误杀健康 Worker；拉起新 Python Worker 前通过串行 `drainExitingWorkers()` 等待 `exitingWorkers` 完成 `store.stop()` 落盘退出，消除共享磁盘缓存覆写与 2× 内存峰值；
+  - **分片流式防风暴自愈与按族写盘守卫（`C-P1-1` ~ `C-P1-3` / `C-P2-1` / `C-P3-1` ~ `C-P3-2`）**：`stream_entries_rows` 限制单月最多重试一次且自动驱逐坏片/缺片幽灵条目实现自愈；`_save_dirty_months` 与 `index_pending_sync` 改用分族 `_loaded_zst_disk`/`_loaded_jsonl_disk` 守卫防止跨族误删分片；`invalidate_sources_cache()` 与 `len(hist_col)==0` 清理 `_hist_summary_data` 并增加作用域匹配校验，`memo_key` 纳入 `indexing` 状态杜绝索引结束后永久命中陈旧缓存；`find_overlap_indices` 解除 `>5s` 时钟漂移回退限制；`_compute_surgical_summary_overlap` 先过滤命中再记录去重集合；`_parse_rollout_file_incremental` 收紧并发截断尾游标校验；
+  - **反代自愈与前端边界修复（`C-P2-4` ~ `C-P2-6` / `C-P3-3` ~ `C-P3-4`）**：补齐同源反代（`localhost`/`127.0.0.1`/`[::1]` 任意端口、IPv6 ULA/链路本地、`Sec-Fetch-Site: same-origin`）旧令牌 `401 stale_page_token` 自动重载自愈与严格 URL 校验；修复 413/408 断连监听顺序、重置默认后 `queuedNeedsReload` 泄漏、明细页改页大小失败锁死空表、切设置页未清 `searchTimer`、`lastWindowFetchKey` 漏 `selectedSource` 及 SSR 自定义区间同步；补齐测试沙箱 `CODEX_EXTRA_HOMES` 隔离与退避回归测试。
+
 ## [1.5.1] - 2026-12-27
 
 ### Fixed

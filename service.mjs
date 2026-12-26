@@ -34,13 +34,18 @@ function isPrivateLanHttpOrigin(rawOrigin) {
   if (typeof rawOrigin !== "string" || !rawOrigin.startsWith("http://")) return false;
   try {
     const u = new URL(rawOrigin);
-    if (u.protocol !== "http:") return false;
+    if (u.protocol !== "http:" || u.origin !== rawOrigin) return false;
     const h = u.hostname.toLowerCase();
-    if (h.endsWith(".local")) return true;
+    if (h === "localhost" || h === "127.0.0.1" || h === "[::1]") return true;
+    if (h.length > 6 && h.endsWith(".local") && !h.startsWith(".") && !h.includes("..")) return true;
+    if (/^\[(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:.]*\]$/i.test(h)) return true;
     const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
     if (!m) return false;
     const a = Number(m[1]);
     const b = Number(m[2]);
+    const c = Number(m[3]);
+    const d = Number(m[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
     if (a === 10) return true;
     if (a === 192 && b === 168) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
@@ -483,6 +488,57 @@ function isWorkerAlive(proc) {
   );
 }
 
+function waitForProcExit(proc, timeoutMs = 2200) {
+  if (!proc || !proc.pid || proc.exitCode !== null || proc.signalCode !== null) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      proc.removeListener("exit", done);
+      proc.removeListener("close", done);
+      proc.removeListener("error", done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+    proc.once("exit", done);
+    proc.once("close", done);
+    proc.once("error", done);
+  });
+}
+
+let pendingAcquirePromise = null;
+
+async function drainExitingWorkers() {
+  if (shuttingDown) {
+    const err = new Error("codex telemetry server is shutting down");
+    err.isShutdownError = true;
+    throw err;
+  }
+  if (isWorkerAlive(workerProc) || (exitingWorkers.size === 0 && !pendingAcquirePromise)) {
+    return;
+  }
+  if (!pendingAcquirePromise) {
+    const p = (async () => {
+      while (!shuttingDown && !isWorkerAlive(workerProc) && exitingWorkers.size > 0) {
+        const batch = [...exitingWorkers];
+        await Promise.all(batch.map((proc) => waitForProcExit(proc, 2200)));
+        // Break if a zombie process failed to exit within the kill window to avoid infinite loop
+        if (batch.every((proc) => exitingWorkers.has(proc))) break;
+      }
+    })();
+    pendingAcquirePromise = p;
+    p.finally(() => {
+      if (pendingAcquirePromise === p) pendingAcquirePromise = null;
+    }).catch(() => {});
+  }
+  await pendingAcquirePromise;
+}
+
 function ensureWorker() {
   if (shuttingDown) {
     const err = new Error("codex telemetry server is shutting down");
@@ -516,10 +572,9 @@ function ensureWorker() {
   }
   workerProc = proc;
 
-  // Bounded manual '\n' line framing (prevents readline OOM & Bun chunked UTF-8 issues)
-  const stdoutDecoder = new StringDecoder("utf8");
-  let stdoutLineBuf = "";
-  let stdoutLineBytes = 0;
+  // Per-frame bounded Buffer 0x0a scanner (no pre-split overflow false positives, safe UTF-8 across chunks)
+  let stdoutFrameChunks = [];
+  let stdoutFrameBytes = 0;
 
   const handleStdoutFrame = (line) => {
     const trimmed = line.trim();
@@ -550,24 +605,43 @@ function ensureWorker() {
 
   proc.stdout.on("data", (chunk) => {
     if (workerProc !== proc && !hasPendingFor(proc)) return;
-    stdoutLineBytes += chunk.length;
-    if (stdoutLineBytes > MAX_WORKER_LINE_BYTES) {
-      stdoutLineBuf = "";
-      stdoutLineBytes = 0;
-      stopWorker(proc, { reason: "codex worker response exceeded size limit", fast: true });
-      return;
-    }
-    stdoutLineBuf += stdoutDecoder.write(chunk);
-    let nl = stdoutLineBuf.indexOf("\n");
-    while (nl !== -1) {
-      const frame = stdoutLineBuf.slice(0, nl);
-      stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
-      stdoutLineBytes = Buffer.byteLength(stdoutLineBuf, "utf8");
-      handleStdoutFrame(frame);
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+    let pos = 0;
+    while (pos < buf.length) {
+      const nl = buf.indexOf(0x0a, pos);
+      if (nl === -1) {
+        const tail = pos === 0 ? buf : buf.subarray(pos);
+        stdoutFrameBytes += tail.length;
+        if (stdoutFrameBytes > MAX_WORKER_LINE_BYTES) {
+          stdoutFrameChunks = [];
+          stdoutFrameBytes = 0;
+          stopWorker(proc, { reason: "codex worker response exceeded size limit", fast: true });
+          return;
+        }
+        stdoutFrameChunks.push(tail);
+        break;
+      }
+      const segLen = nl - pos;
+      if (stdoutFrameBytes + segLen > MAX_WORKER_LINE_BYTES) {
+        stdoutFrameChunks = [];
+        stdoutFrameBytes = 0;
+        stopWorker(proc, { reason: "codex worker response exceeded size limit", fast: true });
+        return;
+      }
+      let frameStr;
+      if (stdoutFrameChunks.length === 0) {
+        frameStr = buf.toString("utf8", pos, nl);
+      } else {
+        if (segLen > 0) stdoutFrameChunks.push(buf.subarray(pos, nl));
+        frameStr = Buffer.concat(stdoutFrameChunks, stdoutFrameBytes + segLen).toString("utf8");
+      }
+      stdoutFrameChunks = [];
+      stdoutFrameBytes = 0;
+      pos = nl + 1;
+      handleStdoutFrame(frameStr);
       if (workerProc !== proc && !hasPendingFor(proc)) {
         return;
       }
-      nl = stdoutLineBuf.indexOf("\n");
     }
   });
 
@@ -630,9 +704,11 @@ function ensureWorker() {
   proc.on("close", (code, signal) => {
     clearStdinFallback();
     stderrBuf = safeTailChars(stderrBuf + stderrDecoder.end(), MAX_STDERR_CHARS);
-    const tailOut = stdoutLineBuf + stdoutDecoder.end();
-    stdoutLineBuf = "";
-    stdoutLineBytes = 0;
+    const tailOut = stdoutFrameBytes > 0
+      ? Buffer.concat(stdoutFrameChunks, stdoutFrameBytes).toString("utf8")
+      : "";
+    stdoutFrameChunks = [];
+    stdoutFrameBytes = 0;
     if (tailOut.trim()) {
       // Preserve real stderr exit diagnostics if worker crashed mid-frame
       let validTail = true;
@@ -662,8 +738,11 @@ function ensureWorker() {
   return proc;
 }
 
-function sendWorkerRequest(payload, timeoutMs = 60000, { touchIdle = true } = {}) {
-  return new Promise((resolve, reject) => {
+async function sendWorkerRequest(payload, timeoutMs = 60000, { touchIdle = true } = {}) {
+  if (!isWorkerAlive(workerProc) && (exitingWorkers.size > 0 || pendingAcquirePromise)) {
+    await drainExitingWorkers();
+  }
+  return await new Promise((resolve, reject) => {
     let proc;
     try { proc = ensureWorker(); } catch (err) { reject(err); return; }
     if (touchIdle) {
@@ -1042,8 +1121,10 @@ function readJsonBody(req, maxBytes = SETTINGS_MAX_BODY_BYTES, hardCutoffBytes =
     };
 
     const timer = setTimeout(() => {
+      req.pause();
       const err = new Error("request body read timed out");
       err.statusCode = 408;
+      err.hardCutoff = true;
       fail(err);
     }, BODY_READ_TIMEOUT_MS);
     if (typeof timer.unref === "function") timer.unref();
@@ -1249,11 +1330,16 @@ export async function startServer({ port = 3499 } = {}) {
         !forwardedInfo.hasForwardedHeaders &&
         isPrivateLanHttpOrigin(rawOrigin)
       );
+      const isSameOriginProxyStale = Boolean(
+        !disallowedFetchSite &&
+        !forwardedInfo.hasForwardedHeaders &&
+        fetchSite === "same-origin"
+      );
       if (
         (url.pathname === "/api/data" || url.pathname === "/api/settings") &&
         !tokenOk &&
         STALE_TOKEN_RE.test(rawPageToken) &&
-        (isNullOrigin || isPlainLanOrigin || (!disallowedFetchSite && (!rawOrigin || isLoopbackOrigin || isForwardedOrigin)))
+        (isNullOrigin || isPlainLanOrigin || isSameOriginProxyStale || (!disallowedFetchSite && (!rawOrigin || isLoopbackOrigin || isForwardedOrigin)))
       ) {
         const staleCorsOrigin = isNullOrigin
           ? "null"
@@ -1290,6 +1376,17 @@ export async function startServer({ port = 3499 } = {}) {
           } catch (error) {
             if (res.headersSent || res.writableEnded || res.destroyed) return;
             const status = error?.statusCode || (/too large/i.test(error?.message) ? 413 : 400);
+            const shouldCloseSocket = Boolean(error?.hardCutoff || status === 408);
+            const closeSocket = () => {
+              try { req.socket?.end(); } catch {}
+              const destroyTimer = setTimeout(() => {
+                try { req.socket?.destroy(); } catch {}
+              }, 200);
+              if (typeof destroyTimer.unref === "function") destroyTimer.unref();
+            };
+            if (shouldCloseSocket) {
+              res.once("finish", closeSocket);
+            }
             sendJson(
               res,
               status,
@@ -1298,14 +1395,8 @@ export async function startServer({ port = 3499 } = {}) {
               false,
               status === 413 || status === 408 ? { Connection: "close" } : null
             );
-            if (error?.hardCutoff) {
-              res.once("finish", () => {
-                try { req.socket?.end(); } catch {}
-                const destroyTimer = setTimeout(() => {
-                  try { req.socket?.destroy(); } catch {}
-                }, 200);
-                if (typeof destroyTimer.unref === "function") destroyTimer.unref();
-              });
+            if (shouldCloseSocket && res.writableFinished) {
+              closeSocket();
             }
             return;
           }
