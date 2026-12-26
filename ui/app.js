@@ -2604,8 +2604,8 @@
           <span class="mix-leg-val num">${esc(compact(s.val))}</span>
         </div>`).join("");
 
-      const leftCard = `
-        <div class="kpi-cell kpi-summary-cell">
+      const perfCard = `
+        <div class="kpi-cell kpi-perf-cell">
           <div class="kpi-perf-row">
             <div class="kpi-perf-col">
               <div class="kpi-head">
@@ -2625,19 +2625,21 @@
             </div>
           </div>
           <div class="model-mini-list">${miniModels || `<div class="kpi-sub">${esc(tr.noData)}</div>`}</div>
-          <div class="kpi-mix-block">
-            <div class="kpi-head">
-              <span class="kpi-label">${esc(tr.kpi.mixTitle)}</span>
-              <span class="kpi-pill num">${esc(tr.kpi.estCost)} ${esc(fmtAggCost(tot))}</span>
-            </div>
-            <div class="mix-row">
-              <svg class="donut-svg" viewBox="0 0 78 78" aria-hidden="true">
-                <circle cx="39" cy="39" r="${R}" fill="none" stroke="var(--surface-subtle)" stroke-width="10"/>
-                ${segsSvg}
-                <text x="39" y="42" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text)">${esc(compact(tot.tokens || 0))}</text>
-              </svg>
-              <div class="mix-legend">${legHtml}</div>
-            </div>
+        </div>`;
+
+      const mixCard = `
+        <div class="kpi-cell kpi-mix-cell">
+          <div class="kpi-head">
+            <span class="kpi-label">${esc(tr.kpi.mixTitle)}</span>
+            <span class="kpi-pill num">${esc(tr.kpi.estCost)} ${esc(fmtAggCost(tot))}</span>
+          </div>
+          <div class="mix-row">
+            <svg class="donut-svg" viewBox="0 0 78 78" aria-hidden="true">
+              <circle cx="39" cy="39" r="${R}" fill="none" stroke="var(--surface-subtle)" stroke-width="10"/>
+              ${segsSvg}
+              <text x="39" y="42" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text)">${esc(compact(tot.tokens || 0))}</text>
+            </svg>
+            <div class="mix-legend">${legHtml}</div>
           </div>
         </div>`;
 
@@ -2749,7 +2751,7 @@
         ? `<button class="filter-chip" data-clear-model="1" aria-label="${esc(tr.clearModelFilter(state.selectedModel))}" type="button"><span class="model-dot" style="background:${hashColor(state.selectedModel)}"></span><span>${esc(state.selectedModel)}</span><span aria-hidden="true">×</span></button>`
         : "";
       return `
-        <section class="card overview-bento">${leftCard}${rightCard}</section>
+        <section class="card overview-bento">${perfCard}${mixCard}${rightCard}</section>
         <section class="card analytics-card">
           <div class="analytics-toolbar">
             <div class="toolbar-group">
