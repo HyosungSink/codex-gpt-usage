@@ -1331,7 +1331,12 @@ export async function startServer({ port = 3499 } = {}) {
       const rawPageToken = typeof req.headers["x-page-token"] === "string" ? req.headers["x-page-token"] : "";
       const tokenOk = hasValidPageToken(req);
       const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-      const disallowedFetchSite = Boolean(fetchSite && fetchSite !== "same-origin" && fetchSite !== "none");
+      // Sandboxed iframes (<iframe sandbox="allow-scripts">) have an opaque Origin: null, so WKWebView/Safari/Chromium
+      // send Sec-Fetch-Site: cross-site even when calling the serving loopback host. Allow ONLY with a valid per-boot token.
+      const isSandboxTokenClient = isNullOrigin && tokenOk;
+      const disallowedFetchSite = Boolean(
+        !isSandboxTokenClient && fetchSite && fetchSite !== "same-origin" && fetchSite !== "none"
+      );
       // Magpie desktop & web mount plugin pages in <iframe sandbox="allow-scripts"> (opaque Origin: null)
       // or via same-origin reverse proxy (X-Forwarded-Proto/Host + X-Page-Token).
       const reqOrigin = isLoopbackOrigin

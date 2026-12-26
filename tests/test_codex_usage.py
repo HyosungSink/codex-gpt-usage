@@ -4130,6 +4130,28 @@ try {
 
   // Valid GET /api/reconcile & /api/data (requires X-Page-Token)
   assert.equal((await fetch(`${srv.url}api/reconcile?period=all`)).status, 403);
+  // Magpie WKWebView sandbox iframe (Origin: null + Sec-Fetch-Site: cross-site + valid X-Page-Token) MUST succeed with ACAO: null
+  const rSandboxData = await fetch(`${srv.url}api/data?period=all`, {
+    headers: { Origin: "null", "Sec-Fetch-Site": "cross-site", "X-Page-Token": srv.pageToken },
+  });
+  assert.equal(rSandboxData.status, 200);
+  assert.equal(rSandboxData.headers.get("access-control-allow-origin"), "null");
+  const rSandboxRecon = await fetch(`${srv.url}api/reconcile?period=all`, {
+    headers: { Origin: "null", "Sec-Fetch-Site": "cross-site", "X-Page-Token": srv.pageToken },
+  });
+  assert.equal(rSandboxRecon.status, 200);
+  assert.equal(rSandboxRecon.headers.get("access-control-allow-origin"), "null");
+  const rSandboxSet = await fetch(`${srv.url}api/settings`, {
+    method: "POST",
+    headers: { Origin: "null", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json", "X-Page-Token": srv.pageToken },
+    body: JSON.stringify({ lang: "zh" }),
+  });
+  assert.equal(rSandboxSet.status, 200);
+  assert.equal(rSandboxSet.headers.get("access-control-allow-origin"), "null");
+  // Sandbox iframe WITHOUT token or cross-site non-null Origin WITH token MUST still return 403
+  assert.equal((await fetch(`${srv.url}api/data?period=all`, { headers: { Origin: "null", "Sec-Fetch-Site": "cross-site" } })).status, 403);
+  assert.equal((await fetch(`${srv.url}api/data?period=all`, { headers: { Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site", "X-Page-Token": srv.pageToken } })).status, 403);
+
   const rOk = await fetch(`${srv.url}api/reconcile?period=all`, { headers: { "X-Page-Token": srv.pageToken } });
   assert.equal(rOk.status, 200);
   reconPayload = await rOk.json();

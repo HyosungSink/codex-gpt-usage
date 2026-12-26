@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.6.4] - 2026-12-27
+
+### 修复 Magpie 桌面端沙箱 iframe `Load failed`（WKWebView `Origin: null` + `Sec-Fetch-Site: cross-site`）
+- **修复回环鉴权误杀合法沙箱 iframe 请求（`service.mjs`）**
+  - Magpie 桌面端使用 `<iframe sandbox="allow-scripts">` 承载插件页，其不透明源为 `Origin: null`，macOS WKWebView / Safari 与 Chromium 按 Fetch Metadata 规范会对同机回环请求发送 `Sec-Fetch-Site: cross-site`；
+  - `v1.6.1` 收紧 `/api/*` 校验时未对「已携带合法每启动 192-bit `X-Page-Token` 的 `Origin: null` 沙箱客户端」放行 `Sec-Fetch-Site: cross-site`，导致服务器返回不含 `Access-Control-Allow-Origin` 的 `403`，进而在 WKWebView 中表现为 `TypeError: Load failed`；
+  - 现明确仅对同时满足 `Origin: null` 且通过 `timingSafeEqual(X-Page-Token)` 鉴权的合法沙箱页面放行 `Sec-Fetch-Site` 并回传 `Access-Control-Allow-Origin: null`，对无 Token 的沙箱页、恶意跨站 Origin 及无 `Origin` 本机探测继续一律返回 `403`。
+
+---
+
 ## [1.6.3] - 2026-12-27
 
 ### 「额度对账」二进制列式前缀和磁盘缓存（切「全部」提速 15×、休眠冷启动提速 6×+、低内存驻留）
