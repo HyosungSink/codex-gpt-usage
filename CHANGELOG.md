@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.7.6] - 2026-12-27
+
+### 修复服务端上下文压缩、截断结束时间与短尾缓冲思考导致的 `100+ tps` 虚假解码测速尖峰
+- **服务端上下文压缩（`compacted` / `context_compacted`）跳过测速（`scripts/codex_usage.py`）**
+  - 在零 JSON 解析快路径及回退路径中识别 `type="compacted"` 与 `event_msg.context_compacted`，将紧邻的压缩摘要记录标记为 `is_compaction=True`（打包入 23 元组 `flags` bit `4`，保持缓存格式向后兼容）；
+  - 完整保留压缩请求的 token、费用与总耗时，但跳过解码速度计算与 SQLite 跨度误匹配，消除如 `6,246 tok / 12.5s = 498.6 tps` 类服务端压缩尖峰。
+- **修复无显式结束时间时的 `sq_done` / Rollout `done_ms` 提前截断（`scripts/codex_usage.py`）**
+  - 当请求既无 `exec_ms` / `last_model_response_id`，又无已落盘的 `message` / `*_call` 完成项，而 `ans_t >= 20` 且 `done_ms` 明显早于 `ts_ms`（`> 500ms`）时，不再把解码结束时刻截断在 `Reasoning` 完成或下一项 `OutputItemAdded` 起点，改为采用 `token_usage_record` 真实完成时间戳 `ts_ms`（如 `269.0 tps` 恢复为真实 `72.0 tps`）。
+- **收紧稳态解码阈值与短尾加密思考缓冲防护，四条富化路径 100% 对齐**
+  - 将稳态 `decode` 测速准入门槛由 `decode_ms >= 400 && output >= 12` 收紧为 `decode_ms >= 800 && output >= 30`；
+  - 对 `< 1.5s` 短解码且首项为 `reasoning`、思考占比 `>= 15%`、加密思考在 `<= 100ms` 或 `> 150 tok/s` 突发刷出的请求，自动降级为 `e2e`（仅在明细保留端到端速度，不污染解码速度曲线与均值）；
+  - 在 `enrich_record`、`HistColumnStore.ingest_packed_rows`、`_enrich_packed_hist_rows`、`_enrich_packed_hist_row` 四处保持逐位一致，并将 `PARSER_REV` 升级至 `5` 仅对含疑似压缩记录的缓存文件做精准增量重解析（零损伤、高性能）。
+
+---
+
 ## [1.7.5] - 2026-12-27
 
 ### 调整右卡内部顺序：「周窗口 / 5h 窗口额度」置顶于「近 32 周活跃」上方

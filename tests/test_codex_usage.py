@@ -4785,6 +4785,243 @@ console.log("CODEX_V160_RECON_ALL_OK");
         self.assertAlmostEqual(pro_weekly["current_rem_pct"], 100.0, places=1)
         self.assertEqual(pro_weekly["current_resets_at"], rst_w3)
 
+    def test_v176_compaction_sq_done_and_short_tail_speed_guards(self) -> None:
+        """Regression for v1.7.6: compaction exclusion, truncated sq_done/done_ms recovery, short-tail & buffered-reasoning guards, and 4-way parity."""
+        tz_sig = module._current_tz_sig()
+        base_ms = 1_798_300_000_000
+
+        # 1) Parser: server-side compacted (large line with ordinal) & context_compacted mark preceding turn as is_compaction
+        with tempfile.TemporaryDirectory() as tmp_str:
+            p = Path(tmp_str) / "rollout-compact.jsonl"
+            big_pad = "x" * 120_000  # exercises fast-path without json.loads
+            lines = [
+                json.dumps({"timestamp": _iso_ms(base_ms), "type": "session_meta", "payload": {"id": "sess-cmp", "originator": "Codex Desktop"}}),
+                json.dumps({"timestamp": _iso_ms(base_ms + 10), "type": "turn_context", "payload": {"model": "gpt-6.3-astra", "service_tier": "priority"}}),
+                json.dumps({"timestamp": _iso_ms(base_ms + 1_000), "type": "response_item", "payload": {"type": "custom_tool_call_output", "id": "ctco_0"}}),
+                # Compaction summary turn: no assistant items, 6246 output tokens, followed 9ms later by huge compacted event
+                json.dumps({
+                    "timestamp": _iso_ms(base_ms + 13_526),
+                    "type": "token_usage_record",
+                    "payload": {
+                        "thread_id": "sess-cmp",
+                        "response_id": "resp_compact_1",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 460_000, "cached_input_tokens": 450_000, "output_tokens": 6_246, "reasoning_output_tokens": 0},
+                    },
+                }),
+                '{"timestamp":"' + _iso_ms(base_ms + 13_535) + '","ordinal":76679,"type":"compacted","payload":{"message":"","replacement_history":["' + big_pad + '"]}}',
+                # Subsequent normal turn after compaction MUST NOT be marked as compaction
+                json.dumps({"timestamp": _iso_ms(base_ms + 15_500), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": base_ms + 15_000, "completed_at_ms": base_ms + 15_500, "item": {"type": "AgentMessage", "id": "msg_after"}}}),
+                json.dumps({"timestamp": _iso_ms(base_ms + 17_000), "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "msg_after"}}),
+                json.dumps({
+                    "timestamp": _iso_ms(base_ms + 17_010),
+                    "type": "token_usage_record",
+                    "payload": {
+                        "thread_id": "sess-cmp",
+                        "response_id": "resp_normal_after",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 100_000, "cached_input_tokens": 90_000, "output_tokens": 120, "reasoning_output_tokens": 0},
+                    },
+                }),
+                # Second compaction via event_msg context_compacted
+                json.dumps({
+                    "timestamp": _iso_ms(base_ms + 30_000),
+                    "type": "token_usage_record",
+                    "payload": {
+                        "thread_id": "sess-cmp",
+                        "response_id": "resp_compact_2",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 450_000, "cached_input_tokens": 440_000, "output_tokens": 4_000, "reasoning_output_tokens": 0},
+                    },
+                }),
+                json.dumps({"timestamp": _iso_ms(base_ms + 30_015), "type": "event_msg", "payload": {"type": "context_compacted"}}),
+            ]
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            recs, _ = module.parse_rollout_file(p)
+            self.assertEqual(len(recs), 3)
+            self.assertTrue(recs[0]["is_compaction"])
+            self.assertFalse(recs[1]["is_compaction"])
+            self.assertTrue(recs[2]["is_compaction"])
+
+            # Packed flags bit 4 preserved
+            packed = module._pack_raw_records(recs)
+            self.assertEqual(packed[0][21] & 4, 4)
+            self.assertEqual(packed[1][21] & 4, 0)
+            self.assertEqual(packed[2][21] & 4, 4)
+
+            # Enrich compaction: keeps tokens & cost, excludes speed & ignores stray SQLite span
+            stray_sq = {"send_ms": base_ms + 1_000, "first_item_ms": base_ms + 2_000, "first_item_type": "message", "done_ms": base_ms + 13_526}
+            en_cmp = module.enrich_record(recs[0], stray_sq, tz_sig=tz_sig)
+            self.assertEqual(en_cmp["output"], 6_246)
+            self.assertGreater(en_cmp["cost"], 0.0)
+            self.assertEqual(en_cmp["speed"], 0.0)
+            self.assertEqual(en_cmp["speed_kind"], "none")
+            self.assertEqual(en_cmp["decode_ms"], 0)
+            self.assertEqual(en_cmp["timing_source"], "rollout_dur_only")
+
+            # Legacy token_count arriving right AFTER compacted is also tagged is_compaction
+            p_leg = Path(tmp_str) / "rollout-compact-legacy.jsonl"
+            leg_lines = [
+                json.dumps({"timestamp": _iso_ms(base_ms), "type": "session_meta", "payload": {"id": "sess-cmp-leg"}}),
+                json.dumps({"timestamp": _iso_ms(base_ms + 10), "type": "turn_context", "payload": {"model": "gpt-6.3-astra"}}),
+                json.dumps({"timestamp": _iso_ms(base_ms + 10_000), "type": "compacted", "payload": {"message": ""}}),
+                json.dumps({
+                    "timestamp": _iso_ms(base_ms + 10_012),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 460_000, "cached_input_tokens": 450_000, "output_tokens": 5_000, "total_tokens": 465_000},
+                            "last_token_usage": {"input_tokens": 460_000, "cached_input_tokens": 450_000, "output_tokens": 5_000, "total_tokens": 465_000},
+                        },
+                    },
+                }),
+            ]
+            p_leg.write_text("\n".join(leg_lines) + "\n", encoding="utf-8")
+            leg_recs, _ = module.parse_rollout_file(p_leg)
+            self.assertEqual(len(leg_recs), 1)
+            self.assertTrue(leg_recs[0]["is_compaction"])
+
+        # 2) Truncated sq_done & rollout done_ms (269.0 tps bug -> 72.0 tps)
+        raw_trunc = {
+            "thread_id": "t-trunc",
+            "step": 1,
+            "ts_ms": base_ms + 12_785,
+            "response_id": "resp_trunc",
+            "model": "gpt-6.3-astra",
+            "raw_model": "gpt-6.3-astra",
+            "effort": "xhigh",
+            "service_tier": "priority",
+            "originator": "Codex Desktop",
+            "input_total": 204_186,
+            "cache_read": 203_230,
+            "cache_write": 0,
+            "output": 768,
+            "reasoning_tokens": 95,
+            "prev_boundary_ms": base_ms,
+            "prev_boundary_kind": "custom_tool_call_output",
+            "rollout_first_item_ms": base_ms + 2_119,
+            "rollout_first_item_type": "reasoning",
+            "rollout_first_msg_ms": None,
+            "rollout_reasoning_ms": 2_852,
+            "rollout_last_item_done_ms": base_ms + 4_974,
+            "has_tool_call": False,
+            "has_message": False,
+            "is_compaction": False,
+            "item_ids": ["rs_1"],
+        }
+        sq_trunc = {
+            "send_ms": base_ms,
+            "first_item_ms": base_ms + 2_119,
+            "first_item_type": "reasoning",
+            "first_msg_ms": None,
+            "reasoning_ms": 2_852,
+            "last_item_done_ms": base_ms + 4_974,
+            "exec_ms": None,
+            "done_ms": base_ms + 4_974,
+            "resp_id": "",
+            "service_tier": "priority",
+            "effort": "xhigh",
+        }
+        en_sq_trunc = module.enrich_record(raw_trunc, sq_trunc, tz_sig=tz_sig)
+        self.assertEqual(en_sq_trunc["timing_source"], "sqlite_log")
+        self.assertEqual(en_sq_trunc["decode_ms"], 10_666)
+        self.assertAlmostEqual(en_sq_trunc["speed"], 72.0, places=1)
+        self.assertEqual(en_sq_trunc["speed_kind"], "decode")
+
+        # Same turn without SQLite (rollout-only) must ALSO recover full ts_ms decode window
+        en_rl_trunc = module.enrich_record(raw_trunc, None, tz_sig=tz_sig)
+        self.assertEqual(en_rl_trunc["timing_source"], "rollout")
+        self.assertEqual(en_rl_trunc["decode_ms"], 10_666)
+        self.assertAlmostEqual(en_rl_trunc["speed"], 72.0, places=1)
+        self.assertEqual(en_rl_trunc["speed_kind"], "decode")
+
+        # Control: explicit exec_ms on a legitimate fast tool call MUST keep exec_ms (not stretched to ts_ms)
+        sq_explicit = dict(sq_trunc, exec_ms=base_ms + 11_800, done_ms=base_ms + 11_800)
+        raw_explicit = dict(raw_trunc, has_tool_call=True, rollout_last_item_done_ms=base_ms + 11_800)
+        en_exp = module.enrich_record(raw_explicit, sq_explicit, tz_sig=tz_sig)
+        self.assertEqual(en_exp["duration_ms"], 11_800)
+        self.assertEqual(en_exp["decode_ms"], 9_681)
+
+        # 3) Short-tail & buffered-reasoning guards + 4-way exact parity across all enrichment paths
+        def _mk_raw(step: int, out_t: int, reas_t: int, ttft: int, dec: int, thk: int, fi: str, is_cmp: bool = False) -> dict[str, object]:
+            ts = base_ms + step * 30_000
+            send = ts - (ttft + dec)
+            return {
+                "thread_id": "s-par",
+                "step": step,
+                "ts_ms": ts,
+                "response_id": f"r-par-{step}",
+                "model": "gpt-6.3-astra",
+                "raw_model": "gpt-6.3-astra",
+                "effort": "xhigh",
+                "service_tier": "priority",
+                "originator": "Codex Desktop",
+                "input_total": 50_000,
+                "cache_read": 48_000,
+                "cache_write": 0,
+                "output": out_t,
+                "reasoning_tokens": reas_t,
+                "prev_boundary_ms": send,
+                "prev_boundary_kind": "user_msg",
+                "rollout_first_item_ms": (send + ttft) if ttft > 0 else None,
+                "rollout_first_item_type": fi,
+                "rollout_first_msg_ms": (send + ttft) if fi == "message" else None,
+                "rollout_reasoning_ms": thk,
+                "rollout_last_item_done_ms": ts,
+                "has_tool_call": not is_cmp,
+                "has_message": fi == "message",
+                "is_compaction": is_cmp,
+                "item_ids": [],
+            }
+
+        parity_raws = [
+            raw_trunc,                                                 # 0: rollout done_ms recovery -> decode (72.0)
+            _mk_raw(2, 82, 8, 2500, 577, 2, "reasoning"),              # 1: decode_ms < 800 -> e2e
+            _mk_raw(3, 25, 0, 1500, 900, 0, "message"),                # 2: output < 30 -> e2e
+            _mk_raw(4, 160, 56, 3400, 1135, 304, "reasoning"),         # 3: buffered reasoning burst (184 tps) -> e2e
+            _mk_raw(5, 114, 38, 3818, 901, 81, "reasoning"),           # 4: buffered reasoning flush (<=100ms) -> e2e
+            _mk_raw(6, 189, 0, 2975, 1747, 0, "message"),              # 5: genuine fast-mode burst -> decode (108.2)
+            _mk_raw(7, 100, 40, 2000, 1200, 600, "reasoning"),         # 6: steady reasoning (66.7 tps) -> decode (83.3)
+            _mk_raw(8, 6246, 0, 0, 12526, 0, "", is_cmp=True),         # 7: compaction -> none (0.0)
+        ]
+        expected_kinds = ["decode", "e2e", "e2e", "e2e", "e2e", "decode", "decode", "none"]
+
+        packed_par = module._validate_packed_rows(module._pack_raw_records(parity_raws))
+        assert packed_par is not None
+        ref_list = [module.enrich_record(r, None, tz_sig=tz_sig, source_id="primary") for r in parity_raws]
+        row_list = [module._enrich_packed_hist_row(row, tz_sig=tz_sig, source_id="primary") for row in packed_par]
+        batch_eager = module._enrich_packed_hist_rows(packed_par, tz_sig=tz_sig, source_id="primary", lazy_display=False)
+        batch_lazy = [
+            module._materialize_display_record(dict(r), tz_sig)
+            for r in module._enrich_packed_hist_rows(packed_par, tz_sig=tz_sig, source_id="primary", lazy_display=True)
+        ]
+        hcol = module.HistColumnStore()
+        seen_rids: set[str] = set()
+        seen_fp: dict[int, int | list[int]] = {}
+        hcol.append_packed_rows(
+            packed_par,
+            tz_sig,
+            "primary",
+            seen_rids,
+            seen_fp,
+            tier_cache={},
+            eff_cache={},
+            price_cache={},
+        )
+        hcol.finalize(seen_rids, seen_fp)
+        col_list = [hcol.materialize_row(i, tz_sig) for i in range(len(hcol))]
+
+        self.assertEqual([r["speed_kind"] for r in ref_list], expected_kinds)
+        self.assertAlmostEqual(ref_list[5]["speed"], 108.2, places=1)
+        self.assertAlmostEqual(ref_list[6]["speed"], 83.3, places=1)
+        self.assertEqual(ref_list[7]["speed"], 0.0)
+        for i in range(len(parity_raws)):
+            self.assertEqual(row_list[i], ref_list[i], f"_enrich_packed_hist_row mismatch at idx={i}")
+            self.assertEqual(batch_eager[i], ref_list[i], f"_enrich_packed_hist_rows(eager) mismatch at idx={i}")
+            self.assertEqual(batch_lazy[i], ref_list[i], f"_enrich_packed_hist_rows(lazy) mismatch at idx={i}")
+            self.assertEqual(col_list[i], ref_list[i], f"HistColumnStore mismatch at idx={i}")
+
 
 if __name__ == "__main__":
     unittest.main()

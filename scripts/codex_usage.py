@@ -49,7 +49,7 @@ from typing import Any, Iterator
 from urllib.parse import quote as url_quote
 
 CACHE_VERSION = 3
-PARSER_REV = 4
+PARSER_REV = 5
 HEATMAP_WEEKS = 32
 HEATMAP_DAYS = HEATMAP_WEEKS * 7
 SERIES_BUCKET_THRESHOLD = 4000
@@ -72,6 +72,11 @@ COLD_JSONL_AGE_SEC = 3 * 86400
 COLD_JSONL_THRESHOLD = 32
 EXTRA_COLD_SCAN_TTL_SEC = 60.0
 MAX_DECODE_SPEED_TPS = 2000.0
+MIN_STEADY_DECODE_MS = 800
+MIN_STEADY_DECODE_TOKENS = 30
+BUFFERED_REASONING_MAX_DECODE_MS = 1500
+BUFFERED_REASONING_FLUSH_MS = 100
+BUFFERED_REASONING_BURST_TPS = 150
 MIN_VALID_TS_SEC = 946_684_800  # 2000-01-01T00:00:00Z
 MAX_VALID_TS_SEC = 4_102_444_800  # 2100-01-01T00:00:00Z
 QUOTA_TIMELINE_CACHE_VERSION = 3
@@ -2735,6 +2740,23 @@ def _parse_rollout_bytes_iter(
             if b_ms is not None:
                 _on_tool_output(b_ms, "command_execution")
 
+    def _handle_compacted_event(ts_ms: int | None) -> None:
+        nonlocal tc_first_abort_candidate_ts
+        tc_first_abort_candidate_ts = None
+        if ts_ms is not None:
+            for rec_list in (tur_records, tc_records):
+                if rec_list:
+                    last_r = rec_list[-1]
+                    dt = ts_ms - _safe_int(last_r.get("ts_ms"), 0)
+                    if (
+                        0 <= dt <= 5_000
+                        and not last_r.get("has_tool_call")
+                        and not last_r.get("has_message")
+                        and last_r.get("rollout_first_item_ms") is None
+                    ):
+                        last_r["is_compaction"] = True
+        _set_boundary(ts_ms, "compacted", clear_items=True)
+
     for raw_line in lines_iter:
         if cancel_event is not None and cancel_event.is_set():
             return [], {}
@@ -2758,6 +2780,10 @@ def _parse_rollout_bytes_iter(
                 if ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand):
                     ts_tracker.observe_line_ts(ts_head)
             ev_b = m_head.group(2)
+            if ev_b == b"compacted":
+                ts_fast = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
+                _handle_compacted_event(ts_fast)
+                continue
             if ev_b not in (b"token_usage_record", b"turn_context", b"session_meta", b"response_item", b"event_msg"):
                 continue
             if ev_b == b"response_item" and (ln_len > 4096 or is_overflow):
@@ -2821,6 +2847,10 @@ def _parse_rollout_bytes_iter(
                 mp = _RE_PTYPE_B.search(head)
                 if mp is not None:
                     pt_b = mp.group(1)
+                    if pt_b == b"context_compacted":
+                        ts_fast = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
+                        _handle_compacted_event(ts_fast)
+                        continue
                     if pt_b not in (b"item_completed", b"token_count", b"task_started", b"thread_settings_applied", b"turn_aborted"):
                         continue
                     if pt_b == b"item_completed" and (ln_len > 8192 or is_overflow):
@@ -2871,10 +2901,16 @@ def _parse_rollout_bytes_iter(
             if ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand):
                 ts_tracker.observe_line_ts(ts_ms)
         ev_type = obj.get("type")
+        if ev_type == "compacted":
+            _handle_compacted_event(ts_ms)
+            continue
         payload = obj.get("payload")
         if not isinstance(payload, dict):
             continue
         ptype = payload.get("type")
+        if ev_type == "event_msg" and ptype == "context_compacted":
+            _handle_compacted_event(ts_ms)
+            continue
 
         if ev_type == "session_meta":
             sid = _clean_str(payload.get("id") or payload.get("session_id") or "", 96).strip()
@@ -3125,6 +3161,13 @@ def _parse_rollout_bytes_iter(
                             last_item_done_ms=tc_acc["last_item_done_ms"],
                             has_tool_call=tc_acc["has_tool_call"],
                             has_message=tc_acc["has_message"],
+                            is_compaction=(
+                                tc_acc["prev_boundary_kind"] == "compacted"
+                                and tc_acc["prev_boundary_ms"] is not None
+                                and 0 <= (ts_ms - tc_acc["prev_boundary_ms"]) <= 2_000
+                                and not has_any_asst
+                                and tc_acc["first_item_ms"] is None
+                            ),
                             item_ids=list(dict.fromkeys(tc_acc["item_ids"])),
                         )
                     )
@@ -3271,6 +3314,7 @@ def _make_raw_record(
     has_tool_call: bool,
     has_message: bool,
     item_ids: list[str],
+    is_compaction: bool = False,
 ) -> dict[str, Any]:
     return {
         "thread_id": _clean_str(thread_id, 96),
@@ -3296,6 +3340,7 @@ def _make_raw_record(
         "rollout_last_item_done_ms": _safe_finite_int(last_item_done_ms),
         "has_tool_call": bool(has_tool_call),
         "has_message": bool(has_message),
+        "is_compaction": bool(is_compaction),
         "item_ids": [x for x in item_ids if isinstance(x, str) and x][:24],
     }
 
@@ -3320,6 +3365,9 @@ def enrich_record(
 
     service_tier = _sanitize_tier(raw.get("service_tier") or "")
     effort = _sanitize_effort(raw.get("effort") or "")
+    is_compaction = bool(raw.get("is_compaction"))
+    has_tc = bool(raw.get("has_tool_call"))
+    has_msg = bool(raw.get("has_message"))
     send_ms: int | None = None
     first_item_ms: int | None = None
     first_item_type = ""
@@ -3329,7 +3377,7 @@ def enrich_record(
     timing_source = "none"
 
     # Candidate 1: SQLite exact telemetry (mutually exclusive — never bleeds partial fields into rollout!)
-    if isinstance(sq_span, dict) and sq_span.get("send_ms") is not None:
+    if not is_compaction and isinstance(sq_span, dict) and sq_span.get("send_ms") is not None:
         s_ms = _safe_finite_int(sq_span.get("send_ms"))
         if s_ms is not None and 0 <= ts_ms - s_ms <= 1_200_000:
             sq_tier = _sanitize_tier(sq_span.get("service_tier") or "")
@@ -3339,10 +3387,12 @@ def enrich_record(
                 effort = _sanitize_effort(sq_span.get("effort") or "")
 
             f_ms = _safe_finite_int(sq_span.get("first_item_ms"))
+            sq_exec_ms = _safe_finite_int(sq_span.get("exec_ms"))
+            fm_ms_raw = _safe_finite_int(sq_span.get("first_msg_ms"))
             done_cands = [
                 iv
                 for iv in (
-                    _safe_finite_int(sq_span.get("exec_ms")),
+                    sq_exec_ms,
                     _safe_finite_int(sq_span.get("last_item_done_ms")),
                     _safe_finite_int(sq_span.get("done_ms")),
                     _safe_finite_int(raw.get("rollout_last_item_done_ms")),
@@ -3353,15 +3403,30 @@ def enrich_record(
             # If non-exec tool call only recorded item-added timestamp (sq_done == f_ms < ts_ms), use ts_ms!
             if f_ms is not None and sq_done <= f_ms and ts_ms > f_ms:
                 sq_done = ts_ms
+            # If no explicit completion (exec_ms / resp_id / rollout message or tool item) was recorded,
+            # sq_done only reflects an earlier Reasoning completion or OutputItemAdded start; when
+            # substantial non-reasoning output finished much later at ts_ms, trust ts_ms.
+            has_explicit_done = (
+                sq_exec_ms is not None
+                or bool(sq_span.get("resp_id"))
+                or has_tc
+                or has_msg
+            )
+            if (
+                not has_explicit_done
+                and ans_t >= 20
+                and sq_done < ts_ms - 500
+                and (fm_ms_raw is None or sq_done <= fm_ms_raw + 500)
+            ):
+                sq_done = ts_ms
 
             if f_ms is not None and s_ms <= f_ms <= sq_done + 500:
                 send_ms = s_ms
                 done_ms = sq_done
                 first_item_ms = f_ms
                 first_item_type = _clean_str(sq_span.get("first_item_type") or "", 32)
-                fm_ms = _safe_finite_int(sq_span.get("first_msg_ms"))
-                if fm_ms is not None and s_ms <= fm_ms <= done_ms + 500:
-                    first_msg_ms = fm_ms
+                if fm_ms_raw is not None and s_ms <= fm_ms_raw <= done_ms + 500:
+                    first_msg_ms = fm_ms_raw
                 thinking_ms = max(0, _safe_int(sq_span.get("reasoning_ms"), 0))
                 timing_source = "sqlite_log"
 
@@ -3375,13 +3440,21 @@ def enrich_record(
             send_ms = prev_b
             done_ms = ts_ms
             d_cand = _safe_finite_int(raw.get("rollout_last_item_done_ms"))
+            rm_ms = _safe_finite_int(raw.get("rollout_first_msg_ms"))
             if d_cand is not None and prev_b <= d_cand <= ts_ms:
                 done_ms = d_cand
+            if (
+                not has_tc
+                and not has_msg
+                and ans_t >= 20
+                and done_ms < ts_ms - 500
+                and (rm_ms is None or done_ms <= rm_ms + 500)
+            ):
+                done_ms = ts_ms
             if rf_ms is not None and prev_b <= rf_ms <= ts_ms:
                 first_item_ms = rf_ms
                 first_item_type = _clean_str(raw.get("rollout_first_item_type") or "", 32)
                 timing_source = "rollout"
-            rm_ms = _safe_finite_int(raw.get("rollout_first_msg_ms"))
             if rm_ms is not None and prev_b <= rm_ms <= ts_ms:
                 first_msg_ms = rm_ms
             thinking_ms = max(0, _safe_int(raw.get("rollout_reasoning_ms"), 0))
@@ -3410,11 +3483,21 @@ def enrich_record(
         if thinking_ms > duration_ms:
             thinking_ms = duration_ms
 
-    # Decode speed calculation with short-tail, tool-only, and sanity-cap guards
-    if out_t > 0 and duration_ms > 0:
+    # Decode speed calculation with compaction, short-tail, buffered-reasoning, and sanity-cap guards
+    if not is_compaction and out_t > 0 and duration_ms > 0:
         if ttft_ms > 0 and duration_ms > ttft_ms:
             decode_ms = duration_ms - ttft_ms
-            if decode_ms >= 400 and out_t >= 12:
+            is_buffered_reasoning = (
+                decode_ms < BUFFERED_REASONING_MAX_DECODE_MS
+                and first_item_type == "reasoning"
+                and reas_t > 0
+                and reas_t * 20 >= out_t * 3
+                and (
+                    thinking_ms <= BUFFERED_REASONING_FLUSH_MS
+                    or reas_t * 1000 > thinking_ms * BUFFERED_REASONING_BURST_TPS
+                )
+            )
+            if decode_ms >= MIN_STEADY_DECODE_MS and out_t >= MIN_STEADY_DECODE_TOKENS and not is_buffered_reasoning:
                 cand_sp = round(out_t / (decode_ms / 1000.0), 1)
                 if cand_sp <= MAX_DECODE_SPEED_TPS:
                     speed = cand_sp
@@ -3596,7 +3679,9 @@ def _pack_raw_records(recs: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
             _safe_finite_int(r.get("rollout_first_msg_ms")),
             _safe_int(r.get("rollout_reasoning_ms"), 0),
             _safe_finite_int(r.get("rollout_last_item_done_ms")),
-            (1 if r.get("has_tool_call") else 0) | (2 if r.get("has_message") else 0),
+            (1 if r.get("has_tool_call") else 0)
+            | (2 if r.get("has_message") else 0)
+            | (4 if r.get("is_compaction") else 0),
             tuple(x for x in (r.get("item_ids") or ()) if isinstance(x, str) and x)[:24],
         )
         for r in recs
@@ -3980,6 +4065,11 @@ class HistColumnStore:
         slot_cache = _TS_SLOT_CACHE
         slot_get = slot_cache.get
         max_speed = MAX_DECODE_SPEED_TPS
+        min_dec_ms = MIN_STEADY_DECODE_MS
+        min_dec_tok = MIN_STEADY_DECODE_TOKENS
+        buf_max_dec = BUFFERED_REASONING_MAX_DECODE_MS
+        buf_flush_ms = BUFFERED_REASONING_FLUSH_MS
+        buf_burst_tps = BUFFERED_REASONING_BURST_TPS
         san_tier = _sanitize_tier
         san_eff = _sanitize_effort
         res_pm = _resolve_price_mult
@@ -4151,6 +4241,12 @@ class HistColumnStore:
                 if e_idx is None:
                     e_idx = intern_fn(eff_tbl, eff_map, effort, 255)
 
+            rflags: int = row[21]
+            has_tc = bool(rflags & 1)
+            has_msg = bool(rflags & 2)
+            is_compaction = bool(rflags & 4)
+            ans_t = out_t - reas_t
+
             send_ms: int | None = None
             first_item_ms: int | None = None
             first_item_type = ""
@@ -4166,14 +4262,22 @@ class HistColumnStore:
                 if 0 < gap <= max_gap:
                     send_ms = prev_b
                     d_cand = row[20]
+                    rm_ms = row[18]
                     if d_cand is not None and prev_b <= d_cand <= ts_ms:
                         done_ms = d_cand
+                    if (
+                        not has_tc
+                        and not has_msg
+                        and ans_t >= 20
+                        and done_ms < ts_ms - 500
+                        and (rm_ms is None or done_ms <= rm_ms + 500)
+                    ):
+                        done_ms = ts_ms
                     rf_ms = row[16]
                     if rf_ms is not None and prev_b <= rf_ms <= ts_ms:
                         first_item_ms = rf_ms
                         first_item_type = row[17]
                         tsrc_code = 1
-                    rm_ms = row[18]
                     if rm_ms is not None and prev_b <= rm_ms <= ts_ms:
                         first_msg_ms = rm_ms
                     r_ms = row[19]
@@ -4204,10 +4308,17 @@ class HistColumnStore:
                 if thinking_ms > duration_ms:
                     thinking_ms = duration_ms
 
-            if out_t > 0 and duration_ms > 0:
+            if not is_compaction and out_t > 0 and duration_ms > 0:
                 if ttft_ms > 0 and duration_ms > ttft_ms:
                     decode_ms = duration_ms - ttft_ms
-                    if decode_ms >= 400 and out_t >= 12:
+                    is_buf_reas = (
+                        decode_ms < buf_max_dec
+                        and first_item_type == "reasoning"
+                        and reas_t > 0
+                        and reas_t * 20 >= out_t * 3
+                        and (thinking_ms <= buf_flush_ms or reas_t * 1000 > thinking_ms * buf_burst_tps)
+                    )
+                    if decode_ms >= min_dec_ms and out_t >= min_dec_tok and not is_buf_reas:
                         if out_t * 1000.0 <= max_speed * decode_ms or round(out_t / (decode_ms / 1000.0), 1) <= max_speed:
                             sk_code = 1
                         elif duration_ms >= 500 and (
@@ -4221,9 +4332,6 @@ class HistColumnStore:
                     if out_t * 1000.0 <= max_speed * duration_ms or round(out_t / (duration_ms / 1000.0), 1) <= max_speed:
                         sk_code = 3
 
-            rflags: int = row[21]
-            has_tc = bool(rflags & 1)
-            has_msg = bool(rflags & 2)
             ck_code = 1 if (has_tc and not has_msg) else (2 if has_tc else 0)
 
             raw_model = row[4] or model_name
@@ -5617,6 +5725,11 @@ def _enrich_packed_hist_rows(
     eff_cache: dict[str, str] = {}
     price_cache: dict[tuple[str, str], tuple[float, float, float, float, float] | None] = {}
     max_speed = MAX_DECODE_SPEED_TPS
+    min_dec_ms = MIN_STEADY_DECODE_MS
+    min_dec_tok = MIN_STEADY_DECODE_TOKENS
+    buf_max_dec = BUFFERED_REASONING_MAX_DECODE_MS
+    buf_flush_ms = BUFFERED_REASONING_FLUSH_MS
+    buf_burst_tps = BUFFERED_REASONING_BURST_TPS
     san_tier = _sanitize_tier
     san_eff = _sanitize_effort
     res_pm = _resolve_price_mult
@@ -5708,6 +5821,11 @@ def _enrich_packed_hist_rows(
                 effort = san_eff(raw_eff)
                 eff_cache[raw_eff] = effort
 
+        flags: int = row[21]
+        has_tc = bool(flags & 1)
+        has_msg = bool(flags & 2)
+        is_compaction = bool(flags & 4)
+
         send_ms: int | None = None
         first_item_ms: int | None = None
         first_item_type = ""
@@ -5723,14 +5841,22 @@ def _enrich_packed_hist_rows(
             if 0 < gap <= max_gap:
                 send_ms = prev_b
                 d_cand = row[20]
+                rm_ms = row[18]
                 if d_cand is not None and prev_b <= d_cand <= ts_ms:
                     done_ms = d_cand
+                if (
+                    not has_tc
+                    and not has_msg
+                    and ans_t >= 20
+                    and done_ms < ts_ms - 500
+                    and (rm_ms is None or done_ms <= rm_ms + 500)
+                ):
+                    done_ms = ts_ms
                 rf_ms = row[16]
                 if rf_ms is not None and prev_b <= rf_ms <= ts_ms:
                     first_item_ms = rf_ms
                     first_item_type = row[17]
                     timing_source = "rollout"
-                rm_ms = row[18]
                 if rm_ms is not None and prev_b <= rm_ms <= ts_ms:
                     first_msg_ms = rm_ms
                 r_ms = row[19]
@@ -5762,10 +5888,17 @@ def _enrich_packed_hist_rows(
             if thinking_ms > duration_ms:
                 thinking_ms = duration_ms
 
-        if out_t > 0 and duration_ms > 0:
+        if not is_compaction and out_t > 0 and duration_ms > 0:
             if ttft_ms > 0 and duration_ms > ttft_ms:
                 decode_ms = duration_ms - ttft_ms
-                if decode_ms >= 400 and out_t >= 12:
+                is_buf_reas = (
+                    decode_ms < buf_max_dec
+                    and first_item_type == "reasoning"
+                    and reas_t > 0
+                    and reas_t * 20 >= out_t * 3
+                    and (thinking_ms <= buf_flush_ms or reas_t * 1000 > thinking_ms * buf_burst_tps)
+                )
+                if decode_ms >= min_dec_ms and out_t >= min_dec_tok and not is_buf_reas:
                     if lazy_display:
                         if out_t * 1000.0 <= max_speed * decode_ms or round(out_t / (decode_ms / 1000.0), 1) <= max_speed:
                             speed_kind = "decode"
@@ -5802,9 +5935,6 @@ def _enrich_packed_hist_rows(
                         speed = lb_sp
                         speed_kind = "e2e_lower_bound"
 
-        flags: int = row[21]
-        has_tc = bool(flags & 1)
-        has_msg = bool(flags & 2)
         call_kind = "tool" if (has_tc and not has_msg) else ("mixed" if has_tc else "message")
         model_name = row[5] or "unknown"
         raw_model = row[4] or model_name
@@ -5932,6 +6062,11 @@ def _enrich_packed_hist_row(
     service_tier = _sanitize_tier(row[7])
     effort = _sanitize_effort(row[6])
 
+    flags: int = row[21]
+    has_tc = bool(flags & 1)
+    has_msg = bool(flags & 2)
+    is_compaction = bool(flags & 4)
+
     send_ms: int | None = None
     first_item_ms: int | None = None
     first_item_type = ""
@@ -5947,14 +6082,22 @@ def _enrich_packed_hist_row(
         if 0 < gap <= max_gap:
             send_ms = prev_b
             d_cand = row[20]
+            rm_ms = row[18]
             if d_cand is not None and prev_b <= d_cand <= ts_ms:
                 done_ms = d_cand
+            if (
+                not has_tc
+                and not has_msg
+                and ans_t >= 20
+                and done_ms < ts_ms - 500
+                and (rm_ms is None or done_ms <= rm_ms + 500)
+            ):
+                done_ms = ts_ms
             rf_ms = row[16]
             if rf_ms is not None and prev_b <= rf_ms <= ts_ms:
                 first_item_ms = rf_ms
                 first_item_type = row[17]
                 timing_source = "rollout"
-            rm_ms = row[18]
             if rm_ms is not None and prev_b <= rm_ms <= ts_ms:
                 first_msg_ms = rm_ms
             r_ms = row[19]
@@ -5986,10 +6129,20 @@ def _enrich_packed_hist_row(
         if thinking_ms > duration_ms:
             thinking_ms = duration_ms
 
-    if out_t > 0 and duration_ms > 0:
+    if not is_compaction and out_t > 0 and duration_ms > 0:
         if ttft_ms > 0 and duration_ms > ttft_ms:
             decode_ms = duration_ms - ttft_ms
-            if decode_ms >= 400 and out_t >= 12:
+            is_buf_reas = (
+                decode_ms < BUFFERED_REASONING_MAX_DECODE_MS
+                and first_item_type == "reasoning"
+                and reas_t > 0
+                and reas_t * 20 >= out_t * 3
+                and (
+                    thinking_ms <= BUFFERED_REASONING_FLUSH_MS
+                    or reas_t * 1000 > thinking_ms * BUFFERED_REASONING_BURST_TPS
+                )
+            )
+            if decode_ms >= MIN_STEADY_DECODE_MS and out_t >= MIN_STEADY_DECODE_TOKENS and not is_buf_reas:
                 cand_sp = round(out_t / (decode_ms / 1000.0), 1)
                 if cand_sp <= MAX_DECODE_SPEED_TPS:
                     speed = cand_sp
@@ -6010,9 +6163,6 @@ def _enrich_packed_hist_row(
                 speed = lb_sp
                 speed_kind = "e2e_lower_bound"
 
-    flags: int = row[21]
-    has_tc = bool(flags & 1)
-    has_msg = bool(flags & 2)
     call_kind = "tool" if (has_tc and not has_msg) else ("mixed" if has_tc else "message")
     model_name = row[5] or "unknown"
     raw_model = row[4] or model_name
@@ -6272,9 +6422,15 @@ class ZstRolloutCache:
                     continue
                 rows = _pack_raw_records(recs)
                 del recs
-            # Selective migration (v1.3.10): re-parse only older cached legacy token_count files
-            # (empty response_id) without invalidating modern token_usage_record .zst shards.
-            if shard_rev < PARSER_REV and rows and not rows[0][3]:
+            # Selective migration:
+            # - rev < 4: re-parse older legacy token_count files (empty response_id)
+            # - rev < 5: re-parse only files containing candidate server-side compaction records
+            if shard_rev < 4 and rows and not rows[0][3]:
+                continue
+            if shard_rev < 5 and rows and any(
+                (r[21] & 3) == 0 and r[16] is None and r[13] == 0 and r[12] >= 1000 and r[9] >= 50_000
+                for r in rows
+            ):
                 continue
             quotas = ent.get("quotas")
             if not isinstance(quotas, dict):
@@ -6484,7 +6640,16 @@ class ZstRolloutCache:
                                 if isinstance(recs, list) and all(_is_valid_cached_raw_record(r) for r in recs):
                                     rows = _pack_raw_records(recs)
                                 del recs
-                            if rows and shard_rev < PARSER_REV and not rows[0][3]:
+                            if rows and (
+                                (shard_rev < 4 and not rows[0][3])
+                                or (
+                                    shard_rev < 5
+                                    and any(
+                                        (r[21] & 3) == 0 and r[16] is None and r[13] == 0 and r[12] >= 1000 and r[9] >= 50_000
+                                        for r in rows
+                                    )
+                                )
+                            ):
                                 rows = None
                             from_disk = True
                         elif shard_status != "transient":
@@ -9905,7 +10070,15 @@ class CodexUsageStore:
                             continue
                         if not all(_is_valid_cached_raw_record(r) for r in recs):
                             continue
-                        if cache_rev < PARSER_REV and recs and not recs[0].get("response_id"):
+                        if cache_rev < 4 and recs and not recs[0].get("response_id"):
+                            continue
+                        if cache_rev < 5 and recs and any(
+                            not r.get("has_tool_call")
+                            and not r.get("has_message")
+                            and r.get("rollout_first_item_ms") is None
+                            and _safe_int(r.get("output"), 0) >= 200
+                            for r in recs
+                        ):
                             continue
                         quotas = ent.get("quotas")
                         if not isinstance(quotas, dict):
