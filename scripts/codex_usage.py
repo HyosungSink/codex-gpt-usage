@@ -7668,17 +7668,153 @@ def _model_matches_codex_limit_id(model: str, limit_id: str) -> bool:
     return True
 
 
-def _codex_pool_label(limit_id: str, plan_type: str) -> str:
+def _codex_limit_display_name(limit_id: str) -> str:
     lid = (limit_id or "codex").strip()
     lid_low = lid.lower()
     if lid_low == "codex":
-        base = "Codex"
-    elif "bengalfox" in lid_low or "spark" in lid_low:
-        base = "Codex Spark"
-    else:
-        base = lid
+        return "Codex"
+    if "bengalfox" in lid_low or "spark" in lid_low:
+        return "Codex Spark"
+    return lid
+
+
+def _codex_pool_label(limit_id: str, plan_type: str) -> str:
+    base = _codex_limit_display_name(limit_id)
     plan = (plan_type or "").strip()
     return f"{base} · {plan}" if plan else base
+
+
+def _resolve_codex_unknown_plans(
+    quota_events: list[tuple[Any, ...]],
+    end_ms_excl: int | None = None,
+) -> list[str]:
+    """Backfill missing/unknown plan_type on legacy Codex rate_limits events using strict, non-guessing signals.
+
+    Tier 1: Exact same (limit_id, resets_at +-60s) window already carries a known plan_type.
+    Tier 2: Unambiguous single known plan_type on the same (limit_id, source, day), (source, day), or day.
+    Tier 3: Strictly bracketed within +-48h by the exact same known plan_type on both sides.
+    """
+    n = len(quota_events)
+    resolved = [""] * n
+    # Index known plans
+    known_by_rst: dict[tuple[str, int], dict[str, int]] = {}
+    known_by_lid_src_day: dict[tuple[str, str, int], set[str]] = {}
+    known_by_src_day: dict[tuple[str, int], set[str]] = {}
+    known_by_day: dict[int, set[str]] = {}
+    known_ts_by_lid: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    known_ts_all: list[tuple[int, str]] = []
+    has_unknown = False
+
+    def _bump_rst(lid_k: str, rst_s: int, plan_k: str) -> None:
+        b0 = rst_s // 60
+        for b in (b0 - 1, b0, b0 + 1):
+            key = (lid_k, b)
+            cnt = known_by_rst.get(key)
+            if cnt is None:
+                known_by_rst[key] = {plan_k: 1}
+            else:
+                cnt[plan_k] = cnt.get(plan_k, 0) + 1
+
+    for i, ev in enumerate(quota_events):
+        ts_ms, lid, plan, _pu, _pw, p_rst, _su, _sw, s_rst, _cb, sid = ev
+        if end_ms_excl is not None and ts_ms >= end_ms_excl:
+            continue
+        p_clean = (plan or "").strip().lower()
+        if p_clean and p_clean != "unknown":
+            resolved[i] = p_clean
+            day_i = int(ts_ms // 86_400_000)
+            if p_rst > 0:
+                _bump_rst(lid, int(p_rst), p_clean)
+            if s_rst > 0:
+                _bump_rst(lid, int(s_rst), p_clean)
+            known_by_lid_src_day.setdefault((lid, sid, day_i), set()).add(p_clean)
+            known_by_src_day.setdefault((sid, day_i), set()).add(p_clean)
+            known_by_day.setdefault(day_i, set()).add(p_clean)
+            known_ts_by_lid[lid].append((ts_ms, p_clean))
+            known_ts_all.append((ts_ms, p_clean))
+        else:
+            has_unknown = True
+
+    if not has_unknown or not known_ts_all:
+        return [p or "unknown" for p in resolved]
+
+    for lid_k in known_ts_by_lid:
+        known_ts_by_lid[lid_k].sort(key=operator.itemgetter(0))
+    known_ts_all.sort(key=operator.itemgetter(0))
+    known_ts_lid_keys = {k: [x[0] for x in v] for k, v in known_ts_by_lid.items()}
+    known_ts_all_keys = [x[0] for x in known_ts_all]
+    BRACKET_MAX_MS = 48 * 3600 * 1000
+
+    def _single_plan(cands: set[str] | None, *, is_spark: bool) -> str:
+        if not cands:
+            return ""
+        eff = {p for p in cands if not (is_spark and p == "free")}
+        return next(iter(eff)) if len(eff) == 1 else ""
+
+    def _bracket_plan(ts_ms: int, arr: list[tuple[int, str]], keys: list[int], *, is_spark: bool) -> str:
+        if not arr:
+            return ""
+        pos = bisect.bisect_left(keys, ts_ms)
+        # Find nearest valid known plan before and after within +-48h
+        prev_p = ""
+        j = pos - 1
+        while j >= 0 and (ts_ms - keys[j]) <= BRACKET_MAX_MS:
+            cand_p = arr[j][1]
+            if not (is_spark and cand_p == "free"):
+                prev_p = cand_p
+                break
+            j -= 1
+        if not prev_p:
+            return ""
+        next_p = ""
+        k = pos
+        n_arr = len(arr)
+        while k < n_arr and (keys[k] - ts_ms) <= BRACKET_MAX_MS:
+            cand_p = arr[k][1]
+            if not (is_spark and cand_p == "free"):
+                next_p = cand_p
+                break
+            k += 1
+        return prev_p if next_p == prev_p else ""
+
+    for i, ev in enumerate(quota_events):
+        if resolved[i]:
+            continue
+        ts_ms, lid, _plan, _pu, _pw, p_rst, _su, _sw, s_rst, _cb, sid = ev
+        if end_ms_excl is not None and ts_ms >= end_ms_excl:
+            continue
+        lid_low = (lid or "").lower()
+        is_spark = ("bengalfox" in lid_low) or ("spark" in lid_low)
+        # Tier 1: exact (limit_id, resets_at +-60s) window match
+        matched = ""
+        for rst_s in (s_rst, p_rst):
+            if rst_s > 0:
+                cnt = known_by_rst.get((lid, int(rst_s) // 60))
+                if cnt:
+                    matched = max(cnt.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                    break
+        if matched:
+            resolved[i] = matched
+            continue
+        # Tier 2: unambiguous same (lid, sid, day) -> (sid, day) -> day
+        day_i = int(ts_ms // 86_400_000)
+        matched = (
+            _single_plan(known_by_lid_src_day.get((lid, sid, day_i)), is_spark=is_spark)
+            or _single_plan(known_by_src_day.get((sid, day_i)), is_spark=is_spark)
+            or _single_plan(known_by_day.get(day_i), is_spark=is_spark)
+        )
+        if matched:
+            resolved[i] = matched
+            continue
+        # Tier 3: strictly bracketed within +-48h by identical known plan on both sides
+        lid_arr = known_ts_by_lid.get(lid)
+        if lid_arr:
+            matched = _bracket_plan(ts_ms, lid_arr, known_ts_lid_keys[lid], is_spark=is_spark)
+        if not matched:
+            matched = _bracket_plan(ts_ms, known_ts_all, known_ts_all_keys, is_spark=is_spark)
+        resolved[i] = matched or "unknown"
+
+    return [p or "unknown" for p in resolved]
 
 
 def _downsample_recon_points(pts: list[list[Any]], max_points: int = 400) -> list[list[Any]]:
@@ -7759,7 +7895,17 @@ def build_codex_reconciliation(
         if lid == "__all__":
             recs = records_compact
         else:
-            recs = [r for r in records_compact if _model_matches_codex_limit_id(r[4], lid)]
+            model_ok: dict[str, bool] = {}
+            recs = []
+            r_append = recs.append
+            for r in records_compact:
+                m_str = r[4]
+                ok = model_ok.get(m_str)
+                if ok is None:
+                    ok = _model_matches_codex_limit_id(m_str, lid)
+                    model_ok[m_str] = ok
+                if ok:
+                    r_append(r)
         n = len(recs)
         ts_arr = [r[0] for r in recs]
         p_cost = [0.0] * (n + 1)
@@ -7838,17 +7984,25 @@ def build_codex_reconciliation(
 
     # 1. Partition raw quota transitions into window series and credits timeline
     # Event tuple: (ts_ms, lid, plan, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal, sid)
+    resolved_plans = _resolve_codex_unknown_plans(quota_events, end_ms_excl=end_ms_excl)
     by_series_raw: dict[tuple[str, str, str], list[tuple[int, float, int, int, float | None, str]]] = defaultdict(list)
     credit_raw: list[tuple[int, float, str, str, str]] = []
 
-    for ev in quota_events:
-        ts_ms, lid, plan, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal, sid = ev
+    for idx_ev, ev in enumerate(quota_events):
+        ts_ms, lid, _plan, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal, sid = ev
         if end_ms_excl is not None and ts_ms >= end_ms_excl:
             continue
-        plan_eff = plan or "unknown"
+        plan_eff = resolved_plans[idx_ev] or "unknown"
         for used_v, win_m, rst_s in ((p_used, p_win, p_rst), (s_used, s_win, s_rst)):
             if used_v is not None and 0.0 <= used_v <= 100.0 and win_m > 0:
-                w_key = "weekly" if win_m >= 10000 else ("5h" if 240 <= win_m <= 360 else f"{win_m}m")
+                if win_m >= 40000:
+                    w_key = "30d"
+                elif win_m >= 10000:
+                    w_key = "weekly"
+                elif 240 <= win_m <= 360:
+                    w_key = "5h"
+                else:
+                    w_key = f"{win_m}m"
                 by_series_raw[(lid, plan_eff, w_key)].append((ts_ms, float(used_v), int(rst_s), int(win_m), cred_bal, sid))
         if cred_bal is not None:
             credit_raw.append((ts_ms, float(cred_bal), plan_eff, lid, sid))
@@ -8197,7 +8351,6 @@ def build_codex_reconciliation(
                     status = "matched"
                 lo_e = bisect.bisect_right(ts_arr, acc["t0"])
                 hi_e = bisect.bisect_right(ts_arr, acc["t1"])
-                mods, srcs = _summarize_slice(recs, lo_e, hi_e)
                 episodes.append({
                     "kind": "drop",
                     "win_id": win_id,
@@ -8215,8 +8368,9 @@ def build_codex_reconciliation(
                     "cost_per_pct": cpp,
                     "implied_full": imp_full,
                     "status": status,
-                    "models": mods,
-                    "sources": srcs,
+                    "_slice": (lo_e, hi_e),
+                    "models": [],
+                    "sources": [],
                     "sub_intervals": acc["subs"],
                 })
 
@@ -8393,9 +8547,14 @@ def build_codex_reconciliation(
         p25_cpp = round(_percentile(ep_clean_cpp, 0.25), 4) if len(ep_clean_cpp) >= 2 else None
         p75_cpp = round(_percentile(ep_clean_cpp, 0.75), 4) if len(ep_clean_cpp) >= 2 else None
 
-        # Bound sub_intervals on older episodes for compact payload
+        # Bound sub_intervals on older episodes and summarize models/sources ONLY for retained <=200 episodes
         eps_rev = list(reversed(episodes[-200:]))
         for ei, ep_obj in enumerate(eps_rev):
+            sl = ep_obj.pop("_slice", None)
+            if sl is not None:
+                mods, srcs = _summarize_slice(recs, sl[0], sl[1])
+                ep_obj["models"] = mods
+                ep_obj["sources"] = srcs
             subs = ep_obj.get("sub_intervals")
             if isinstance(subs, list):
                 cap = 25 if ei < 20 else 10
@@ -8415,6 +8574,7 @@ def build_codex_reconciliation(
             "pool_key": pool_key,
             "pool_label": _codex_pool_label(lid, plan_eff),
             "limit_id": lid,
+            "limit_label": _codex_limit_display_name(lid),
             "plan_type": plan_eff,
             "window": w_key,
             "snapshot_count": in_range_snap_count,
@@ -8423,6 +8583,7 @@ def build_codex_reconciliation(
             "current_rem_pct": last_rem_pct,
             "current_resets_at": last_resets_at,
             "current_reset_time": reset_iso,
+            "first_ts_ms": int(step_points[0][0]) if step_points else last_ts_ms,
             "last_ts_ms": last_ts_ms,
             "total_drop_pct": round(tot_drop_pct, 2),
             "matched_drop_pct": round(matched_drop_pct, 2),
@@ -8446,19 +8607,36 @@ def build_codex_reconciliation(
             "episodes": eps_rev,
         })
 
-    # Sort series: most recently active pool first (primary codex before spark on tie), weekly before 5h
+    # Drop isolated 1-snapshot noise pools (e.g. experimental 1-point limit_id with 0 episodes/drops)
+    # whenever at least one substantive series exists.
+    non_noise = [
+        s for s in series_out
+        if not (s["snapshot_count"] <= 1 and len(s["episodes"]) == 0 and s["total_drop_pct"] <= 0.0)
+    ]
+    if non_noise:
+        series_out = non_noise
+
+    # Sort series: most recently active pool first (primary codex before spark on tie), weekly before 5h before 30d
     pool_latest: dict[str, int] = {}
+    pool_earliest: dict[str, int] = {}
+    pool_snaps: dict[str, int] = {}
     for s in series_out:
         pk = s["pool_key"]
         if s["last_ts_ms"] > pool_latest.get(pk, 0):
             pool_latest[pk] = s["last_ts_ms"]
+        f_ts = int(s.get("first_ts_ms") or s["last_ts_ms"] or 0)
+        if f_ts > 0 and (pk not in pool_earliest or f_ts < pool_earliest[pk]):
+            pool_earliest[pk] = f_ts
+        pool_snaps[pk] = pool_snaps.get(pk, 0) + int(s.get("snapshot_count") or 0)
 
     def _win_rank(w: str) -> int:
         if w == "weekly":
             return 0
         if w == "5h":
             return 1
-        return 2
+        if w == "30d":
+            return 2
+        return 3
 
     series_out.sort(
         key=lambda s: (
@@ -8481,9 +8659,12 @@ def build_codex_reconciliation(
             "key": pk,
             "label": s["pool_label"],
             "limit_id": s["limit_id"],
+            "limit_label": s["limit_label"],
             "plan_type": s["plan_type"],
             "windows": p_wins,
+            "first_ts_ms": pool_earliest.get(pk, 0),
             "last_ts_ms": pool_latest.get(pk, 0),
+            "snapshot_count": pool_snaps.get(pk, 0),
             "has_unaccounted": any(x["unaccounted_episodes"] > 0 for x in series_out if x["pool_key"] == pk),
         })
 

@@ -4238,7 +4238,7 @@ domReadyCb();
 await new Promise((r) => setTimeout(r, 60));
 while (rafQueue.length) { const fn = rafQueue.shift(); fn(); }
 assert.ok(appEl.innerHTML.includes("reconcile-page"), "Reconcile tab must render");
-assert.ok(appEl.innerHTML.includes("Codex · prolite"), "Pool selector must render Codex · prolite");
+assert.ok(appEl.innerHTML.includes('data-recon-limit="codex"') && appEl.innerHTML.includes("prolite"), "Dual pool+plan selector must render Codex and prolite");
 assert.ok(appEl.innerHTML.includes("reconcile-chart-stage"), "Stacked chart stage must render");
 assert.ok(appEl.innerHTML.includes("reconcile-brush-stage"), "Curtain brush stage must render");
 assert.ok(typeof overCan.onpointermove === "function", "Chart hover handler must attach");
@@ -4266,6 +4266,70 @@ console.log("CODEX_V160_RECON_ALL_OK");
                 self.assertIn("CODEX_V160_RECON_ALL_OK", res_js.stdout)
             finally:
                 self._restore_env(old_env)
+
+    def test_v162_reconcile_noise_filter_unknown_merge_and_dual_selector(self) -> None:
+        """Regression for v1.6.2: noise-pool filter, 3-tier unknown plan merge, 30d window, and dual pool+plan UI."""
+        base_ms = 1_795_000_000_000
+        rst_prolite = (base_ms // 1000) + 5 * 86400
+        rst_pro = (base_ms // 1000) - 20 * 86400
+        legacy_ms = base_ms - 180 * 86400_000  # 180d earlier -> no nearby known plan -> stays unknown
+
+        quota_events = [
+            # Legacy unattributable unknown (180 days before any known plan) -> must honestly stay unknown
+            (legacy_ms, "codex", "", 10.0, 10080, (legacy_ms // 1000) + 500000, None, 0, 0, None, "primary"),
+            (legacy_ms + 600_000, "codex", "", 15.0, 10080, (legacy_ms // 1000) + 500000, None, 0, 0, None, "primary"),
+            # Historical pro window + Tier 2 same-day unknown Spark event -> Spark unknown merges into pro
+            (base_ms - 25 * 86400_000, "codex", "pro", 10.0, 10080, rst_pro, None, 0, 0, None, "primary"),
+            (base_ms - 25 * 86400_000 + 300_000, "codex", "pro", 16.0, 10080, rst_pro, None, 0, 0, None, "primary"),
+            (base_ms - 25 * 86400_000 + 600_000, "codex_bengalfox", "", 5.0, 10080, rst_pro + 100, None, 0, 0, None, "primary"),
+            (base_ms - 25 * 86400_000 + 900_000, "codex_bengalfox", "", 12.0, 10080, rst_pro + 100, None, 0, 0, None, "primary"),
+            # Isolated 1-snapshot experimental noise pool (0 drops, 0 episodes) -> must be filtered out!
+            (base_ms - 10 * 86400_000, "base_model_inference", "pro", 0.0, 10080, rst_pro + 9000, None, 0, 0, None, "primary"),
+            # Free 30-day window (43200m) -> must classify as "30d", NOT "weekly"
+            (base_ms - 8 * 86400_000, "codex", "free", 10.0, 43200, (base_ms // 1000) + 2_000_000, None, 0, 0, None, "primary"),
+            (base_ms - 8 * 86400_000 + 600_000, "codex", "free", 20.0, 43200, (base_ms // 1000) + 2_000_000, None, 0, 0, None, "primary"),
+            # Current prolite window: Tier 1 exact resets_at unknown + Tier 3 +-48h bracketed unknown -> both merge into prolite!
+            (base_ms - 24 * 3600_000, "codex", "prolite", 10.0, 10080, rst_prolite, None, 0, 0, None, "primary"),
+            (base_ms - 24 * 3600_000 + 300_000, "codex", "", 16.0, 10080, rst_prolite + 5, None, 0, 0, None, "primary"),  # Tier 1 exact rst
+            (base_ms - 12 * 3600_000, "codex", "", 22.0, 10080, rst_prolite + 9000, None, 0, 0, None, "primary"),  # Tier 3 bracketed +-48h
+            (base_ms, "codex", "prolite", 28.0, 10080, rst_prolite + 9000, None, 0, 0, None, "primary"),
+        ]
+        records_compact = [
+            (base_ms - 24 * 3600_000 + 150_000, 12.0, 200_000, 1000, "gpt-6.3-astra", "primary", False),
+            (base_ms - 12 * 3600_000 - 60_000, 12.0, 200_000, 1000, "gpt-6.3-astra", "primary", False),
+            (base_ms - 60_000, 12.0, 200_000, 1000, "gpt-6.3-astra", "primary", False),
+        ]
+        recon = module.build_codex_reconciliation(
+            quota_events=quota_events,
+            records_compact=records_compact,
+            source_labels={"primary": "本机"},
+            cutoff_ms=None,
+            end_ms_excl=None,
+            now_ms=base_ms + 60_000,
+        )
+        pool_keys = [p["key"] for p in recon["pools"]]
+        # 1) Noise pool filtered out
+        self.assertNotIn("base_model_inference:pro", pool_keys)
+        # 2) Spark unknown merged cleanly into pro (zero codex_bengalfox:unknown)
+        self.assertIn("codex_bengalfox:pro", pool_keys)
+        self.assertNotIn("codex_bengalfox:unknown", pool_keys)
+        # 3) Most recent active plan (prolite) is first; Tier 1 + Tier 3 unknown merged into prolite (4 snapshots)
+        self.assertEqual(pool_keys[0], "codex:prolite")
+        prolite_s = next(s for s in recon["series"] if s["key"] == "codex:prolite:weekly")
+        self.assertEqual(prolite_s["snapshot_count"], 4)
+        # 4) Legacy 180d-old unknown stays honestly separated as unknown
+        self.assertIn("codex:unknown", pool_keys)
+        # 5) 43200m free window labeled "30d"
+        free_s = next(s for s in recon["series"] if s["pool_key"] == "codex:free")
+        self.assertEqual(free_s["window"], "30d")
+
+        # 6) Verify UI dual pool+plan selector markup (limit pills + compact plan <select>) and flicker-free cache wiring
+        ui_src = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("data-recon-limit=", ui_src)
+        self.assertIn("data-recon-plan", ui_src)
+        self.assertIn("recon-plan-select", ui_src)
+        self.assertIn("reconcileCache", ui_src)
+        self.assertNotIn("正在只读回溯本地 Codex 额度变化记录", ui_src)
 
 
 if __name__ == "__main__":

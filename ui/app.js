@@ -306,15 +306,19 @@
       reconcile: {
         title: "额度对账",
         badgeReadonly: "纯只读历史轨迹 · 零修改 .codex",
-        badgeIndexing: (done, tot) => `后台索引历史额度 ${done}/${tot}`,
-        loading: "正在只读回溯本地 Codex 额度变化记录…",
+        badgeIndexing: (done, tot) => `后台回溯历史额度 ${done}/${tot}`,
+        badgeUpdating: "正在计算区间对账…",
+        loading: "正在加载本地 Codex 额度对账…",
+        limitAria: "选择配额池",
+        planAria: "选择订阅档位",
         poolAria: "选择配额池与订阅档位",
         winAria: "选择额度窗口或账本",
-        winLabel: (w) => w === "weekly" ? "周窗口" : w === "5h" ? "5h 窗口" : w === "credits" ? "Credits 扣费" : w,
+        unknownPlan: "未知档位",
+        winLabel: (w) => w === "weekly" ? "周窗口" : w === "5h" ? "5h 窗口" : w === "30d" ? "30 天窗口" : w === "credits" ? "Credits 扣费" : w,
         subTabChart: "趋势曲线",
         subTabTable: "扣费区间明细",
         subnavNote: "拖动底部滑块可像拉窗帘一样精确缩放任意区间并实时重算",
-        kpiImpliedFull: (w) => w === "weekly" ? "反推等价周额度" : w === "5h" ? "反推等价 5h 额度" : "反推等价满额",
+        kpiImpliedFull: (w) => w === "weekly" ? "反推等价周额度" : w === "5h" ? "反推等价 5h 额度" : w === "30d" ? "反推等价 30 天额度" : "反推等价满额",
         kpiImpliedSub: (med, p25, p75) => {
           const parts = [];
           if (med) parts.push(`中位数 ${med}`);
@@ -341,11 +345,11 @@
         kpiCredSpentSub: (cnt) => `${cnt} 次余额扣费记录`,
         kpiCredBal: "最新 Credits 余额",
         kpiCredBalSub: (usd) => usd ? `按实测单价估值约 ${usd}` : "本地会话快照余额",
-        chartTitleQuota: (w) => w === "weekly" ? "剩余周额度 (%) 与反推等价周额度趋势" : w === "5h" ? "剩余 5h 额度 (%) 与反推等价 5h 额度趋势" : "剩余额度 (%) 与反推总额度趋势",
+        chartTitleQuota: (w) => w === "weekly" ? "剩余周额度 (%) 与反推等价周额度趋势" : w === "5h" ? "剩余 5h 额度 (%) 与反推等价 5h 额度趋势" : w === "30d" ? "剩余 30 天额度 (%) 与反推等价 30 天额度趋势" : "剩余额度 (%) 与反推总额度趋势",
         chartTitleCredits: "Credits 余额与实测单价 ($/Credit) 趋势",
         legOfficial: "官方剩余额度 %",
         legEstRem: "费用折算剩余 %",
-        legImplied: (w) => w === "weekly" ? "累计反推周额度" : w === "5h" ? "累计反推 5h 额度" : "累计反推满额",
+        legImplied: (w) => w === "weekly" ? "累计反推周额度" : w === "5h" ? "累计反推 5h 额度" : w === "30d" ? "累计反推 30 天额度" : "累计反推满额",
         legSeg: "单段反推",
         legUnacc: "未归因扣费",
         legCredBal: "Credits 余额",
@@ -354,7 +358,7 @@
         zoomReset: "重置范围",
         brushHint: "左右拖动窗帘把手或中间选区以精确缩放时间区间（双击重置）",
         panelTopQuota: "剩余额度 (%)",
-        panelBotQuota: (w) => w === "weekly" ? "反推等价周额度 ($)" : w === "5h" ? "反推等价 5h 额度 ($)" : "反推总额度 ($)",
+        panelBotQuota: (w) => w === "weekly" ? "反推等价周额度 ($)" : w === "5h" ? "反推等价 5h 额度 ($)" : w === "30d" ? "反推等价 30 天额度 ($)" : "反推总额度 ($)",
         panelTopCred: "Credits 余额",
         panelBotCred: "实测单价 ($/Credit)",
         resetLabel: "重置",
@@ -706,14 +710,18 @@
         title: "Quota Reconcile",
         badgeReadonly: "Read-Only History · Zero Writes to .codex",
         badgeIndexing: (done, tot) => `Indexing quota history ${done}/${tot}`,
-        loading: "Scanning local Codex quota history (read-only)…",
+        badgeUpdating: "Updating range…",
+        loading: "Loading local Codex quota reconciliation…",
+        limitAria: "Select quota pool",
+        planAria: "Select subscription plan",
         poolAria: "Select quota pool and subscription plan",
         winAria: "Select quota window or ledger",
-        winLabel: (w) => w === "weekly" ? "Weekly" : w === "5h" ? "5h Window" : w === "credits" ? "Credits" : w,
+        unknownPlan: "Unknown",
+        winLabel: (w) => w === "weekly" ? "Weekly" : w === "5h" ? "5h Window" : w === "30d" ? "30d Window" : w === "credits" ? "Credits" : w,
         subTabChart: "Trend Curves",
         subTabTable: "Intervals",
         subnavNote: "Drag the bottom curtain handles to zoom any range and recompute live",
-        kpiImpliedFull: (w) => w === "weekly" ? "Implied Weekly Quota" : w === "5h" ? "Implied 5h Quota" : "Implied Full Quota",
+        kpiImpliedFull: (w) => w === "weekly" ? "Implied Weekly Quota" : w === "5h" ? "Implied 5h Quota" : w === "30d" ? "Implied 30d Quota" : "Implied Full Quota",
         kpiImpliedSub: (med, p25, p75) => {
           const parts = [];
           if (med) parts.push(`Med ${med}`);
@@ -740,11 +748,11 @@
         kpiCredSpentSub: (cnt) => `${cnt} deduction events`,
         kpiCredBal: "Latest Credits Balance",
         kpiCredBalSub: (usd) => usd ? `Est. value ~${usd}` : "From latest local snapshot",
-        chartTitleQuota: (w) => w === "weekly" ? "Remaining Weekly Quota (%) & Implied Full Weekly Quota" : w === "5h" ? "Remaining 5h Quota (%) & Implied Full 5h Quota" : "Remaining Quota (%) & Implied Full Quota",
+        chartTitleQuota: (w) => w === "weekly" ? "Remaining Weekly Quota (%) & Implied Full Weekly Quota" : w === "5h" ? "Remaining 5h Quota (%) & Implied Full 5h Quota" : w === "30d" ? "Remaining 30d Quota (%) & Implied Full 30d Quota" : "Remaining Quota (%) & Implied Full Quota",
         chartTitleCredits: "Credits Balance & Implied $/Credit Trend",
         legOfficial: "Official Remaining %",
         legEstRem: "Cost-Implied Remaining %",
-        legImplied: (w) => w === "weekly" ? "Cum. Implied Weekly" : w === "5h" ? "Cum. Implied 5h" : "Cum. Implied Full",
+        legImplied: (w) => w === "weekly" ? "Cum. Implied Weekly" : w === "5h" ? "Cum. Implied 5h" : w === "30d" ? "Cum. Implied 30d" : "Cum. Implied Full",
         legSeg: "Segment Implied",
         legUnacc: "Unaccounted Drop",
         legCredBal: "Credits Balance",
@@ -753,7 +761,7 @@
         zoomReset: "Reset zoom",
         brushHint: "Drag curtain handles or selection band to zoom (double-click to reset)",
         panelTopQuota: "Remaining (%)",
-        panelBotQuota: (w) => w === "weekly" ? "Implied Weekly ($)" : w === "5h" ? "Implied 5h ($)" : "Implied Full ($)",
+        panelBotQuota: (w) => w === "weekly" ? "Implied Weekly ($)" : w === "5h" ? "Implied 5h ($)" : w === "30d" ? "Implied 30d ($)" : "Implied Full ($)",
         panelTopCred: "Credits Balance",
         panelBotCred: "Implied $/Credit",
         resetLabel: "Reset",
@@ -1310,6 +1318,9 @@
     let activeReconcileCtrl = null;
     let reconcileSilentInFlight = false;
     let reconBrushDragging = false;
+    const reconcileCache = new Map();
+    const RECONCILE_CACHE_TTL_MS = 15000;
+    const RECONCILE_CACHE_MAX = 8;
     let lastReconcileFp = "";
     let activeFetchCtrl = null;
     let inFlightKind = ""; // "period" | "settings" | "filter" | "silent" | ""
@@ -2107,6 +2118,36 @@
       const seq = ++reconcileFetchSeq;
       const reqKey = currentReconcileReqKey();
       let abortCtrl = null;
+      if (fresh) {
+        reconcileCache.clear();
+      }
+      if (!fresh && !silent && reconcileCache.has(reqKey)) {
+        const cached = reconcileCache.get(reqKey);
+        if (cached && cached.data) {
+          const keyChanged = state.reconcileKey !== reqKey;
+          state.reconcileData = cached.data;
+          state.reconcileKey = reqKey;
+          lastReconcileFp = computeReconcileFingerprint(cached.data);
+          state.reconcileLoading = false;
+          state.reconcileError = null;
+          if (keyChanged) {
+            state.reconZoom = null;
+            state.reconExpandedEp = null;
+          }
+          if (state.activeTab === "reconcile") {
+            deferredSilentRender = false;
+            renderPreservingFocusAndScroll({ keepScroll });
+          }
+          const ageMs = Date.now() - Number(cached.ts || 0);
+          const stillIndexing = Boolean(cached.data?.timeline_status?.indexing && Number(cached.data?.timeline_status?.pending_files || 0) > 0);
+          if (ageMs < RECONCILE_CACHE_TTL_MS && !stillIndexing) {
+            scheduleAutoRefresh();
+            return;
+          }
+          // Silently revalidate stale cache entry without wiping UI
+          silent = true;
+        }
+      }
       if (silent) {
         reconcileSilentInFlight = true;
       } else {
@@ -2173,6 +2214,13 @@
         const nextFp = computeReconcileFingerprint(payload);
         const unchanged = silent && !deferredSilentRender && !state.reconcileError && Boolean(state.reconcileData) && nextFp === lastReconcileFp;
         const keyChanged = state.reconcileKey !== reqKey;
+        if (reconcileCache.has(reqKey)) reconcileCache.delete(reqKey);
+        reconcileCache.set(reqKey, { data: payload, ts: Date.now() });
+        while (reconcileCache.size > RECONCILE_CACHE_MAX) {
+          const oldest = reconcileCache.keys().next().value;
+          if (oldest === undefined) break;
+          reconcileCache.delete(oldest);
+        }
         state.reconcileData = payload;
         state.reconcileKey = reqKey;
         lastReconcileFp = nextFp;
@@ -2374,6 +2422,7 @@
         const canRenderNow = !isEditableFocused() && !searchComposing && !pointerDownInMount;
         let triggeredReload = false;
         if (batchNeedsReload) {
+          reconcileCache.clear();
           state.reconcileKey = "";
           state.reconcileData = null;
           lastReconcileFp = "";
@@ -4221,11 +4270,53 @@
       return `$${Number(v).toFixed(4)}`;
     }
 
+    function fmtReconDayShort(ms) {
+      const d = new Date(Number(ms) || 0);
+      if (Number.isNaN(d.getTime())) return "";
+      const p2 = (x) => String(x).padStart(2, "0");
+      return `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+    }
+
+    function fmtReconPlanName(planType, tr) {
+      const p = String(planType || "").trim();
+      if (!p || p === "unknown") return tr?.reconcile?.unknownPlan || "Unknown";
+      return p;
+    }
+
+    function fmtReconPlanOption(pool, tr) {
+      const name = fmtReconPlanName(pool.plan_type, tr);
+      const d0 = pool.first_ts_ms ? fmtReconDayShort(pool.first_ts_ms) : "";
+      const d1 = pool.last_ts_ms ? fmtReconDayShort(pool.last_ts_ms) : "";
+      const range = d0 && d1 ? (d0 === d1 ? d1 : `${d0}~${d1}`) : (d1 || d0);
+      return range ? `${name} · ${range}` : name;
+    }
+
     function resolveActiveReconcileSelection(recon) {
       const pools = Array.isArray(recon?.pools) ? recon.pools : [];
       const series = Array.isArray(recon?.series) ? recon.series : [];
       const credits = recon?.credits_ledger || null;
       const hasCredits = Boolean(credits && (Number(credits.total_credits_spent) > 0 || (credits.episodes || []).length > 0));
+
+      // Group pools by limit_id (e.g. Codex / Codex Spark), preserving recency order
+      const limitGroupMap = new Map();
+      const limitGroups = [];
+      for (const p of pools) {
+        const lid = String(p.limit_id || "codex");
+        let grp = limitGroupMap.get(lid);
+        if (!grp) {
+          const fallbackLabel = lid === "codex" ? "Codex" : (/bengalfox|spark/i.test(lid) ? "Codex Spark" : lid);
+          grp = {
+            limit_id: lid,
+            label: String(p.limit_label || fallbackLabel),
+            plans: [],
+            has_unaccounted: false,
+          };
+          limitGroupMap.set(lid, grp);
+          limitGroups.push(grp);
+        }
+        grp.plans.push(p);
+        if (p.has_unaccounted) grp.has_unaccounted = true;
+      }
 
       let selPool = pools.find((p) => p.key === state.reconPoolKey) || pools[0] || null;
       if (selPool) state.reconPoolKey = selPool.key;
@@ -4246,7 +4337,10 @@
         selPool = pools.find((p) => p.key === activeSeries.pool_key) || selPool;
         selWin = activeSeries.window;
       }
-      return { pools, selPool, availWindows, selWin, activeSeries, credits, hasCredits };
+      const selLimitGroup = selPool
+        ? (limitGroupMap.get(String(selPool.limit_id || "codex")) || limitGroups[0] || null)
+        : (limitGroups[0] || null);
+      return { pools, limitGroups, selLimitGroup, selPool, availWindows, selWin, activeSeries, credits, hasCredits };
     }
 
     function computeReconRangeStats(activeSeries, credits, selWin, zoom) {
@@ -4441,24 +4535,43 @@
       if (state.reconcileError && !recon) {
         return `<section class="reconcile-page"><div class="error-banner" role="alert"><span>${esc(state.reconcileError)}</span><button class="more-btn" data-action="refresh" type="button">${esc(tr.retry)}</button></div></section>`;
       }
-      if (!recon || (state.reconcileLoading && state.reconcileKey !== currentReconcileReqKey())) {
+      if (!recon) {
         return `<section class="reconcile-page" role="status" aria-live="polite"><div class="card recon-top-card"><div class="recon-empty"><div class="recon-empty-title">${esc(r.loading)}</div></div></div><div class="skel" style="height:360px"></div></section>`;
       }
 
+      const isUpdatingRange = Boolean(state.reconcileLoading && state.reconcileKey !== currentReconcileReqKey());
       const ts = recon.timeline_status || {};
       const isIndexing = Boolean(ts.indexing && Number(ts.pending_files || 0) > 0);
-      const pillHtml = isIndexing
-        ? `<span class="recon-pill warn">${esc(r.badgeIndexing(ts.indexed_files || 0, ts.total_files || 0))}</span>`
-        : `<span class="recon-pill">${esc(r.badgeReadonly)}</span>`;
+      const pillHtml = isUpdatingRange
+        ? `<span class="recon-pill loading">${esc(r.badgeUpdating)}</span>`
+        : isIndexing
+          ? `<span class="recon-pill warn">${esc(r.badgeIndexing(ts.indexed_files || 0, ts.total_files || 0))}</span>`
+          : `<span class="recon-pill">${esc(r.badgeReadonly)}</span>`;
 
-      const { pools, selPool, availWindows, selWin, activeSeries, credits, hasCredits } = resolveActiveReconcileSelection(recon);
+      const { pools, limitGroups, selLimitGroup, selPool, availWindows, selWin, activeSeries, credits, hasCredits } = resolveActiveReconcileSelection(recon);
       const isCredits = selWin === "credits";
 
-      const poolBtns = pools.map((p) => {
-        const active = !isCredits && selPool && p.key === selPool.key;
-        const dot = p.has_unaccounted ? `<span class="recon-unacc-dot" aria-hidden="true"></span>` : "";
-        return `<button class="seg-btn${active ? " active" : ""}" data-recon-pool="${esc(p.key)}" aria-pressed="${active ? "true" : "false"}" type="button">${esc(p.label)}${dot}</button>`;
+      const limitBtns = limitGroups.map((g) => {
+        const active = !isCredits && selLimitGroup && g.limit_id === selLimitGroup.limit_id;
+        const primaryPlan = (active && selPool) ? selPool : g.plans[0];
+        const dot = primaryPlan?.has_unaccounted ? `<span class="recon-unacc-dot" aria-hidden="true"></span>` : "";
+        return `<button class="seg-btn${active ? " active" : ""}" data-recon-limit="${esc(g.limit_id)}" aria-pressed="${active ? "true" : "false"}" type="button">${esc(g.label)}${dot}</button>`;
       }).join("");
+
+      let planControlHtml = "";
+      if (selLimitGroup && selLimitGroup.plans.length === 1) {
+        const onlyPlan = selLimitGroup.plans[0];
+        if (onlyPlan.plan_type && onlyPlan.plan_type !== "unknown") {
+          planControlHtml = `<span class="recon-plan-badge">${esc(fmtReconPlanName(onlyPlan.plan_type, tr))}</span>`;
+        }
+      } else if (selLimitGroup && selLimitGroup.plans.length > 1) {
+        const opts = selLimitGroup.plans.map((p) => {
+          const selected = selPool && p.key === selPool.key ? " selected" : "";
+          const label = fmtReconPlanOption(p, tr);
+          return `<option value="${esc(p.key)}"${selected}>${esc(label)}</option>`;
+        }).join("");
+        planControlHtml = `<div class="recon-plan-wrap"><select class="recon-plan-select" data-recon-plan aria-label="${esc(r.planAria)}">${opts}</select></div>`;
+      }
 
       const winBtns = availWindows.map((w) => {
         const active = w === selWin;
@@ -4482,7 +4595,8 @@
               ${srcChips ? `<div class="recon-devices-row">${srcChips}</div>` : ""}
             </div>
             <div class="recon-selectors">
-              ${pools.length ? `<div class="seg" role="group" aria-label="${esc(r.poolAria)}">${poolBtns}</div>` : ""}
+              ${limitGroups.length ? `<div class="seg" role="group" aria-label="${esc(r.limitAria)}">${limitBtns}</div>` : ""}
+              ${planControlHtml}
               ${availWindows.length ? `<div class="seg" role="group" aria-label="${esc(r.winAria)}">${winBtns}</div>` : ""}
             </div>
           </div>
@@ -4490,7 +4604,7 @@
         </div>`;
 
       if (!recon.has_data || (!activeSeries && !isCredits)) {
-        return `<section class="reconcile-page">${topCard}<div class="card"><div class="recon-empty"><div class="recon-empty-title">${esc(r.emptyTitle)}</div><div>${esc(r.emptyDesc)}</div></div></div></section>`;
+        return `<section class="reconcile-page${isUpdatingRange ? " recon-page-updating" : ""}">${topCard}<div class="card"><div class="recon-empty"><div class="recon-empty-title">${esc(r.emptyTitle)}</div><div>${esc(r.emptyDesc)}</div></div></div></section>`;
       }
 
       const episodes = isCredits ? (credits?.episodes || []) : (activeSeries?.episodes || []);
@@ -4646,7 +4760,7 @@
           ${subTab === "table" ? tableCard : chartCard}`;
       }
 
-      return `<section class="reconcile-page">${topCard}${mainBody}</section>`;
+      return `<section class="reconcile-page${isUpdatingRange ? " recon-page-updating" : ""}">${topCard}${mainBody}</section>`;
     }
 
     function drawReconcileChart() {
@@ -6074,7 +6188,33 @@
         });
       }
 
-      // Reconcile tab interactions (pool/plan selector, window/ledger selector, sub-tabs, zoom reset, row expand)
+      // Reconcile tab interactions (limit-pool pills, plan dropdown, window/ledger selector, sub-tabs, zoom reset, row expand)
+      mount.querySelectorAll("[data-recon-limit]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const lid = btn.getAttribute("data-recon-limit") || "";
+          if (!lid || !state.reconcileData) return;
+          const pools = Array.isArray(state.reconcileData.pools) ? state.reconcileData.pools : [];
+          const match = pools.find((p) => String(p.limit_id || "codex") === lid);
+          if (!match) return;
+          state.reconPoolKey = match.key;
+          if (state.reconWindow === "credits") state.reconWindow = "";
+          state.reconZoom = null;
+          state.reconExpandedEp = null;
+          renderPreservingFocusAndScroll({ keepScroll: true });
+        });
+      });
+      const planSelect = mount.querySelector("[data-recon-plan]");
+      if (planSelect) {
+        planSelect.addEventListener("change", () => {
+          const pk = planSelect.value || "";
+          if (!pk) return;
+          state.reconPoolKey = pk;
+          if (state.reconWindow === "credits") state.reconWindow = "";
+          state.reconZoom = null;
+          state.reconExpandedEp = null;
+          renderPreservingFocusAndScroll({ keepScroll: true });
+        });
+      }
       mount.querySelectorAll("[data-recon-pool]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const pk = btn.getAttribute("data-recon-pool") || "";

@@ -1420,6 +1420,11 @@ table.req-table {
   color: var(--amber);
 }
 
+.recon-pill.loading {
+  background: var(--surface-soft);
+  color: var(--text-muted);
+}
+
 .recon-selectors {
   display: inline-flex;
   align-items: center;
@@ -1431,6 +1436,62 @@ table.req-table {
 .recon-selectors .seg {
   flex-wrap: wrap;
   max-width: 100%;
+}
+
+.recon-plan-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.recon-plan-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.recon-plan-select {
+  height: 30px;
+  max-width: 215px;
+  padding: 0 26px 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%), linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
+  background-position: calc(100% - 13px) 50%, calc(100% - 8px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  transition: border-color .15s ease, background-color .15s ease;
+}
+
+.recon-plan-select:hover {
+  border-color: var(--accent);
+}
+
+.recon-plan-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.recon-page-updating {
+  opacity: .72;
+  transition: opacity .15s ease;
 }
 
 .recon-unacc-dot {
