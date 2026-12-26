@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.5.1] - 2026-12-27
+
+### Fixed
+- **全栈深度审计 27 项问题彻底加固（[`scripts/codex_usage.py`](scripts/codex_usage.py) / [`service.mjs`](service.mjs) / [`ui/app.js`](ui/app.js)）**：
+  - **并发驱逐与写盘零丢数（P0）**：`ZstRolloutCache._save_dirty_months` 改用写时复制（copy-on-evict）+ `sig` 校验替换字典而非原地置 `rows=None`，配合 `stream_entries_rows` 缺片重读兜底，彻底消除后台驱逐与前台流式构建并发丢行竞态；坏片/缺片重写时主动清理 `self._entries` 中缺失的已驱逐幽灵条目并递增 `_zst_gen`，确保后台自动从只读源文件自愈重索引；
+  - **失焦 / 隐藏 iframe 60 秒暂停后台轮询（P1，保障空闲自动休眠生效）**：前端引入 `window` focus/blur 与 `IntersectionObserver` 可见性监控，非聚焦桌面窗口或 CSS 隐藏 iframe 满 60 秒后自动暂停常规轮询（不中断进行中的 `.zst` 索引），让后端 Python 顺利在 3 分钟后休眠至 `0 MB`；重新聚焦/切回页面 0ms 立即恢复并补拉最新数据；
+  - **空闲探测竞态与 Worker 生命周期加固（P1/P2）**：`service.mjs` 新增 `workerActivitySeq` 代数守卫防止 `zst_status` 探测归来误杀刚服务完并发请求的活跃 Worker；按 `hasPendingFor(workerProc)` 独立判定空闲定时器并用 `exitingWorkers` 集合在 `stop()` / 退出时统一追踪等待所有摘除中的子进程，杜绝孤儿进程与定时器丢失；`parseIdleMs` 增加 `.trim()` 与 32 位上限钳位；
+  - **统计精度、去重与缓存命中率修复（P1/P2）**：前置 `unique_recent` 去重并在释放 `hist_col` 前预计算重叠扣减（修复 `7d/today` 惰性摘要与冷释放路径重叠双计），主目录活跃/归档严格优先于额外目录且 4 秒目录缓存保持 `sessions/` 先于 `archived_sessions/`；修复无 >15 天历史时 `memo_key` 末位恒失配、关闭 `.zst` 时反复打断后台冷 `.jsonl` 索引、空 `session_id` 哨兵误归属、`tt_answer_ms > duration_ms` 反向赋值、`int64` 溢出、`manifest.json` 并发写锁、`_sanitize_extra_codex_homes` 符号链接/`/tmp/..` 根目录绕过、UTC 午夜截断不一致、后台索引期 `7d` 轮询反复全量构建、摘要价目表版本哈希与严格结构校验、`find_overlap_indices` 时间戳二分收窄；
+  - **服务与前端交互细节修复（P2/P3）**：Settings 请求体上限扩至 32 KB 以容纳 16 个长路径额外目录；局域网明文 HTTP `magpie web` 支持 `401 stale_page_token` 自动重载（同时严格拦截外部恶意源返回 `403`）；修复 Reset 后排队修改被误清、`CSS?.escape` 裸引用、切换来源失败按钮死锁及多目录控件焦点恢复。
+
 ## [1.5.0] - 2026-12-26
 
 ### Performance & Memory

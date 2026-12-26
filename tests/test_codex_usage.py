@@ -767,7 +767,7 @@ try {
   const tooBig = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ pad: "x".repeat(12000) }),
+    body: JSON.stringify({ pad: "x".repeat(40000) }),
   });
   assert.equal(tooBig.status, 413);
 
@@ -2296,16 +2296,21 @@ console.log("R4_FE_OK");
             self.assertIsNotNone(module.parse_local_date("2026-12-24"))
 
             # 7) [BE-P3-2] Transiently unreadable plain .jsonl must NOT be cached as empty []
-            store = module.CodexUsageStore()
-            store._file_cache_path = root / "rollout_cache_tr.json"
             h_tr = root / "codex_home_tr"
             sess_tr = h_tr / "sessions" / "2026" / "10" / "23"
             sess_tr.mkdir(parents=True, exist_ok=True)
             unreadable = sess_tr / "rollout-2026-10-23T12-00-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl"
             unreadable.write_text("{}\n", encoding="utf-8")
             real_parse = module.parse_rollout_file
-            old_home_env = os.environ.get("CODEX_HOME")
+            old_envs = {
+                k: os.environ.get(k)
+                for k in ("CODEX_HOME", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_SETTINGS_PATH")
+            }
             os.environ["CODEX_HOME"] = str(h_tr)
+            os.environ["CODEX_USAGE_CACHE_DIR"] = str(root / "cache_tr")
+            os.environ["CODEX_USAGE_SETTINGS_PATH"] = str(root / "settings_tr.json")
+            store = module.CodexUsageStore()
+            store._file_cache_path = root / "rollout_cache_tr.json"
             def fail_once(path, *, raise_on_error=False):
                 if raise_on_error:
                     raise OSError("transient busy")
@@ -2316,10 +2321,11 @@ console.log("R4_FE_OK");
                 self.assertEqual(len(store._file_entries), 0)
             finally:
                 module.parse_rollout_file = real_parse  # type: ignore[assignment]
-                if old_home_env is None:
-                    os.environ.pop("CODEX_HOME", None)
-                else:
-                    os.environ["CODEX_HOME"] = old_home_env
+                for k, v in old_envs.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
             # 8) [SVC-P2-9], [SVC-P2-10], [SVC-P3-4], [BOOT-P1-3], [BOOT-P2-8], [BOOT-P3-6], [FE-P2-17], [FE-P3-8]
             r5_js = r"""
@@ -2588,7 +2594,14 @@ for (const theme of ["light", "dark"]) {
 console.log("R5_ALL_OK");
 """
             node_bin = shutil.which("node") or "node"
-            res_r5 = subprocess.run([node_bin, "--input-type=module", "-e", r5_js], cwd=str(ROOT), capture_output=True, text=True, timeout=30)
+            r5_home = root / "r5_home"
+            (r5_home / ".codex" / "sessions").mkdir(parents=True, exist_ok=True)
+            env_r5 = dict(os.environ)
+            env_r5["HOME"] = str(r5_home)
+            env_r5["CODEX_HOME"] = str(r5_home / ".codex")
+            env_r5["CODEX_USAGE_CACHE_DIR"] = str(root / "r5_cache")
+            env_r5["CODEX_USAGE_SETTINGS_PATH"] = str(root / "r5_settings.json")
+            res_r5 = subprocess.run([node_bin, "--input-type=module", "-e", r5_js], cwd=str(ROOT), env=env_r5, capture_output=True, text=True, timeout=30)
             self.assertEqual(res_r5.returncode, 0, f"R5 JS/HTTP test failed:\nSTDOUT:\n{res_r5.stdout}\nSTDERR:\n{res_r5.stderr}")
             self.assertIn("R5_ALL_OK", res_r5.stdout)
 
@@ -3491,6 +3504,215 @@ try {
                 f"Codex idle sleep test failed:\nSTDOUT:\n{res_idle.stdout}\nSTDERR:\n{res_idle.stderr}",
             )
             self.assertIn("CODEX_IDLE_SLEEP_OK", res_idle.stdout)
+
+    def test_v151_full_audit_regressions(self) -> None:
+        """Regression suite for v1.5.1 audit fixes across HistColumnStore, ZstRolloutCache, CodexUsageStore, and service.mjs."""
+        # 1) C-P1-6 empty session_id sentinel + C-P1-7 tt_answer_ms clamp + C-P2-3 int64 overflow clamp
+        hc = module.HistColumnStore(capacity=4)
+        seen_r: set[str] = set()
+        seen_f: dict[int, int | list[int]] = {}
+        tz = module._current_tz_sig()
+        t_base = 1_700_000_000_000
+        # Row 0: normal session with out-of-order first_msg_ms > last_item_done_ms (C-P1-7)
+        row0 = (
+            "thread-A", 1, t_base + 10_000, "rid_0", "gpt-6.3-astra", "gpt-6.3-astra",
+            "high", "", "Codex", 1000, 500, 0, 200, 50,
+            t_base, "user", t_base + 1000, "message", t_base + 8000, 500, t_base + 5000, 2, 0,
+        )
+        hc.append_packed_rows([row0], tz, "primary", seen_r, seen_f, tier_cache={}, eff_cache={}, price_cache={})
+        # Call 2: empty session_id + >63-bit integer input_tokens (C-P1-6 + C-P2-3)
+        row1 = (
+            "", 2, t_base + 20_000, "rid_1", "gpt-6.3-astra", "gpt-6.3-astra",
+            "high", "", "Codex", 10**20, 0, 0, 100, 0,
+            None, "", None, "", None, 0, None, 2, 0,
+        )
+        hc.append_packed_rows([row1], tz, "primary", seen_r, seen_f, tier_cache={}, eff_cache={}, price_cache={})
+        hc.finalize(seen_r, seen_f)
+
+        m0 = hc.materialize_row(0, tz)
+        ref0 = module.enrich_record(module._unpack_raw_record_one(row0), None, tz_sig=tz, source_id="primary")
+        self.assertEqual(m0["duration_ms"], ref0["duration_ms"])
+        self.assertEqual(m0["tt_answer_ms"], ref0["tt_answer_ms"])
+        self.assertEqual(m0["duration_ms"], 5000)
+        self.assertEqual(m0["tt_answer_ms"], 5000)
+        m1 = hc.materialize_row(1, tz)
+        self.assertEqual(m1["session_id"], "", "Empty session_id must not be misattributed to sessions[0]")
+        self.assertEqual(m1["input_total"], (1 << 63) - 1)
+
+        # 2) C-P2-4 root-directory bypass (/tmp/..)
+        self.assertEqual(module._sanitize_extra_codex_homes([{"path": "/tmp/..", "label": "root", "enabled": True}]), [])
+
+        # 3) C-P1-5 set_enabled(False) while already disabled must not bump _enabled_epoch or set _cancel_event
+        zc = module.ZstRolloutCache(allow_background=False)
+        zc.set_enabled(False)
+        zc._cancel_event.clear()
+        ep_before = zc._enabled_epoch
+        zc.set_enabled(False)
+        self.assertEqual(zc._enabled_epoch, ep_before)
+        self.assertFalse(zc._cancel_event.is_set())
+
+        # 4) C-P0-1 copy-on-evict + C-P0-2 missing disk shard drops ghost entries + C-P1-3 overlap dedup on 7d + C-P1-4 memo_key + C-P2-7 bad summary
+        zstd_bin = shutil.which("zstd") or (
+            "/opt/homebrew/bin/zstd" if Path("/opt/homebrew/bin/zstd").is_file() else None
+        )
+        if zstd_bin:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                codex_home = root / "codex_home"
+                cache_dir = root / "cache"
+                settings_path = root / "cfg" / "settings.json"
+                now_dt = datetime.now(timezone.utc)
+                hist_dt = now_dt - timedelta(days=25)
+                recent_dt = now_dt - timedelta(hours=1)
+
+                def _mk_lines(sess_id: str, turns: list[tuple[datetime, str]]) -> str:
+                    rows = [json.dumps({"timestamp": turns[0][0].isoformat().replace("+00:00", "Z"), "type": "session_meta", "payload": {"id": sess_id}})]
+                    for dt_i, rid in turns:
+                        rows.append(json.dumps({
+                            "timestamp": dt_i.isoformat().replace("+00:00", "Z"),
+                            "type": "token_usage_record",
+                            "payload": {
+                                "response_id": rid,
+                                "model": "gpt-6.3-astra",
+                                "usage": {"input_tokens": 1000, "cached_input_tokens": 500, "output_tokens": 50, "reasoning_output_tokens": 10},
+                            },
+                        }))
+                    return "\n".join(rows) + "\n"
+
+                # Historical .zst with 2 turns (rid_shared + rid_hist_only)
+                zst_p = codex_home / "sessions" / hist_dt.strftime("%Y/%m/%d") / "rollout-overlap.jsonl.zst"
+                zst_p.parent.mkdir(parents=True, exist_ok=True)
+                raw_p = zst_p.with_suffix("")
+                raw_p.write_text(_mk_lines("sess-ov", [(hist_dt, "rid_shared"), (hist_dt + timedelta(minutes=1), "rid_hist_only")]), encoding="utf-8")
+                subprocess.run([zstd_bin, "-q", "-f", "--rm", str(raw_p)], check=True)
+
+                # Active recent .jsonl resuming the same session (contains rid_shared from 25d ago + rid_now from 1h ago!)
+                act_p = codex_home / "sessions" / recent_dt.strftime("%Y/%m/%d") / "rollout-active.jsonl"
+                act_p.parent.mkdir(parents=True, exist_ok=True)
+                act_p.write_text(_mk_lines("sess-ov", [(hist_dt, "rid_shared"), (recent_dt, "rid_now")]), encoding="utf-8")
+
+                old_env = {k: os.environ.get(k) for k in ("HOME", "CODEX_HOME", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_SETTINGS_PATH")}
+                try:
+                    os.environ["HOME"] = str(root / "fake_home")
+                    os.environ["CODEX_HOME"] = str(codex_home)
+                    os.environ["CODEX_USAGE_CACHE_DIR"] = str(cache_dir)
+                    os.environ["CODEX_USAGE_SETTINGS_PATH"] = str(settings_path)
+
+                    module.save_ui_settings({"include_zst": True})
+                    st1 = module.CodexUsageStore(allow_bg_zst=False)
+                    st1.index_zst_now(include_archived=False, budget_sec=10.0)
+                    rep_all = st1.query_report(period="all", limit=50)
+                    # Total unique turns = 3 (rid_shared deduped, rid_hist_only, rid_now)
+                    self.assertEqual(rep_all["totals"]["requests"], 3)
+                    hm_all = sum(d["requests"] for d in rep_all["heatmap"]["days"])
+                    self.assertEqual(hm_all, 3)
+
+                    # Fresh store on 7d (need_hist=False) must NOT double-count rid_shared in heatmap or sources!
+                    st2 = module.CodexUsageStore(allow_bg_zst=False)
+                    rep_7d = st2.query_report(period="7d", limit=50)
+                    hm_7d = sum(d["requests"] for d in rep_7d["heatmap"]["days"])
+                    self.assertEqual(hm_7d, 3, "7d lazy/overlap path must not double-count overlapping historical turn")
+                    self.assertEqual(rep_7d["sources"][0]["requests_all"], 3)
+
+                    # C-P2-7: malformed hist-summary-v3.json must self-heal cleanly (never crash!)
+                    sp_sum = st2._hist_summary_path()
+                    sp_sum.write_text(json.dumps({"version": module.CACHE_VERSION, "parser_rev": module.PARSER_REV, "key": "bad", "by_day": {"2026-01-01": "corrupt"}, "source_counts": {"primary": "nan"}}), encoding="utf-8")
+                    self.assertIsNone(st2._try_load_hist_summary("bad"))
+
+                    # C-P0-2: corrupt/deleted shard during _save_dirty_months drops ghost evicted entries instead of keeping rows=None
+                    zc2 = st2._zst_cache
+                    hist_month = hist_dt.strftime("%Y-%m")
+                    sh_path = zc2._shard_dir / f"{hist_month}.json.gz"
+                    with zc2._lock:
+                        for k, ent in list(zc2._entries.items()):
+                            if ent.get("month") == hist_month:
+                                zc2._entries[k] = {**ent, "rows": None}
+                    if sh_path.is_file():
+                        sh_path.unlink()
+                    zc2._save_dirty_months({hist_month})
+                    with zc2._lock:
+                        ghosts = [k for k, ent in zc2._entries.items() if ent.get("month") == hist_month and ent.get("rows") is None]
+                    self.assertEqual(ghosts, [], "Ghost evicted entries must be dropped when disk shard is missing/corrupt")
+
+                    # C-P1-4: 0-historical-row memo_key must hit _enriched_cache on repeated period="all" calls!
+                    module.save_ui_settings({"include_zst": False})
+                    st3 = module.CodexUsageStore(allow_bg_zst=False)
+                    r_a1 = st3.query_report(period="all", limit=50)
+                    r_a2 = st3.query_report(period="all", limit=50)
+                    self.assertEqual(r_a1["totals"]["requests"], 2)
+                    self.assertEqual(r_a2["totals"]["requests"], 2)
+                    # Second call must reuse the exact same enriched_cache object (cache hit!)
+                    self.assertIsNotNone(st3._enriched_cache)
+                    ec_before = st3._enriched_cache
+                    st3.query_report(period="all", limit=50)
+                    self.assertIs(st3._enriched_cache, ec_before, "Repeated period=all with 0 historical rows must hit _enriched_cache")
+                finally:
+                    for k, v in old_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+
+        # 5) C-P3-4 (32KB settings limit) & C-P3-7 (plain-HTTP LAN stale token 401 vs evil Origin 403)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_s = dict(os.environ)
+            env_s["HOME"] = str(root / "home")
+            env_s["CODEX_HOME"] = str(root / "codex")
+            env_s["CODEX_USAGE_CACHE_DIR"] = str(root / "cache")
+            env_s["CODEX_USAGE_SETTINGS_PATH"] = str(root / "cfg" / "settings.json")
+            svc_js = """
+import assert from "node:assert/strict";
+import { startServer } from "./service.mjs";
+
+const srv = await startServer({ port: 0 });
+try {
+  // 16 long extra directories (~11KB JSON) must succeed under 32KB limit
+  const bigValid = Array.from({ length: 16 }, (_, i) => ({
+    path: `/nonexistent/very/long/path/segment/${"a".repeat(400)}/dir_${i}`,
+    label: `Device-${i}`,
+    enabled: false,
+  }));
+  const rOk = await fetch(`${srv.url}api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ extra_codex_homes: bigValid }),
+  });
+  assert.equal(rOk.status, 200, "16 long extra_codex_homes (~11KB) should be accepted");
+
+  // Plain-HTTP LAN Origin with stale 48-hex token gets 401 reload_required (no ACAO)
+  const staleTok = "0".repeat(48);
+  const rLan = await fetch(`${srv.url}api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "http://192.168.1.50:3499", "X-Page-Token": staleTok },
+    body: JSON.stringify({ lang: "en" }),
+  });
+  assert.equal(rLan.status, 401);
+  assert.equal(rLan.headers.get("access-control-allow-origin"), null);
+  assert.equal((await rLan.json()).reload_required, true);
+
+  // External https://evil.example with stale token MUST still get 403
+  const rEvil = await fetch(`${srv.url}api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://evil.example", "X-Page-Token": staleTok },
+    body: JSON.stringify({ lang: "en" }),
+  });
+  assert.equal(rEvil.status, 403);
+  console.log("CODEX_V151_SVC_OK");
+} finally {
+  await srv.stop();
+}
+"""
+            res_svc = subprocess.run(
+                ["node", "--input-type=module", "-e", svc_js],
+                cwd=str(ROOT),
+                env=env_s,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(res_svc.returncode, 0, f"v1.5.1 service test failed:\n{res_svc.stdout}\n{res_svc.stderr}")
+            self.assertIn("CODEX_V151_SVC_OK", res_svc.stdout)
 
 
 if __name__ == "__main__":

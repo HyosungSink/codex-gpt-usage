@@ -15,15 +15,42 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_WORKER_LINE_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_CHARS = 2048;
 const BODY_READ_TIMEOUT_MS = 5000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const SETTINGS_MAX_BODY_BYTES = 32 * 1024;
+const SETTINGS_HARD_CUTOFF_BYTES = 128 * 1024;
 
 function parseIdleMs(raw, defaultMs) {
-  if (raw === undefined || raw === null || raw === "") return defaultMs;
-  const n = Number(raw);
+  if (raw === undefined || raw === null) return defaultMs;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return defaultMs;
+  const n = Number(trimmed);
   if (!Number.isFinite(n) || n < 0) return defaultMs;
   if (n === 0) return 0;
-  return Math.max(100, Math.floor(n));
+  return Math.min(MAX_TIMEOUT_MS, Math.max(100, Math.floor(n)));
 }
 const WORKER_IDLE_MS = parseIdleMs(process.env.CODEX_WORKER_IDLE_MS, 3 * 60 * 1000);
+
+function isPrivateLanHttpOrigin(rawOrigin) {
+  if (typeof rawOrigin !== "string" || !rawOrigin.startsWith("http://")) return false;
+  try {
+    const u = new URL(rawOrigin);
+    if (u.protocol !== "http:") return false;
+    const h = u.hostname.toLowerCase();
+    if (h.endsWith(".local")) return true;
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+    if (!m) return false;
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (a === 10) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 const VALID_IPV6_HOST_RE = /^\[([0-9a-f:.]+)\](?::([1-9]\d{0,4}))?$/i;
 const VALID_NAME_HOST_RE = /^([a-z0-9.-]+)(?::([1-9]\d{0,4}))?$/i;
@@ -225,10 +252,12 @@ function safeTailChars(str, maxLen) {
 // --- Persistent async Python worker (Node & Bun compatible) ---
 let workerProc = null;
 let workerSeq = 0;
+let workerActivitySeq = 0;
 let workerIdleTimer = null;
 let lastZstIndexing = false;
 let idleCheckRunning = false;
 let shuttingDown = false;
+const exitingWorkers = new Set();
 let cacheEpoch = 0;
 let settingsWritesInFlight = 0;
 let settingsWriteChain = Promise.resolve();
@@ -350,24 +379,38 @@ function scheduleWorkerIdleCheck(delayMs = WORKER_IDLE_MS) {
 async function onWorkerIdleTimeout() {
   workerIdleTimer = null;
   if (shuttingDown || idleCheckRunning || WORKER_IDLE_MS <= 0 || !isWorkerAlive(workerProc)) return;
-  if (pending.size > 0 || inflight.size > 0 || settingsWritesInFlight > 0) {
+  const targetProc = workerProc;
+  if (hasPendingFor(targetProc) || inflight.size > 0 || settingsWritesInFlight > 0) {
     scheduleWorkerIdleCheck(WORKER_IDLE_MS);
     return;
   }
-  const targetProc = workerProc;
+  const actSeqBefore = workerActivitySeq;
   if (lastZstIndexing) {
     idleCheckRunning = true;
     try {
       const st = await sendWorkerRequest({ cmd: "zst_status" }, 5000, { touchIdle: false });
-      lastZstIndexing = Boolean(st?.indexing);
+      if (workerProc === targetProc && workerActivitySeq === actSeqBefore) {
+        lastZstIndexing = Boolean(st?.indexing);
+      }
     } catch {
-      lastZstIndexing = false;
+      if (workerProc === targetProc && workerActivitySeq === actSeqBefore) {
+        lastZstIndexing = false;
+      }
     } finally {
       idleCheckRunning = false;
     }
     if (shuttingDown || workerProc !== targetProc || !isWorkerAlive(targetProc)) return;
-    if (pending.size > 0 || inflight.size > 0 || settingsWritesInFlight > 0) {
-      scheduleWorkerIdleCheck(WORKER_IDLE_MS);
+    // If any real activity happened while zst_status was in flight, never kill the live worker!
+    if (
+      workerActivitySeq !== actSeqBefore ||
+      workerIdleTimer !== null ||
+      hasPendingFor(targetProc) ||
+      inflight.size > 0 ||
+      settingsWritesInFlight > 0
+    ) {
+      if (workerIdleTimer === null && !hasPendingFor(targetProc)) {
+        scheduleWorkerIdleCheck(WORKER_IDLE_MS);
+      }
       return;
     }
     if (lastZstIndexing) {
@@ -375,8 +418,36 @@ async function onWorkerIdleTimeout() {
       return;
     }
   }
+  if (
+    shuttingDown ||
+    workerProc !== targetProc ||
+    workerActivitySeq !== actSeqBefore ||
+    hasPendingFor(targetProc) ||
+    inflight.size > 0 ||
+    settingsWritesInFlight > 0
+  ) {
+    if (workerIdleTimer === null && isWorkerAlive(workerProc) && !hasPendingFor(workerProc)) {
+      scheduleWorkerIdleCheck(WORKER_IDLE_MS);
+    }
+    return;
+  }
   microCache.clear();
   stopWorker(targetProc, { reason: "idle worker sleep" });
+}
+
+function trackExitingWorker(proc) {
+  if (!proc || !proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+  if (exitingWorkers.has(proc)) return;
+  exitingWorkers.add(proc);
+  const cleanup = () => {
+    exitingWorkers.delete(proc);
+    proc.removeListener("exit", cleanup);
+    proc.removeListener("close", cleanup);
+    proc.removeListener("error", cleanup);
+  };
+  proc.once("exit", cleanup);
+  proc.once("close", cleanup);
+  proc.once("error", cleanup);
 }
 
 function stopWorker(targetProc = workerProc, { reason = "", immediate = false, fast = false, isFatalSpawnError = false } = {}) {
@@ -387,6 +458,7 @@ function stopWorker(targetProc = workerProc, { reason = "", immediate = false, f
     lastZstIndexing = false;
     workerProc = null;
   }
+  trackExitingWorker(targetProc);
   terminateProc(targetProc, { immediate, fast });
   const err = new Error(
     reason || (shuttingDown ? "codex telemetry server is shutting down" : "codex telemetry worker recycled")
@@ -425,6 +497,8 @@ function ensureWorker() {
     if (staleProc.pid && staleProc.exitCode === null && staleProc.signalCode === null) {
       stopWorker(staleProc, { reason: "codex worker stdin no longer writable", fast: true });
     } else {
+      clearWorkerIdleTimer();
+      lastZstIndexing = false;
       workerProc = null;
     }
   }
@@ -519,7 +593,12 @@ function ensureWorker() {
     if (shuttingDown || !proc.pid) return;
     if (err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED") {
       // Worker is closing: detach workerProc for new requests and let proc.on("close") drain stdout & preserve stderr
-      if (workerProc === proc) workerProc = null;
+      if (workerProc === proc) {
+        clearWorkerIdleTimer();
+        lastZstIndexing = false;
+        workerProc = null;
+      }
+      trackExitingWorker(proc);
       if (!stdinFallbackTimer) {
         stdinFallbackTimer = setTimeout(() => {
           stdinFallbackTimer = null;
@@ -587,14 +666,23 @@ function sendWorkerRequest(payload, timeoutMs = 60000, { touchIdle = true } = {}
   return new Promise((resolve, reject) => {
     let proc;
     try { proc = ensureWorker(); } catch (err) { reject(err); return; }
-    if (touchIdle) clearWorkerIdleTimer();
+    if (touchIdle) {
+      workerActivitySeq += 1;
+      clearWorkerIdleTimer();
+    }
     const id = ++workerSeq;
     const settleResolve = (val) => {
-      if (touchIdle && pending.size === 0) scheduleWorkerIdleCheck();
+      if (touchIdle) {
+        workerActivitySeq += 1;
+        if (isWorkerAlive(workerProc) && !hasPendingFor(workerProc)) scheduleWorkerIdleCheck();
+      }
       resolve(val);
     };
     const settleReject = (err) => {
-      if (touchIdle && pending.size === 0) scheduleWorkerIdleCheck();
+      if (touchIdle) {
+        workerActivitySeq += 1;
+        if (isWorkerAlive(workerProc) && !hasPendingFor(workerProc)) scheduleWorkerIdleCheck();
+      }
       reject(err);
     };
     const timer = setTimeout(() => {
@@ -923,7 +1011,7 @@ async function sendHydratedIndex(res, url, headOnly = false, { pageToken = "", p
   }
 }
 
-function readJsonBody(req, maxBytes = 8192) {
+function readJsonBody(req, maxBytes = SETTINGS_MAX_BODY_BYTES, hardCutoffBytes = SETTINGS_HARD_CUTOFF_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -966,7 +1054,7 @@ function readJsonBody(req, maxBytes = 8192) {
       if (total > maxBytes) {
         tooLarge = true;
         chunks.length = 0;
-        if (total > maxBytes * 16) {
+        if (total > Math.max(hardCutoffBytes, maxBytes * 4)) {
           req.pause();
           const err = new Error("request body too large");
           err.statusCode = 413;
@@ -1156,11 +1244,16 @@ export async function startServer({ port = 3499 } = {}) {
 
       // If an already-open plugin iframe/tab sends an expired 48-hex pageToken after a hot-reload or plugin-host restart,
       // short-circuit with 401 reload_required (no data exposed, no settings mutated) so the UI can cleanly auto-reload.
+      const isPlainLanOrigin = Boolean(
+        !disallowedFetchSite &&
+        !forwardedInfo.hasForwardedHeaders &&
+        isPrivateLanHttpOrigin(rawOrigin)
+      );
       if (
         (url.pathname === "/api/data" || url.pathname === "/api/settings") &&
         !tokenOk &&
         STALE_TOKEN_RE.test(rawPageToken) &&
-        (isNullOrigin || (!disallowedFetchSite && (!rawOrigin || isLoopbackOrigin || isForwardedOrigin)))
+        (isNullOrigin || isPlainLanOrigin || (!disallowedFetchSite && (!rawOrigin || isLoopbackOrigin || isForwardedOrigin)))
       ) {
         const staleCorsOrigin = isNullOrigin
           ? "null"
@@ -1317,6 +1410,9 @@ export async function startServer({ port = 3499 } = {}) {
     clearWorkerIdleTimer();
     lastZstIndexing = false;
     stopWorker(workerProc, { immediate });
+    for (const p of [...exitingWorkers]) {
+      terminateProc(p, { immediate });
+    }
     invalidateQueryCache();
   };
   const onProcessExit = () => { shutdownChildren({ immediate: true }); };
@@ -1326,8 +1422,10 @@ export async function startServer({ port = 3499 } = {}) {
   const stop = () => {
     if (stopPromise) return stopPromise;
     stopPromise = new Promise((resolve) => {
-      // Only await the worker if this server instance is still the active generation
-      const procRef = myGen === activeServerGen ? workerProc : null;
+      // Only await workers if this server instance is still the active generation
+      const procsToAwait = myGen === activeServerGen
+        ? [...new Set([...(workerProc ? [workerProc] : []), ...exitingWorkers])]
+        : [];
       shutdownChildren();
       const closeServer = new Promise((resClose) => {
         if (!server.listening) {
@@ -1340,27 +1438,30 @@ export async function startServer({ port = 3499 } = {}) {
         }
       });
       // Budget strictly exceeds terminateProc's 1800ms SIGKILL deadline so stop() never leaks an exiting worker;
-      // also check procRef.pid and listen on error/close so a same-tick failed spawn never stalls 2100ms.
-      const waitWorker = procRef && procRef.pid && procRef.exitCode === null && procRef.signalCode === null
-        ? new Promise((resW) => {
-            let done = false;
-            const finish = () => {
-              if (done) return;
-              done = true;
-              clearTimeout(t);
-              procRef.removeListener("exit", finish);
-              procRef.removeListener("close", finish);
-              procRef.removeListener("error", finish);
-              resW();
-            };
-            const t = setTimeout(finish, 2100);
-            if (typeof t.unref === "function") t.unref();
-            procRef.once("exit", finish);
-            procRef.once("close", finish);
-            procRef.once("error", finish);
-          })
-        : Promise.resolve();
-      Promise.all([closeServer, waitWorker]).then(() => resolve());
+      // also check pid and listen on error/close so a same-tick failed spawn never stalls 2100ms.
+      const waitOne = (procRef) => (
+        procRef && procRef.pid && procRef.exitCode === null && procRef.signalCode === null
+          ? new Promise((resW) => {
+              let done = false;
+              const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(t);
+                procRef.removeListener("exit", finish);
+                procRef.removeListener("close", finish);
+                procRef.removeListener("error", finish);
+                resW();
+              };
+              const t = setTimeout(finish, 2100);
+              if (typeof t.unref === "function") t.unref();
+              procRef.once("exit", finish);
+              procRef.once("close", finish);
+              procRef.once("error", finish);
+            })
+          : Promise.resolve()
+      );
+      const waitWorkers = Promise.all(procsToAwait.map(waitOne));
+      Promise.all([closeServer, waitWorkers]).then(() => resolve());
     });
     return stopPromise;
   };

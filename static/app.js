@@ -1414,7 +1414,8 @@
       }
       for (const sm of (payload.sources || [])) {
         if (!sm || !sm.id) continue;
-        const sp = mount.querySelector(`#src-status-pill-${CSS?.escape ? CSS.escape(sm.id) : sm.id}`);
+        const safeId = (typeof CSS !== "undefined" && typeof CSS.escape === "function") ? CSS.escape(sm.id) : sm.id;
+        const sp = mount.querySelector(`#src-status-pill-${safeId}`);
         if (!sp) continue;
         let nextCls = "status-pill";
         let nextTxt = "";
@@ -1484,19 +1485,89 @@
       scheduleAutoRefresh();
     }
 
+    const BG_POLL_PAUSE_MS = 60 * 1000;
+    let windowFocused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
+    let mountVisible = true;
+    let bgPaused = Boolean(document.hidden);
+    let bgPauseTimer = null;
+
+    function isForegroundActive() {
+      return !document.hidden && windowFocused && mountVisible;
+    }
+
+    function syncBackgroundPollState({ fromResume = false } = {}) {
+      if (isForegroundActive()) {
+        if (bgPauseTimer) {
+          clearTimeout(bgPauseTimer);
+          bgPauseTimer = null;
+        }
+        const wasPaused = bgPaused;
+        bgPaused = false;
+        if (fromResume && wasPaused && state.data) {
+          const autoSec = Number(state.settings.auto_refresh_sec || 0);
+          const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+          if (
+            (autoSec > 0 || isZstIndexing) &&
+            (state.activeTab !== "settings" || isZstIndexing) &&
+            !state.loading &&
+            !silentInFlight &&
+            !settingsInFlight &&
+            !state.rangeOpen &&
+            !isEditableFocused() &&
+            !searchTimer
+          ) {
+            void refresh({ silent: true, keepScroll: true, kind: "silent" });
+          }
+          scheduleAutoRefresh();
+        } else if (fromResume && !autoRefreshTimer) {
+          scheduleAutoRefresh();
+        }
+        return;
+      }
+      if (document.hidden) {
+        if (bgPauseTimer) {
+          clearTimeout(bgPauseTimer);
+          bgPauseTimer = null;
+        }
+        bgPaused = true;
+        pointerDownInMount = false;
+        const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+        if (!isZstIndexing) {
+          clearTimeout(autoRefreshTimer);
+          autoRefreshTimer = null;
+        }
+        return;
+      }
+      // Unfocused desktop window or CSS-hidden iframe: pause background polling after 60s so backend idle auto-sleep can reclaim RAM
+      if (!bgPaused && !bgPauseTimer) {
+        bgPauseTimer = setTimeout(() => {
+          bgPauseTimer = null;
+          if (!isForegroundActive()) {
+            bgPaused = true;
+            const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+            if (!isZstIndexing) {
+              clearTimeout(autoRefreshTimer);
+              autoRefreshTimer = null;
+            }
+          }
+        }, BG_POLL_PAUSE_MS);
+      }
+    }
+
     function scheduleAutoRefresh() {
       clearTimeout(autoRefreshTimer);
       autoRefreshTimer = null;
-      if (document.hidden) return;
-      const sec = Number(state.settings.auto_refresh_sec || 0);
       const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+      if ((document.hidden || bgPaused) && !isZstIndexing) return;
+      const sec = Number(state.settings.auto_refresh_sec || 0);
       if (!isZstIndexing && sec <= 0) return;
       const effectiveSec = isZstIndexing ? (sec > 0 ? Math.min(sec, 3) : 3) : sec;
       autoRefreshTimer = setTimeout(() => {
         autoRefreshTimer = null;
-        const allowSettingsPoll = state.activeTab !== "settings" || isZstIndexing;
+        const stillIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+        if ((document.hidden || bgPaused) && !stillIndexing) return;
+        const allowSettingsPoll = state.activeTab !== "settings" || stillIndexing;
         if (
-          !document.hidden &&
           allowSettingsPoll &&
           !state.loading &&
           !silentInFlight &&
@@ -1739,6 +1810,9 @@
         silentInFlight = false;
         inFlightKind = "";
         if (!silent) {
+          if (state.data) {
+            state.selectedSource = state.data.source_filter || "";
+          }
           state.error = err?.message || String(err);
           render();
         }
@@ -1785,6 +1859,7 @@
         "data-metric", "data-ttft-mode", "data-xscale", "data-add", "data-czoom",
         "data-chart-type", "data-req-model", "data-heat-day",
         "data-page-dir", "data-page", "data-clear-model",
+        "data-source", "data-extra-toggle", "data-extra-remove",
       ];
       for (const attr of singleAttrs) {
         const val = el.getAttribute(attr);
@@ -1858,8 +1933,10 @@
           if (stepNeedsReload) batchNeedsReload = true;
           if (isReset || patchToSend.rows_per_page !== undefined) batchHadRowsChange = true;
           queuedReset = false;
-          queuedPatch = null;
-          queuedNeedsReload = false;
+          if (!isReset) {
+            queuedPatch = null;
+            queuedNeedsReload = false;
+          }
 
           const body = isReset ? { reset: true } : patchToSend;
           const postInit = {
@@ -4637,7 +4714,8 @@
       mount.querySelectorAll("[data-source]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const sid = btn.getAttribute("data-source") || "";
-          if (sid === state.selectedSource) return;
+          const renderedSource = state.data ? (state.data.source_filter || "") : state.selectedSource;
+          if (sid === state.selectedSource && sid === renderedSource) return;
           state.selectedSource = sid;
           state.page = 1;
           state.fetchOffset = 0;
@@ -4762,6 +4840,10 @@
       });
     }
     mount.addEventListener("pointerdown", (ev) => {
+      if (!windowFocused) {
+        windowFocused = true;
+        syncBackgroundPollState({ fromResume: true });
+      }
       // Only guard primary button (right-click contextmenu never fires pointerup on macOS)
       if (ev.pointerType === "mouse" && ev.button !== 0) return;
       pointerDownInMount = true;
@@ -4781,7 +4863,29 @@
     window.addEventListener("pointercancel", onPointerRelease, true);
     window.addEventListener("contextmenu", onPointerRelease, true);
     window.addEventListener("dragstart", onPointerRelease, true);
-    window.addEventListener("blur", onPointerRelease);
+    window.addEventListener("blur", () => {
+      onPointerRelease();
+      windowFocused = false;
+      syncBackgroundPollState();
+    });
+    window.addEventListener("focus", () => {
+      windowFocused = true;
+      syncBackgroundPollState({ fromResume: true });
+    });
+    if (typeof IntersectionObserver === "function") {
+      try {
+        const io = new IntersectionObserver((entries) => {
+          const ent = entries && entries[entries.length - 1];
+          if (!ent) return;
+          const vis = Boolean(ent.isIntersecting);
+          if (vis !== mountVisible) {
+            mountVisible = vis;
+            syncBackgroundPollState({ fromResume: vis });
+          }
+        }, { threshold: 0 });
+        io.observe(mount);
+      } catch {}
+    }
     document.addEventListener("selectionchange", () => {
       if ((deferredSilentRender || deferredSettingsRender) && !pointerDownInMount && !hasActiveSelection()) {
         setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
@@ -4802,28 +4906,11 @@
       else if (typeof mql.addListener === "function") mql.addListener(onThemeChange);
     }
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && state.data) {
-        const autoSec = Number(state.settings.auto_refresh_sec || 0);
-        const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
-        if (
-          (autoSec > 0 || isZstIndexing) &&
-          (state.activeTab !== "settings" || isZstIndexing) &&
-          !state.loading &&
-          !silentInFlight &&
-          !settingsInFlight &&
-          !state.rangeOpen &&
-          !isEditableFocused() &&
-          !searchTimer
-        ) {
-          void refresh({ silent: true, keepScroll: true, kind: "silent" });
-        }
-        scheduleAutoRefresh();
-      } else {
-        pointerDownInMount = false;
-        clearTimeout(autoRefreshTimer);
-        autoRefreshTimer = null;
-      }
+      syncBackgroundPollState({ fromResume: !document.hidden });
     });
+    if (!isForegroundActive()) {
+      syncBackgroundPollState();
+    }
 
     if (window.__BOOT_DATA__) {
       state.data = window.__BOOT_DATA__;
