@@ -454,13 +454,13 @@ button { cursor: pointer; }
 /* Hero Bento Grid (3-column horizontal overview strip) */
 .overview-bento {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.9fr) minmax(0, 1.15fr);
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr) minmax(0, 1.4fr);
   overflow: hidden;
   margin-bottom: 14px;
 }
 
 .kpi-cell {
-  padding: 14px 16px;
+  padding: 14px 14px;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -473,8 +473,8 @@ button { cursor: pointer; }
 
 .kpi-perf-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+  gap: 10px;
 }
 
 .kpi-perf-col {
@@ -485,8 +485,28 @@ button { cursor: pointer; }
 }
 
 .kpi-perf-col + .kpi-perf-col {
-  padding-left: 12px;
+  padding-left: 10px;
   border-left: 1px solid var(--border-subtle);
+}
+
+.kpi-perf-cell .kpi-head {
+  gap: 4px;
+}
+
+.kpi-perf-cell .kpi-label {
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpi-perf-cell .kpi-pill {
+  padding: 1px 5px;
+  font-size: 10px;
+}
+
+.kpi-perf-cell .kpi-value {
+  font-size: 21px;
 }
 
 .kpi-mix-cell .mix-row {
@@ -1345,7 +1365,7 @@ table.req-table {
 @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 
 @media (max-width: 1080px) {
-  .overview-bento { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); }
+  .overview-bento { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); }
   .overview-bento > .kpi-activity-cell {
     grid-column: 1 / -1;
     border-left: 0;
