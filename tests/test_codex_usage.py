@@ -4733,6 +4733,58 @@ console.log("CODEX_V160_RECON_ALL_OK");
             self.assertEqual(len(q_evs2), 1)
             self.assertEqual(q_evs2[0][3], 12.0)
 
+    def test_v171_quota_stale_and_transient_zero_glitch_filtering(self) -> None:
+        """Regression for v1.7.1: filter stale expired snapshots and transient A->0%->A glitches while preserving real resets."""
+        base = 1_783_500_000_000  # 2026-07-08
+        DAY_S = 86_400
+        MIN_MS = 60_000
+        rst_old = (base // 1000) - 5 * DAY_S  # already expired 5 days ago -> stale!
+        rst_w1 = (base // 1000) + 2 * DAY_S   # active window 1
+        rst_glitch = (base // 1000) + 7 * DAY_S  # phantom 0% (now+7d)
+        rst_w2 = (base // 1000) + 8 * DAY_S   # genuine OAI manual reset!
+        rst_w3 = (base // 1000) + 11 * DAY_S  # fresh current tail window at 0% (must NOT be dropped!)
+
+        quota_events = [
+            # Active window 1 climbing 70% -> 74% -> [phantom 0% glitch] -> 74% -> [stale expired] -> 80%
+            (base + 0 * MIN_MS, "codex", "pro", None, 0, 0, 70.0, 10080, rst_w1, None, "primary"),
+            (base + 5 * MIN_MS, "codex", "pro", None, 0, 0, 74.0, 10080, rst_w1, None, "primary"),
+            # Transient 0% glitch 1 second later!
+            (base + 5 * MIN_MS + 1_000, "codex", "pro", None, 0, 0, 0.0, 10080, rst_glitch, None, "primary"),
+            # Immediate bounce back to same rst_w1 at 74%
+            (base + 5 * MIN_MS + 2_000, "codex", "pro", None, 0, 0, 74.0, 10080, rst_w1, None, "primary"),
+            # Expired stale snapshot (ts > rst_old + 1h)
+            (base + 10 * MIN_MS, "codex", "pro", None, 0, 0, 50.0, 10080, rst_old, None, "primary"),
+            (base + 15 * MIN_MS, "codex", "pro", None, 0, 0, 80.0, 10080, rst_w1, None, "primary"),
+            # Genuine OAI manual reset to rst_w2 (0% -> [1 stale flush of old rst_w1 at 100%] -> 0% -> 10%)
+            (base + 60 * MIN_MS, "codex", "pro", None, 0, 0, 0.0, 10080, rst_w2, None, "primary"),
+            (base + 65 * MIN_MS, "codex", "pro", None, 0, 0, 100.0, 10080, rst_w1, None, "primary"),
+            (base + 70 * MIN_MS, "codex", "pro", None, 0, 0, 10.0, 10080, rst_w2, None, "primary"),
+            # Genuine brand-new reset at the very end sitting at 0% (MUST be preserved!)
+            (base + 180 * MIN_MS, "codex", "pro", None, 0, 0, 0.0, 10080, rst_w3, None, "primary"),
+        ]
+        records_compact = [
+            (base + 3 * MIN_MS, 20.0, 200_000, 2000, "gpt-5.4", "primary", False),
+            (base + 12 * MIN_MS, 30.0, 300_000, 3000, "gpt-5.4", "primary", False),
+            (base + 68 * MIN_MS, 50.0, 500_000, 5000, "gpt-5.4", "primary", False),
+        ]
+        recon = module.build_codex_reconciliation(
+            quota_events=quota_events,
+            records_compact=records_compact,
+            source_labels={"primary": "本机"},
+            cutoff_ms=None,
+            end_ms_excl=None,
+            now_ms=base + 200 * MIN_MS,
+        )
+        pro_weekly = [s for s in recon["series"] if s["plan_type"] == "pro" and s["window"] == "weekly"][0]
+        # Exactly 3 clean windows (w1, w2, w3) and 2 genuine resets (NOT 6 windows / 5 resets!)
+        self.assertEqual(pro_weekly["window_count"], 3)
+        self.assertEqual(pro_weekly["reset_count"], 2)
+        # Total drop = (80 - 70) + (10 - 0) = 20% (NOT +74% or +100% fake drops!)
+        self.assertAlmostEqual(pro_weekly["total_drop_pct"], 20.0, places=1)
+        # Tail freshly-reset 0% window preserved (remaining = 100%)
+        self.assertAlmostEqual(pro_weekly["current_rem_pct"], 100.0, places=1)
+        self.assertEqual(pro_weekly["current_resets_at"], rst_w3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8624,6 +8624,115 @@ class ReconHistStore:
                     bs[2] += c
 
 
+def _denoise_quota_series_points(
+    raw_pts: list[tuple[int, float, int, int, float | None, str]],
+) -> list[tuple[int, float, int, int, float | None, str]]:
+    """Filter stale expired snapshots and transient phantom 0% / superseded-window spikes without
+    disturbing genuine manual quota resets or freshly-reset current tail windows.
+    """
+    # 1. Defensive stale-snapshot filter: drop points recorded >1h past their own resets_at
+    pts = [p for p in raw_pts if not (p[2] > 0 and p[0] > (p[2] + 3600) * 1000)]
+    if len(pts) < 3:
+        return pts
+
+    jitter = QUOTA_RESET_JITTER_SEC
+    # Track maximum observed used_percent per resets_at cluster across the series
+    rst_clusters: list[list[Any]] = []  # [rst_s, max_used]
+    for p in pts:
+        r = p[2]
+        if r <= 0:
+            continue
+        u = p[1]
+        matched = False
+        for cl in rst_clusters:
+            if abs(cl[0] - r) <= jitter:
+                if u > cl[1]:
+                    cl[1] = u
+                matched = True
+                break
+        if not matched:
+            rst_clusters.append([r, u])
+
+    def _cluster_max_used(r: int) -> float:
+        if r <= 0:
+            return 100.0
+        for cl in rst_clusters:
+            if abs(cl[0] - r) <= jitter:
+                return float(cl[1])
+        return 100.0
+
+    # 2. Iteratively drop transient glitches so newly adjacent runs from the same window coalesce cleanly
+    for _ in range(4):
+        runs: list[tuple[int, list[tuple[int, float, int, int, float | None, str]]]] = []
+        for p in pts:
+            r = p[2]
+            if runs and r > 0 and runs[-1][0] > 0 and abs(r - runs[-1][0]) <= jitter:
+                runs[-1][1].append(p)
+            elif runs and r == 0 and runs[-1][0] == 0:
+                runs[-1][1].append(p)
+            else:
+                runs.append((r, [p]))
+        if len(runs) < 3:
+            break
+        keep_mask = [True] * len(runs)
+        dropped_any = False
+        for i in range(1, len(runs) - 1):
+            r_cur, p_cur = runs[i]
+            r_prev, p_prev = runs[i - 1]
+            r_next, p_next = runs[i + 1]
+            if r_cur <= 0 or r_prev <= 0 or r_next <= 0:
+                continue
+            cur_max_u = max(x[1] for x in p_cur)
+            cur_span_ms = p_cur[-1][0] - p_cur[0][0]
+            same_flank = abs(r_prev - r_next) <= jitter
+            cur_cluster_zero = _cluster_max_used(r_cur) <= 0.01
+
+            # (a) Direct A -> 0% -> A bounce-back within 30m (preserve genuine new 0% window if its cluster later progresses)
+            if (
+                cur_max_u <= 0.01
+                and len(p_cur) <= 3
+                and cur_span_ms <= 120_000
+                and same_flank
+                and max(x[1] for x in p_prev) >= 5.0
+                and p_next[0][1] >= p_prev[-1][1] - 1.0
+                and (p_next[0][0] - p_prev[-1][0]) <= 30 * 60_000
+                and (cur_cluster_zero or (len(p_next) >= 2 and p_next[-1][1] < 99.5))
+            ):
+                keep_mask[i] = False
+                dropped_any = True
+                continue
+
+            # (b) Sandwiched phantom 0% (never-used 0% resets_at jumping forward then immediately back to earlier active window)
+            if (
+                cur_max_u <= 0.01
+                and cur_cluster_zero
+                and r_next < r_cur - jitter
+                and p_next[0][1] >= 1.0
+                and (p_next[0][0] - p_cur[-1][0]) <= 30 * 60_000
+            ):
+                keep_mask[i] = False
+                dropped_any = True
+                continue
+
+            # (c) Superseded old-window stale flush sandwiched between the same newer active window
+            if (
+                same_flank
+                and r_cur < r_prev - jitter
+                and len(p_cur) <= 3
+                and cur_span_ms <= 15 * 60_000
+                and (p_next[0][0] - p_prev[-1][0]) <= 8 * 3600_000
+                and (cur_max_u >= 90.0 or p_next[0][1] >= p_prev[-1][1] - 1.0)
+            ):
+                keep_mask[i] = False
+                dropped_any = True
+                continue
+
+        if not dropped_any:
+            break
+        pts = [x for idx, (_r, plst) in enumerate(runs) if keep_mask[idx] for x in plst]
+    return pts
+
+
 def build_codex_reconciliation(
     *,
     quota_events: list[tuple[Any, ...]],
@@ -9023,6 +9132,9 @@ def build_codex_reconciliation(
         if not raw_pts:
             continue
         raw_pts.sort(key=operator.itemgetter(0))
+        raw_pts = _denoise_quota_series_points(raw_pts)
+        if not raw_pts:
+            continue
 
         win_dur_ms = (raw_pts[-1][3] or (10080 if w_key == "weekly" else 300)) * 60_000
         # Partition into logical windows using resets_at cluster tolerance (absorbs +-1..35s server drift!)
