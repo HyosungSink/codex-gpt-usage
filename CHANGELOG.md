@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.7.0] - 2026-12-27
+
+### 彻底剥离 Fork / 多 Agent 子线程开场重放祖先历史（消除数十万条重复请求与假重置）
+- **统一 Fork / Subagent 开场重放剥离器 `_ForkReplayGuard`（`scripts/codex_usage.py`）**
+  - 针对 Codex Fork 会话与 `subagent/thread_spawn` 子线程在新建文件开场数百毫秒内同步重放整条祖先链历史（含祖先 `session_meta`、历史 `response_item`、`token_count` 与旧 `rate_limits`）的行为，在 `parse_rollout_file` 与 `_extract_quota_transitions_from_file` 中统一识别并跳过开场连续重放突发段：
+    - 自动保留重放末尾的累积 Token 基线（`tc_prev_total_tokens` / `tc_prev_totals`）与继承的模型/档位上下文（`cur_model` / `cur_effort` / `cur_tier`），确保子线程首轮真实请求仅计入其自身增量且不漏不重、紧随的 `thread_rolled_back` 重复快照不误计；
+    - 修复重放祖先 `session_meta` 覆盖子线程自身 `thread_id` 的问题；
+    - 同步过滤重放突发段内携带的陈旧祖先 `rate_limits`，消除因 Fork/Subagent 导致的跨周旧额度回插、密集假重置与反推周额度离谱尖峰；
+  - 升级 `PARSER_REV`（`3 → 4`）与 `QUOTA_TIMELINE_CACHE_VERSION`（`2 → 3`），重启/刷新后自动选择性重解析历史旧版缓存并显著降低常驻内存与缓存体积。
+
+---
+
 ## [1.6.9] - 2026-12-27
 
 ### 只读恢复被压平时间戳的历史会话时间线 & 支持旧版 `resets_in_seconds` 额度字段

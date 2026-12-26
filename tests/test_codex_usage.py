@@ -4600,6 +4600,139 @@ console.log("CODEX_V160_RECON_ALL_OK");
             self.assertEqual(len(q_evs_n), 1)
             self.assertEqual(q_evs_n[0][0], module.parse_iso_ms(t_later))
 
+    def test_v170_fork_subagent_replay_prefix_stripping(self) -> None:
+        """Regression for v1.7.0: strip Fork/Subagent opening ancestor replay bursts in parser & quota extractor."""
+        from datetime import datetime as _dt
+
+        def _iso(ms: int) -> str:
+            return _dt.fromtimestamp(ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            t0 = int(_dt(2026, 7, 31, 4, 25, 19, tzinfo=timezone.utc).timestamp() * 1000)
+            old_rst = int(_dt(2026, 7, 19, 19, 0, 0, tzinfo=timezone.utc).timestamp())
+            cur_rst = int(_dt(2026, 8, 5, 5, 0, 0, tzinfo=timezone.utc).timestamp())
+
+            # 1) Nested forked subagent with ancestor session_meta + 2 replayed turns in +0..+125ms
+            #    + pre-rollback duplicate token_count at +1500ms + 2 genuine child turns at +11s and +20s
+            f_sub = tmp_dir / "rollout-2026-07-31T12-25-19-00000000-0000-7000-8000-000000000010.jsonl"
+            lines_sub = [
+                json.dumps({"timestamp": _iso(t0), "type": "session_meta", "payload": {"id": "child-sub-1", "forked_from_id": "parent-1"}}),
+                json.dumps({"timestamp": _iso(t0 + 1), "type": "session_meta", "payload": {"id": "parent-1", "forked_from_id": "grand-1"}}),
+                json.dumps({"timestamp": _iso(t0 + 2), "type": "session_meta", "payload": {"id": "grand-1"}}),
+                json.dumps({"timestamp": _iso(t0 + 5), "type": "turn_context", "payload": {"model": "gpt-5.4", "service_tier": "priority", "effort": "high"}}),
+                json.dumps({"timestamp": _iso(t0 + 10), "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "anc_m1"}}),
+                json.dumps({
+                    "timestamp": _iso(t0 + 20),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 100_000, "cached_input_tokens": 80_000, "output_tokens": 2_000, "reasoning_output_tokens": 500, "total_tokens": 102_000},
+                            "last_token_usage": {"input_tokens": 100_000, "cached_input_tokens": 80_000, "output_tokens": 2_000, "reasoning_output_tokens": 500, "total_tokens": 102_000},
+                        },
+                        "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 31.0, "window_minutes": 10080, "resets_at": old_rst}},
+                    },
+                }),
+                json.dumps({"timestamp": _iso(t0 + 80), "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "anc_m2"}}),
+                json.dumps({
+                    "timestamp": _iso(t0 + 125),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 500_000, "cached_input_tokens": 450_000, "output_tokens": 10_000, "reasoning_output_tokens": 2_000, "total_tokens": 510_000},
+                            "last_token_usage": {"input_tokens": 400_000, "cached_input_tokens": 370_000, "output_tokens": 8_000, "reasoning_output_tokens": 1_500, "total_tokens": 408_000},
+                        },
+                        "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 90.0, "window_minutes": 10080, "resets_at": cur_rst}},
+                    },
+                }),
+                # Pre-rollback duplicate flush (identical cumulative total_tokens=510_000, rl=null)
+                json.dumps({
+                    "timestamp": _iso(t0 + 1_500),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 500_000, "cached_input_tokens": 450_000, "output_tokens": 10_000, "reasoning_output_tokens": 2_000, "total_tokens": 510_000},
+                            "last_token_usage": {"input_tokens": 400_000, "cached_input_tokens": 370_000, "output_tokens": 8_000, "reasoning_output_tokens": 1_500, "total_tokens": 408_000},
+                        },
+                        "rate_limits": None,
+                    },
+                }),
+                # Genuine child turn 1 (inherits model=gpt-5.4, service_tier=priority without new turn_context!)
+                json.dumps({"timestamp": _iso(t0 + 5_000), "type": "event_msg", "payload": {"type": "task_started"}}),
+                json.dumps({"timestamp": _iso(t0 + 7_500), "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "child_m1"}}),
+                json.dumps({
+                    "timestamp": _iso(t0 + 11_600),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 528_000, "cached_input_tokens": 470_000, "output_tokens": 10_700, "reasoning_output_tokens": 2_100, "total_tokens": 538_700},
+                            "last_token_usage": {"input_tokens": 28_000, "cached_input_tokens": 20_000, "output_tokens": 700, "reasoning_output_tokens": 100, "total_tokens": 28_700},
+                        },
+                        "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 91.0, "window_minutes": 10080, "resets_at": cur_rst}},
+                    },
+                }),
+                # Genuine child turn 2 (using total_token_usage delta fallback without last_token_usage!)
+                json.dumps({"timestamp": _iso(t0 + 20_000), "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "child_m2"}}),
+                json.dumps({
+                    "timestamp": _iso(t0 + 21_000),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 548_000, "cached_input_tokens": 485_000, "output_tokens": 11_200, "reasoning_output_tokens": 2_200, "total_tokens": 559_200},
+                        },
+                        "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 92.0, "window_minutes": 10080, "resets_at": cur_rst}},
+                    },
+                }),
+            ]
+            f_sub.write_text("\n".join(lines_sub) + "\n", encoding="utf-8")
+
+            recs, quotas = module.parse_rollout_file(f_sub)
+            self.assertEqual(len(recs), 2)
+            # Own thread_id preserved (NOT clobbered by grand-1!)
+            self.assertEqual(recs[0]["thread_id"], "child-sub-1")
+            # Inherited model/tier/effort from replay turn_context preserved!
+            self.assertEqual(recs[0]["raw_model"], "gpt-5.4")
+            self.assertEqual(recs[0]["service_tier"], "priority")
+            self.assertEqual(recs[0]["effort"], "high")
+            # Exact child deltas only (28_000 and 20_000, NOT 100_000 / 400_000 replayed!)
+            self.assertEqual([r["input_total"] for r in recs], [28_000, 20_000])
+            self.assertEqual([r["output"] for r in recs], [700, 500])
+            # Child turn 1 TTFT boundary preserved from task_started (+5_000) and assistant item (+7_500)
+            self.assertEqual(recs[0]["prev_boundary_ms"], t0 + 5_000)
+            self.assertEqual(recs[0]["rollout_last_item_done_ms"], t0 + 7_500)
+            # Ancestor stale item_ids NOT leaked into child turn 1
+            self.assertEqual(recs[0]["item_ids"], ["child_m1"])
+            # Quota transitions skip stale 31% old_rst & replayed 90%, keeping only child's 91% and 92%
+            q_evs = module._extract_quota_transitions_from_file(f_sub, is_zst=False)
+            self.assertEqual(len(q_evs), 2)
+            self.assertEqual([e[3] for e in q_evs], [91.0, 92.0])
+            self.assertTrue(all(e[5] == cur_rst for e in q_evs))
+
+            # 2) Forked session WITHOUT ancestor session_meta: 3 replayed turns at +0/+1/+2ms + 1 child turn at +27s
+            f_noanc = tmp_dir / "rollout-2026-08-17T01-00-04-00000000-0000-7000-8000-000000000011.jsonl"
+            t1 = int(_dt(2026, 8, 17, 1, 0, 4, tzinfo=timezone.utc).timestamp() * 1000)
+            lines_noanc = [
+                json.dumps({"timestamp": _iso(t1), "type": "session_meta", "payload": {"id": "child-noanc", "forked_from_id": "parent-noanc"}}),
+                json.dumps({"timestamp": _iso(t1), "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "p1"}}),
+                json.dumps({"timestamp": _iso(t1 + 1), "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 15_000, "cached_input_tokens": 0, "output_tokens": 500, "total_tokens": 15_500}, "last_token_usage": {"input_tokens": 15_000, "cached_input_tokens": 0, "output_tokens": 500, "total_tokens": 15_500}}, "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 5.0, "window_minutes": 10080, "resets_at": old_rst}}}}),
+                json.dumps({"timestamp": _iso(t1 + 1), "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "p2"}}),
+                json.dumps({"timestamp": _iso(t1 + 2), "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 50_000, "cached_input_tokens": 0, "output_tokens": 1_000, "total_tokens": 51_000}, "last_token_usage": {"input_tokens": 35_000, "cached_input_tokens": 0, "output_tokens": 500, "total_tokens": 35_500}}, "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": old_rst}}}}),
+                json.dumps({"timestamp": _iso(t1 + 25_000), "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "c1"}}),
+                json.dumps({"timestamp": _iso(t1 + 27_500), "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 80_000, "cached_input_tokens": 40_000, "output_tokens": 1_500, "total_tokens": 81_500}, "last_token_usage": {"input_tokens": 30_000, "cached_input_tokens": 40_000, "output_tokens": 500, "total_tokens": 30_500}}, "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 12.0, "window_minutes": 10080, "resets_at": cur_rst}}}}),
+            ]
+            f_noanc.write_text("\n".join(lines_noanc) + "\n", encoding="utf-8")
+            recs2, _ = module.parse_rollout_file(f_noanc)
+            self.assertEqual(len(recs2), 1)
+            self.assertEqual(recs2[0]["input_total"], 30_000)
+            q_evs2 = module._extract_quota_transitions_from_file(f_noanc, is_zst=False)
+            self.assertEqual(len(q_evs2), 1)
+            self.assertEqual(q_evs2[0][3], 12.0)
+
 
 if __name__ == "__main__":
     unittest.main()

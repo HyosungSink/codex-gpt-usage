@@ -49,7 +49,7 @@ from typing import Any, Iterator
 from urllib.parse import quote as url_quote
 
 CACHE_VERSION = 3
-PARSER_REV = 3
+PARSER_REV = 4
 HEATMAP_WEEKS = 32
 HEATMAP_DAYS = HEATMAP_WEEKS * 7
 SERIES_BUCKET_THRESHOLD = 4000
@@ -74,7 +74,7 @@ EXTRA_COLD_SCAN_TTL_SEC = 60.0
 MAX_DECODE_SPEED_TPS = 2000.0
 MIN_VALID_TS_SEC = 946_684_800  # 2000-01-01T00:00:00Z
 MAX_VALID_TS_SEC = 4_102_444_800  # 2100-01-01T00:00:00Z
-QUOTA_TIMELINE_CACHE_VERSION = 2
+QUOTA_TIMELINE_CACHE_VERSION = 3
 QUOTA_TIMELINE_SYNC_BUDGET_SEC = 3.0
 QUOTA_TIMELINE_FLUSH_SEC = 4.0
 QUOTA_TIMELINE_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
@@ -215,6 +215,9 @@ _RE_ABS_PATH = re.compile(
 _RE_ROLLOUT_MONTH = re.compile(r"(20\d{2})[-/](\d{2})(?:[-/](\d{2}))?")
 _RE_ROLLOUT_FILENAME_TS = re.compile(r"rollout-(20\d{2})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-|$)")
 _FLATTENED_TS_DRIFT_MS = 2 * 86_400_000  # >=48h drift from filename (strictly beyond any timezone offset)
+_FORK_REPLAY_LINE_GAP_MS = 500  # consecutive lines in Codex's synchronous fork replay flush arrive <=500ms apart
+_FORK_REPLAY_MAX_SPAN_MS = 15_000  # safety upper bound for total opening replay flush duration
+_FORK_REPLAY_INSTANT_TC_MS = 50  # forked token_count <=50ms after L1 session_meta cannot be a live LLM response
 _RE_VALID_SHARD_MONTH = re.compile(r"^(?:jsonl-)?(?:20\d{2}-(?:0[1-9]|1[0-2])[ab]?|other)$")
 _RE_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _RE_LINE_HEAD_B = re.compile(
@@ -1900,6 +1903,90 @@ class _FlattenedTsTracker:
         return bool(self.first_ts is not None and ts_ms == self.first_ts)
 
 
+class _ForkReplayGuard:
+    """Single-pass detector for Codex Fork / Subagent (thread_spawn) opening ancestor-replay bursts.
+
+    When Codex forks a thread or spawns a forked subagent, older/desktop builds synchronously dump the
+    entire ancestor rollout (ancestor session_meta lines + all historical response_item/token_count/
+    rate_limits lines) at the top of the child file within a continuous <=500ms-per-line burst stamped
+    to the fork instant. Stripping this opening replay prefix eliminates duplicate turns and stale
+    ancestor rate_limits while preserving inherited model/tier context and cumulative token baselines.
+    """
+
+    __slots__ = (
+        "first_ts",
+        "prev_ts",
+        "own_tid",
+        "is_forked",
+        "has_ancestor_meta",
+        "burst_active",
+        "burst_tc_count",
+        "_first_tc_emitted",
+        "_meta_seen_count",
+    )
+
+    def __init__(self) -> None:
+        self.first_ts: int | None = None
+        self.prev_ts: int | None = None
+        self.own_tid: str = ""
+        self.is_forked: bool = False
+        self.has_ancestor_meta: bool = False
+        self.burst_active: bool = True
+        self.burst_tc_count: int = 0
+        self._first_tc_emitted: bool = False
+        self._meta_seen_count: int = 0
+
+    def observe_line_ts(self, ts_ms: int | None) -> None:
+        if not self.burst_active or ts_ms is None or ts_ms <= 0:
+            return
+        if self.first_ts is None:
+            self.first_ts = ts_ms
+            self.prev_ts = ts_ms
+            return
+        dt_prev = ts_ms - (self.prev_ts if self.prev_ts is not None else ts_ms)
+        dt_start = ts_ms - self.first_ts
+        if not (0 <= dt_prev <= _FORK_REPLAY_LINE_GAP_MS and 0 <= dt_start <= _FORK_REPLAY_MAX_SPAN_MS):
+            self.burst_active = False
+        self.prev_ts = ts_ms
+
+    def observe_session_meta(self, sid: str, forked_from_id: str) -> None:
+        self._meta_seen_count += 1
+        if self._meta_seen_count == 1:
+            if sid:
+                self.own_tid = sid
+            if forked_from_id:
+                self.is_forked = True
+        elif self.burst_active:
+            if sid and self.own_tid and sid != self.own_tid:
+                self.has_ancestor_meta = True
+            elif forked_from_id and not self.is_forked:
+                self.is_forked = True
+
+    @property
+    def is_candidate(self) -> bool:
+        return bool(self.burst_active and (self.is_forked or self.has_ancestor_meta))
+
+    def check_token_count(self, ts_ms: int | None) -> tuple[bool, bool]:
+        """Return (skip_current, pop_speculative_first) for a token_count/rate_limits event."""
+        if not self.is_candidate or ts_ms is None or self.first_ts is None:
+            return False, False
+        self.burst_tc_count += 1
+        if self.has_ancestor_meta:
+            pop_prev = bool(self._first_tc_emitted)
+            self._first_tc_emitted = False
+            return True, pop_prev
+        if 0 <= (ts_ms - self.first_ts) <= _FORK_REPLAY_INSTANT_TC_MS:
+            pop_prev = bool(self._first_tc_emitted)
+            self._first_tc_emitted = False
+            return True, pop_prev
+        if self.burst_tc_count >= 2:
+            pop_prev = bool(self.burst_tc_count == 2 and self._first_tc_emitted)
+            self._first_tc_emitted = False
+            return True, pop_prev
+        self._first_tc_emitted = True
+        return False, False
+
+
 def _extract_safe_quota_bucket(raw: Any, *, ts_ms: int | None = None) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -2484,9 +2571,15 @@ def _parse_rollout_bytes_iter(
 
     is_resumed = resume_state is not None and "tur_records" in resume_state
     ts_tracker = _FlattenedTsTracker(path) if not is_resumed else None
+    fork_guard = (
+        resume_state.get("fork_guard")
+        if (is_resumed and isinstance(resume_state.get("fork_guard"), _ForkReplayGuard))
+        else _ForkReplayGuard()
+    )
     tc_cand_offs: list[int] = []
     tur_cand_offs: list[int] = []
     q_cand_meta: dict[str, tuple[int, int, int, int]] = {}
+    speculative_q_lids: set[str] = set()
 
     if is_resumed:
         tur_records: list[dict[str, Any]] = resume_state["tur_records"]
@@ -2658,8 +2751,12 @@ def _parse_rollout_bytes_iter(
         head = head_part[:512]
         m_head = _RE_LINE_HEAD_B.match(head)
         if m_head is not None:
-            if ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand):
-                ts_tracker.observe_line_ts(parse_iso_ms(m_head.group(1).decode("ascii", "ignore")))
+            if fork_guard.burst_active or (ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand)):
+                ts_head = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
+                if fork_guard.burst_active:
+                    fork_guard.observe_line_ts(ts_head)
+                if ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand):
+                    ts_tracker.observe_line_ts(ts_head)
             ev_b = m_head.group(2)
             if ev_b not in (b"token_usage_record", b"turn_context", b"session_meta", b"response_item", b"event_msg"):
                 continue
@@ -2768,8 +2865,11 @@ def _parse_rollout_bytes_iter(
             continue
 
         ts_ms = parse_iso_ms(obj.get("timestamp"))
-        if m_head is None and ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand):
-            ts_tracker.observe_line_ts(ts_ms)
+        if m_head is None:
+            if fork_guard.burst_active:
+                fork_guard.observe_line_ts(ts_ms)
+            if ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand):
+                ts_tracker.observe_line_ts(ts_ms)
         ev_type = obj.get("type")
         payload = obj.get("payload")
         if not isinstance(payload, dict):
@@ -2778,9 +2878,12 @@ def _parse_rollout_bytes_iter(
 
         if ev_type == "session_meta":
             sid = _clean_str(payload.get("id") or payload.get("session_id") or "", 96).strip()
-            if sid:
+            fk_id = _clean_str(payload.get("forked_from_id") or "", 96).strip()
+            fork_guard.observe_session_meta(sid, fk_id)
+            # Keep the file's own first session_meta id (don't let replayed ancestor session_meta clobber it)
+            if sid and not thread_id:
                 thread_id = sid
-            if _clean_str(payload.get("forked_from_id") or "", 96).strip():
+            if fk_id:
                 is_forked = True
             orig = _clean_str(payload.get("originator") or "", 64).strip()
             if orig:
@@ -2862,6 +2965,39 @@ def _parse_rollout_bytes_iter(
 
         if ev_type == "event_msg" and ptype == "token_count":
             rl = payload.get("rate_limits")
+            info = payload.get("info")
+            skip_fork_replay, pop_speculative_first = fork_guard.check_token_count(ts_ms)
+            if pop_speculative_first:
+                if tc_records:
+                    tc_records.pop()
+                    if tc_cand_offs:
+                        tc_cand_offs.pop()
+                    tc_step_seq = max(0, tc_step_seq - 1)
+                for s_lid in speculative_q_lids:
+                    quotas_by_id.pop(s_lid, None)
+                    q_cand_meta.pop(s_lid, None)
+                speculative_q_lids.clear()
+            if skip_fork_replay:
+                # Preserve cumulative baseline from ancestor replay so the child's own first turn
+                # emits only its real delta (and pre-rollback duplicates with equal totals are skipped).
+                if isinstance(info, dict):
+                    tot_u_r = info.get("total_token_usage")
+                    if isinstance(tot_u_r, dict):
+                        tot_tok_r = _safe_int(tot_u_r.get("total_tokens"), 0)
+                        if tot_tok_r > 0:
+                            tc_prev_total_tokens = tot_tok_r
+                            tc_prev_totals = {
+                                "in": _safe_int(tot_u_r.get("input_tokens"), 0),
+                                "cr": _safe_int(tot_u_r.get("cached_input_tokens"), 0),
+                                "cw": _safe_int(tot_u_r.get("cache_write_input_tokens"), 0),
+                                "out": _safe_int(tot_u_r.get("output_tokens"), 0),
+                                "reas": _safe_int(tot_u_r.get("reasoning_output_tokens"), 0),
+                            }
+                _reset_turn_items(tc_acc)
+                _reset_turn_items(tur_acc)
+                tc_first_abort_candidate_ts = None
+                continue
+
             cand_off_ms = 0
             if ts_tracker is not None and ts_tracker.cand:
                 cand_off_ms = ts_tracker.advance_from_rate_limits(rl) if isinstance(rl, dict) else ts_tracker.off_ms
@@ -2883,6 +3019,8 @@ def _parse_rollout_bytes_iter(
                             "secondary": sec,
                             "credits": cred,
                         }
+                        if fork_guard._first_tc_emitted and prev_q is None:
+                            speculative_q_lids.add(lid)
                         if ts_tracker is not None and ts_tracker.cand:
                             q_cand_meta[lid] = (
                                 ts_ms,
@@ -2891,7 +3029,6 @@ def _parse_rollout_bytes_iter(
                                 _extract_resets_in_seconds(sec_raw_q),
                             )
             # Collect legacy token_count fallback independently (only returned if 0 token_usage_record in file)
-            info = payload.get("info")
             if isinstance(info, dict) and ts_ms is not None:
                 tot_u = info.get("total_token_usage")
                 last_u = info.get("last_token_usage")
@@ -3001,6 +3138,9 @@ def _parse_rollout_bytes_iter(
             continue
 
         if ev_type == "token_usage_record" and ts_ms is not None:
+            if fork_guard.burst_active and fork_guard.has_ancestor_meta:
+                _reset_turn_items(tur_acc)
+                continue
             usage = payload.get("usage")
             if not isinstance(usage, dict):
                 continue
@@ -3102,6 +3242,7 @@ def _parse_rollout_bytes_iter(
         resume_state["tc_prev_totals"] = tc_prev_totals
         resume_state["is_forked"] = is_forked
         resume_state["tc_first_abort_candidate_ts"] = tc_first_abort_candidate_ts
+        resume_state["fork_guard"] = fork_guard
     return (tur_records if tur_records else tc_records), quotas_by_id
 
 
@@ -7369,6 +7510,8 @@ def _extract_quota_transitions_from_file(
     last_emitted_by_lid: dict[str, list[Any]] = {}
     last_seen_by_lid: dict[str, list[Any]] = {}
     ts_tracker = _FlattenedTsTracker(path)
+    fork_guard = _ForkReplayGuard()
+    line_num = 0
     cand_raw_rows: list[tuple[int, int, str, str, float | None, int, int, int, float | None, int, int, int, float | None]] = []
 
     def _emit_transition(
@@ -7416,17 +7559,47 @@ def _extract_quota_transitions_from_file(
         last_seen_by_lid[lid] = rec
 
     def _consume_line(raw: bytes) -> None:
-        if ts_tracker.first_ts is None or ts_tracker.cand:
+        nonlocal line_num
+        line_num += 1
+        need_head_ts = (
+            ts_tracker.first_ts is None
+            or ts_tracker.cand
+            or (fork_guard.burst_active and (line_num <= 2 or fork_guard.is_forked or fork_guard.has_ancestor_meta))
+        )
+        if need_head_ts:
             m_head = _RE_LINE_HEAD_B.match(raw[:256])
+            ts_fast: int | None = None
+            ev_fast: bytes | None = None
             if m_head is not None:
-                ts_tracker.observe_line_ts(parse_iso_ms(m_head.group(1).decode("ascii", "ignore")))
-            elif ts_tracker.first_ts is None and b'"timestamp"' in raw[:512] and len(raw) <= MAX_ROLLOUT_LINE_BYTES:
+                ts_fast = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
+                ev_fast = m_head.group(2)
+            elif line_num <= 2 and b'"timestamp"' in raw[:512] and len(raw) <= MAX_ROLLOUT_LINE_BYTES:
                 try:
                     head_obj = json.loads(raw)
                     if isinstance(head_obj, dict):
-                        ts_tracker.observe_line_ts(parse_iso_ms(head_obj.get("timestamp")))
+                        ts_fast = parse_iso_ms(head_obj.get("timestamp"))
+                        if head_obj.get("type") == "session_meta":
+                            ev_fast = b"session_meta"
                 except (ValueError, UnicodeDecodeError):
                     pass
+            if ts_tracker.first_ts is None or ts_tracker.cand:
+                ts_tracker.observe_line_ts(ts_fast)
+            if fork_guard.burst_active and (line_num <= 2 or fork_guard.is_forked or fork_guard.has_ancestor_meta):
+                fork_guard.observe_line_ts(ts_fast)
+                if ev_fast == b"session_meta" and len(raw) <= MAX_ROLLOUT_LINE_BYTES:
+                    try:
+                        sm_obj = json.loads(raw)
+                        sm_p = sm_obj.get("payload") if isinstance(sm_obj, dict) else None
+                        if isinstance(sm_p, dict):
+                            fork_guard.observe_session_meta(
+                                _clean_str(sm_p.get("id") or sm_p.get("session_id") or "", 96).strip(),
+                                _clean_str(sm_p.get("forked_from_id") or "", 96).strip(),
+                            )
+                    except (ValueError, UnicodeDecodeError):
+                        pass
+            elif line_num == 2 and not fork_guard.is_forked and not fork_guard.has_ancestor_meta:
+                # Non-forked file without an ancestor session_meta on L2: stop burst tracking for zero overhead
+                fork_guard.burst_active = False
         if b'"rate_limits"' not in raw:
             return
         if len(raw) > MAX_ROLLOUT_LINE_BYTES:
@@ -7446,6 +7619,21 @@ def _extract_quota_transitions_from_file(
         ts_ms = parse_iso_ms(obj.get("timestamp"))
         if ts_ms is None or ts_ms <= 0:
             return
+        if fork_guard.is_candidate:
+            skip_fork_replay, pop_speculative_first = fork_guard.check_token_count(ts_ms)
+            if pop_speculative_first:
+                if ts_tracker.cand:
+                    if cand_raw_rows:
+                        cand_raw_rows.pop()
+                elif events:
+                    popped = events.pop()
+                    p_lid = popped[1]
+                    if last_emitted_by_lid.get(p_lid) is popped:
+                        last_emitted_by_lid.pop(p_lid, None)
+                    if last_seen_by_lid.get(p_lid) is popped:
+                        last_seen_by_lid.pop(p_lid, None)
+            if skip_fork_replay:
+                return
         prim_raw = rl.get("primary")
         sec_raw = rl.get("secondary")
         cred_raw = rl.get("credits")
