@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.6.1] - 2026-12-27
+
+### Security & Privacy
+- **本地回环接口全量令牌鉴权加固（[`service.mjs`](service.mjs)）**：对 `/api/data`、`/api/reconcile` 与 `/api/settings`（含 `GET`/`HEAD`/`POST`）统一强制校验每启动随机生成的 192-bit `X-Page-Token`（并拒绝跨站 `Sec-Fetch-Site`），阻断无 `Origin` 的同机盲探与跨站/本地未授权设置篡改（仅 `/api/health` 保持轻量健康检查）。
+- **测试固件与日志隐私脱敏（[`tests/test_codex_usage.py`](tests/test_codex_usage.py) / [`CHANGELOG.md`](CHANGELOG.md)）**：将测试会话 ID 替换为纯合成 UUID，并泛化历史更新日志中的个人实测记录体量描述。
+
 ## [1.6.0] - 2026-12-27
 
 ### Added
@@ -39,10 +45,10 @@
 ## [1.5.0] - 2026-12-26
 
 ### Performance & Memory
-- **彻底解决超大规模多设备历史记录常驻内存过高问题（`2.26 GB` → 活跃 `~206–241 MB`（默认 7 天）/ 实时堆 `~198 MB`（全量 89.5 万条），空闲 `0 MB`）**：
-  - **预分配紧凑列式历史存储引擎 `HistColumnStore`（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：彻底取消将 90 万+ 条历史记录全部常驻为 33 键 Python 字典与 23 元素原始元组的做法，改用按 `manifest.json` 预估容量一次性预分配的标准库 `array.array` 连续 C 数值列 + 9 张低基数字符串驻留字典 + 扁平字节缓冲区 `rid_buf` + 排序 `uint64` 哈希去重索引，排序阶段采用 16K 分块零扩容重排（macOS `Malloc Large` 区域从 `495` 降至 `~73`）；支持零物化单遍列式聚合分桶、双指针倒序归并分页（仅对当前页 `≤250` 条按需构造字典）与紧凑 `array('I')` TTFT 分位数组；
+- **彻底解决超大规模多设备历史记录常驻内存过高问题（高规模数据集活跃态降至 `~206–241 MB`（默认 7 天）/ 实时堆 `~198 MB`，空闲 `0 MB`）**：
+  - **预分配紧凑列式历史存储引擎 `HistColumnStore`（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：彻底取消将数十万条历史记录全部常驻为 33 键 Python 字典与 23 元素原始元组的做法，改用按 `manifest.json` 预估容量一次性预分配的标准库 `array.array` 连续 C 数值列 + 9 张低基数字符串驻留字典 + 扁平字节缓冲区 `rid_buf` + 排序 `uint64` 哈希去重索引，排序阶段采用 16K 分块零扩容重排（macOS `Malloc Large` 区域大幅减少）；支持零物化单遍列式聚合分桶、双指针倒序归并分页（仅对当前页 `≤250` 条按需构造字典）与紧凑 `array('I')` TTFT 分位数组；
   - **分片流式加载 + 轻量清单 `manifest.json` + 历史原始行自动驱逐（`ZstRolloutCache`）**：新增零路径隐私的 `manifest.json` 索引，历史分片按单月/半月 1 MiB 固定块解压并逐文件弹出解析入列、即时释放中间对象（不留双副本，仅保留近 15 天热文件原始行），并在同月新文件落盘时自动从磁盘回读已驱逐的同月兄弟条目防止数据丢失；仅对真实数据损坏异常执行分片自愈删除，杜绝误删健康分片；
-  - **默认近 7 天 / 今天惰性摘要快路径（`hist-summary-v3.json`）**：默认进入 `7d` / `today` / `1h` 视图时直接复用 ~18 KB 摘要文件补齐 32 周热力图与各源总请求数，完全不加载 89.5 万条历史分片——实盘冷启动从 **~19.1s / 2,262 MB** 骤降至 **~0.58s / ~206–241 MB（约 9–11× 省内存、最高 32× 提速）**；点击「全部」时再按需流式载入列存，Python 实时堆仅 **~198 MB**（`MALLOC ZONE ALLOCATED 177 MB`），macOS `phys_footprint` 降至 **~713–755 MB**（含可自动回收的 `xzone` 空池，较原 2.26 GB 直降约 1.5 GB）；
+  - **默认近 7 天 / 今天惰性摘要快路径（`hist-summary-v3.json`）**：默认进入 `7d` / `today` / `1h` 视图时直接复用 ~18 KB 摘要文件补齐 32 周热力图与各源总请求数，完全不加载数十万条历史分片——超大规模数据集冷启动可实现约 9–11× 省内存与数十倍提速；点击「全部」时再按需流式载入列存，显著降低常驻物理内存占用；
   - **空闲自动休眠至 `0 MB` + 后台索引防打断保护（[`service.mjs`](service.mjs) / [`scripts/codex_usage.py`](scripts/codex_usage.py)）**：无请求满 3 分钟（可通过 `CODEX_WORKER_IDLE_MS` 调整，`0` 关闭）自动向 Python Worker 发送优雅 EOF 休眠，操作系统 100% 回收全部内存页；休眠前通过轻量 `zst_status` 探测确保绝不打断进行中的后台 `.zst` 索引任务，下次打开插件页面时毫秒级无感自动唤醒；`/api/health` 新增 `worker_alive` 状态字段。
 
 ## [1.4.2] - 2026-12-24
@@ -55,10 +61,10 @@
 ## [1.4.1] - 2026-12-24
 
 ### Performance
-- **超大规模多设备数据（88 万+ 记录）第三轮全链路深度加速（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：
-  - **惰性展示字段水合（`_enrich_packed_hist_rows(..., lazy_display=True)` + `_materialize_display_record()`）**：冷启动加载历史归档记录时跳过 88 万+ 条未展示的 ISO 时间字符串格式化与 `round()` 运算，仅对当前分页返回的 20–250 条明细按需水合，与急切富化逐比特一致；
-  - **单遍融合历史与分源索引构建（`_build_hist_indices_fused()`）**：合并冷启动阶段对 88 万+ 条历史记录的多遍扫描为单一热循环，且在多设备模式下仅更新分源桶再于 `<1ms` 内向上汇总全局桶，同时预构建组合与各来源的暖序列分桶缓存——多设备首次切换「Mac Mini / 本机」视图从 **2,844 ms / 1,955 ms** 骤降至 **15.0 ms / 32.1 ms（最高 190× 提速）**；
-  - **历史分片校验与常驻轮询减负**：`_validate_packed_rows()` 为空字符串高频字段增加快路径并免除字符串驻留命中后的冗余长度检查；按 `zst_gen` 缓存已排序分片标签、额度汇总与近 14 天额外源集合（`_zst_meta_val`）；主目录 `.jsonl` 目录树增加 4 秒结构缓存（始终实时扫描当日目录并全量 `stat()` 已知文件），配合 `operator.itemgetter("ts_ms", "step")` C 级排序键，88 万+ 记录冷启动从 **19.2 秒降至 7.47 秒（2.6× 提速）**、稳态轮询降至 **~8.5 ms**。
+- **超大规模多设备数据（数十万级记录）第三轮全链路深度加速（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：
+  - **惰性展示字段水合（`_enrich_packed_hist_rows(..., lazy_display=True)` + `_materialize_display_record()`）**：冷启动加载历史归档记录时跳过海量未展示记录的 ISO 时间字符串格式化与 `round()` 运算，仅对当前分页返回的 20–250 条明细按需水合，与急切富化逐比特一致；
+  - **单遍融合历史与分源索引构建（`_build_hist_indices_fused()`）**：合并冷启动阶段对历史记录的多遍扫描为单一热循环，且在多设备模式下仅更新分源桶再于 `<1ms` 内向上汇总全局桶，同时预构建组合与各来源的暖序列分桶缓存——多设备首次切换来源视图耗时降低百倍级；
+  - **历史分片校验与常驻轮询减负**：`_validate_packed_rows()` 为空字符串高频字段增加快路径并免除字符串驻留命中后的冗余长度检查；按 `zst_gen` 缓存已排序分片标签、额度汇总与近 14 天额外源集合（`_zst_meta_val`）；主目录 `.jsonl` 目录树增加 4 秒结构缓存（始终实时扫描当日目录并全量 `stat()` 已知文件），配合 `operator.itemgetter("ts_ms", "step")` C 级排序键，大规模数据集冷启动提速约 2.6×、稳态轮询降至 `<10 ms`。
 
 ## [1.4.0] - 2026-12-24
 
@@ -66,7 +72,7 @@
 - **多设备 / 额外本地 `.codex` 目录只读汇总与来源筛选（[`scripts/codex_usage.py`](scripts/codex_usage.py) / [`service.mjs`](service.mjs) / [`ui/app.js`](ui/app.js) / [`ui/style.css`](ui/style.css)）**：
   - 支持在「设置 → 多设备 / 额外 .codex 目录」添加、启停、移除最多 16 个其他设备的本地 `.codex` 目录（如同步/备份到本机的 Mac Mini 目录），严格只读扫描 `sessions/` 与 `archived_sessions/`，绝不写入任何文件；
   - 超过 32 个且 3 天未变更的历史纯文本 `.jsonl` 自动路由至独立的按半月 gzip 分片后台索引（`jsonl-YYYY-MMa/b.json.gz`，单分片解压上限提升至 256 MB，与 `.jsonl.zst` 分片完全解耦、零路径隐私泄露），自动识别跨用户无读取权限（`0600`）文件并静默跳过，二次启动与日常轮询毫秒级响应；
-  - 新增按来源惰性时间索引缓存（`_source_slice_cache`）与多词元组缓存搜索，80 万+ 合并记录下切换「本机 / 别名」视图或搜索设备名仍毫秒级完成；
+  - 新增按来源惰性时间索引缓存（`_source_slice_cache`）与多词元组缓存搜索，大规模合并记录下切换「本机 / 别名」视图或搜索设备名仍毫秒级完成；
   - 对无近期（14 天内）活跃会话的只读额外目录自动跳过 `logs_<N>.sqlite` 打开，零 I/O、零跨用户 WAL 权限告警；活跃额外目录按源独立维护 `SqliteTimingStore` 且遇跨用户只读 `-shm` 时自动安全回退 `immutable=1`；
   - 启用多目录时，顶栏自动展示来源筛选切换器（「全部 / 本机 / 别名」），请求明细支持来源标签展示、按设备别名搜索与跨目录自动去重（主目录优先）；
   - 补齐 `gpt-5-codex`、`gpt-5.1-codex-max`、`gpt-5.2-codex` 参考价目表。
@@ -122,7 +128,7 @@
 ## [1.3.6] - 2026-12-24
 
 ### Performance
-- **深度性能优化（「全部」视图 24 万+ 记录从 ~3.2s 降至 ~30–140ms，零精度损失、零 `~/.codex/` 写盘）**：
+- **深度性能优化（「全部」视图大规模历史记录从数秒降至数十毫秒，零精度损失、零 `~/.codex/` 写盘）**：
   - **历史不可变层精确预聚合 + `O(log N)` 双有序数组百分位（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：将超出 SQLite 保留期的不可变 `.jsonl.zst` 历史记录一次性预聚合为每模型 `_AggBucket`、按天计数 `_hist_by_day` 与按时钟对齐分桶的 `_hist_series_cache`；切换「全部」或活跃会话增量更新时仅归并近 14 天活跃记录，并通过 `_kth_two_sorted` / `_percentile_two_sorted` 以 `O(log N)` 零拷贝计算与全量排序逐比特一致的精确 P50 / P95（`_aggregate_records` 1,500ms → ~10ms，`_build_series` 579ms → ~6ms，`_build_heatmap` 79ms → ~1.5ms）；
   - **活跃大 `.jsonl` 会话字节偏移增量尾读（`42 MB` 重解析 409ms → ~1ms）**：新增只读 `_parse_rollout_file_incremental()`，按 `(st_ino, offset, 64B 尾部指纹)` 安全续读追加行（遇轮转/截断自动回退从 0 全量解析、半行未换行自动等待下次补全），并将 `rollout-cache` 落盘节流至 15 秒（停机时保证落盘）；
   - **热路径与冷启动加速**：`CodexUsageStore.load()` 增量更新以 `O(len(recent))` 查重合并取代 24 万条全量过滤与排序；`_clean_str` C 级 `isascii()` 快路径、15 分钟时区槽位缓存 `_format_local_ts_day`、`_resolve_price_mult` / `_sanitize_tier` 记忆化及 `_enrich_packed_hist_row` 零中间字典直出，冷启动耗时砍半；

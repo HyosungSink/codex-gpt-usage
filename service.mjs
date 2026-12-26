@@ -1399,6 +1399,10 @@ export async function startServer({ port = 3499 } = {}) {
 
       if (url.pathname === "/api/settings") {
         if (method === "GET" || method === "HEAD") {
+          if (!tokenOk || disallowedFetchSite || (rawOrigin && !reqOrigin && forwardedInfo.hasForwardedHeaders)) {
+            sendJson(res, 403, { error: "forbidden origin" }, "", headOnly);
+            return;
+          }
           try {
             const data = await getSettings();
             sendJson(res, 200, data, reqOrigin, headOnly);
@@ -1408,10 +1412,10 @@ export async function startServer({ port = 3499 } = {}) {
           return;
         }
         if (method === "POST") {
-          // Plain-HTTP LAN `magpie web` omits Sec-Fetch-Site (non-secure context); enforce 192-bit X-Page-Token,
+          // Enforce per-boot 192-bit X-Page-Token on ALL state-changing POST requests (blocks origin-less local CSRF/probing),
           // reject cross-site/same-site fetch metadata, and fail closed whenever forwarded headers were present (valid or malformed).
           const sameOriginTokenAuth = Boolean(tokenOk && !disallowedFetchSite && !forwardedInfo.hasForwardedHeaders);
-          if (((rawOrigin && !reqOrigin) && !sameOriginTokenAuth) || (!reqOrigin && !sameOriginTokenAuth && disallowedFetchSite)) {
+          if (!tokenOk || disallowedFetchSite || (rawOrigin && !reqOrigin && !sameOriginTokenAuth)) {
             sendJson(res, 403, { error: "forbidden origin" });
             return;
           }
@@ -1471,6 +1475,10 @@ export async function startServer({ port = 3499 } = {}) {
       }
 
       if (url.pathname === "/api/data") {
+        if (!tokenOk || disallowedFetchSite || (rawOrigin && !reqOrigin && forwardedInfo.hasForwardedHeaders)) {
+          sendJson(res, 403, { error: "forbidden origin" }, "", headOnly);
+          return;
+        }
         try {
           const freshParam = url.searchParams.get("fresh") || url.searchParams.get("bypass_cache") || "";
           const data = await queryReport({
@@ -1492,6 +1500,10 @@ export async function startServer({ port = 3499 } = {}) {
       }
 
       if (url.pathname === "/api/reconcile") {
+        if (!tokenOk || disallowedFetchSite || (rawOrigin && !reqOrigin && forwardedInfo.hasForwardedHeaders)) {
+          sendJson(res, 403, { error: "forbidden origin" }, "", headOnly);
+          return;
+        }
         try {
           const freshParam = url.searchParams.get("fresh") || url.searchParams.get("bypass_cache") || "";
           const data = await queryReconcile({
@@ -1623,5 +1635,5 @@ export async function startServer({ port = 3499 } = {}) {
     return stopPromise;
   };
 
-  return { port: actualPort, url: `http://127.0.0.1:${actualPort}/`, server, stop };
+  return { port: actualPort, url: `http://127.0.0.1:${actualPort}/`, pageToken, server, stop };
 }

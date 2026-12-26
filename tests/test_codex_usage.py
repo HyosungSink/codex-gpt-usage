@@ -788,16 +788,26 @@ try {
   });
   assert.equal(badSameSite.status, 403);
 
+  // Origin-less requests WITHOUT X-Page-Token must be rejected (403) on /api/data, /api/reconcile, /api/settings (GET & POST)
+  assert.equal((await fetch(`http://127.0.0.1:${s2.port}/api/data?period=today`)).status, 403);
+  assert.equal((await fetch(`http://127.0.0.1:${s2.port}/api/reconcile?period=today`)).status, 403);
+  assert.equal((await fetch(`http://127.0.0.1:${s2.port}/api/settings`)).status, 403);
+  assert.equal((await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ use_logs_sqlite: false }),
+  })).status, 403);
+
   const badMime = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
-    headers: { "Content-Type": "text/plain; x=application/json" },
+    headers: { "Content-Type": "text/plain; x=application/json", "X-Page-Token": pageToken },
     body: JSON.stringify({ use_logs_sqlite: false }),
   });
   assert.equal(badMime.status, 415);
 
   const tooBig = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Page-Token": pageToken },
     body: JSON.stringify({ pad: "x".repeat(40000) }),
   });
   assert.equal(tooBig.status, 413);
@@ -805,7 +815,7 @@ try {
   // Valid loopback POST + GET /api/data reflects saved settings
   const okSave = await fetch(`http://127.0.0.1:${s2.port}/api/settings`, {
     method: "POST",
-    headers: { "Content-Type": "application/json; charset=utf-8", Origin: `http://[::1]:${s2.port}`, "Sec-Fetch-Site": "cross-site" },
+    headers: { "Content-Type": "application/json; charset=utf-8", Origin: `http://[::1]:${s2.port}`, "X-Page-Token": pageToken },
     body: JSON.stringify({ use_logs_sqlite: false, rows_per_page: 35 }),
   });
   assert.equal(okSave.status, 200);
@@ -813,7 +823,7 @@ try {
   assert.equal(saved.use_logs_sqlite, false);
   assert.equal(saved.rows_per_page, 35);
 
-  const dataRes = await (await fetch(`http://127.0.0.1:${s2.port}/api/data?period=today`)).json();
+  const dataRes = await (await fetch(`http://127.0.0.1:${s2.port}/api/data?period=today`, { headers: { "X-Page-Token": pageToken } })).json();
   assert.equal(dataRes.sqlite.mode, "disabled");
   assert.equal(dataRes.settings.rows_per_page, 35);
   assert.equal(typeof dataRes.zst, "object");
@@ -836,7 +846,7 @@ try {
   assert.equal(iconResp.status, 200);
   assert.equal(iconResp.headers.get("content-security-policy"), "default-src 'none'");
 
-  const clampedRes = await (await fetch(`http://127.0.0.1:${s2.port}/api/data?period=today&limit=0.5&offset=999999999999999`)).json();
+  const clampedRes = await (await fetch(`http://127.0.0.1:${s2.port}/api/data?period=today&limit=0.5&offset=999999999999999`, { headers: { "X-Page-Token": pageToken } })).json();
   assert.equal(clampedRes.requests_limit, 1);
   assert.ok(clampedRes.requests_offset <= 10_000_000);
 
@@ -948,7 +958,7 @@ try {
   const rawA = await startServer({ port: 0 });
   const rawB = await startServer({ port: 0 });
   // Spawn a live worker on rawB before calling stale rawA.stop()
-  const rLiveB = await fetch(`http://127.0.0.1:${rawB.port}/api/data?period=today`);
+  const rLiveB = await fetch(`http://127.0.0.1:${rawB.port}/api/data?period=today`, { headers: { "X-Page-Token": rawB.pageToken } });
   assert.equal(rLiveB.status, 200);
   const tStaleStop = Date.now();
   await rawA.stop();
@@ -1956,14 +1966,14 @@ import { startServer } from "./service.mjs";
 const s = await startServer({ port: 0 });
 try {
   const t0 = Date.now();
-  const r = await fetch(`http://127.0.0.1:${s.port}/api/data?period=today`);
+  const r = await fetch(`http://127.0.0.1:${s.port}/api/data?period=today`, { headers: { "X-Page-Token": s.pageToken } });
   const elapsed = Date.now() - t0;
   assert.equal(r.status, 500);
   const body = await r.json();
   assert.match(String(body.error || ""), /ENOENT|spawn/i);
   assert.ok(elapsed < 1500, `Expected fast fail on ENOENT, took ${elapsed}ms`);
   // Trigger same-tick spawn fail followed immediately by s.stop()
-  const pFail = fetch(`http://127.0.0.1:${s.port}/api/data?period=today`).catch(() => null);
+  const pFail = fetch(`http://127.0.0.1:${s.port}/api/data?period=today`, { headers: { "X-Page-Token": s.pageToken } }).catch(() => null);
   const ts = Date.now();
   await s.stop();
   const stopMs = Date.now() - ts;
@@ -3502,7 +3512,7 @@ try {
   assert.equal(h0.worker_alive, false, "Codex service must not spawn worker eagerly at boot");
 
   // First query wakes worker
-  const r1 = await fetch(`http://127.0.0.1:${srv.port}/api/data?period=7d`);
+  const r1 = await fetch(`http://127.0.0.1:${srv.port}/api/data?period=7d`, { headers: { "X-Page-Token": srv.pageToken } });
   assert.equal(r1.status, 200);
   const d1 = await r1.json();
   assert.equal(d1.totals.requests, 3);
@@ -3522,7 +3532,7 @@ try {
   assert.equal(slept, true, "Worker did not auto-sleep after idle timeout");
 
   // Next request transparently respawns worker and returns exact data
-  const r2 = await fetch(`http://127.0.0.1:${srv.port}/api/data?period=7d`);
+  const r2 = await fetch(`http://127.0.0.1:${srv.port}/api/data?period=7d`, { headers: { "X-Page-Token": srv.pageToken } });
   assert.equal(r2.status, 200);
   const d2 = await r2.json();
   assert.equal(d2.totals.requests, 3);
@@ -3724,7 +3734,7 @@ try {
   }));
   const rOk = await fetch(`${srv.url}api/settings`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Page-Token": srv.pageToken },
     body: JSON.stringify({ extra_codex_homes: bigValid }),
   });
   assert.equal(rOk.status, 200, "16 long extra_codex_homes (~11KB) should be accepted");
@@ -4118,15 +4128,16 @@ try {
   assert.equal(rStale.status, 401);
   assert.equal((await rStale.json()).reload_required, true);
 
-  // Valid GET /api/reconcile & /api/data
-  const rOk = await fetch(`${srv.url}api/reconcile?period=all`);
+  // Valid GET /api/reconcile & /api/data (requires X-Page-Token)
+  assert.equal((await fetch(`${srv.url}api/reconcile?period=all`)).status, 403);
+  const rOk = await fetch(`${srv.url}api/reconcile?period=all`, { headers: { "X-Page-Token": srv.pageToken } });
   assert.equal(rOk.status, 200);
   reconPayload = await rOk.json();
   assert.equal(reconPayload.has_data, true);
   assert.ok(Array.isArray(reconPayload.series) && reconPayload.series.length >= 2);
   assert.ok(reconPayload.credits_ledger && reconPayload.credits_ledger.avg_usd_per_credit > 0.039);
 
-  const rData = await fetch(`${srv.url}api/data?period=all`);
+  const rData = await fetch(`${srv.url}api/data?period=all`, { headers: { "X-Page-Token": srv.pageToken } });
   assert.equal(rData.status, 200);
   dataPayload = await rData.json();
 } finally {
