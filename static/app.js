@@ -59,6 +59,7 @@
         speedTitle: "真实解码速度",
         speedSub: (dur, hit, n) => `平均总耗时 ${dur} · 缓存命中 ${hit} · ${n} 次稳态测速`,
         mixTitle: "Token 构成与费用",
+        tokenTotalSub: "总计",
         estCost: "参考费用",
         cacheRead: "缓存命中",
         cacheWrite: "缓存写入",
@@ -458,6 +459,7 @@
         speedTitle: "True Decode Speed",
         speedSub: (dur, hit, n) => `Avg duration ${dur} · Cache hit ${hit} · ${n} timed calls`,
         mixTitle: "Token Mix & Cost",
+        tokenTotalSub: "Total",
         estCost: "Est. Cost",
         cacheRead: "Cache Hit",
         cacheWrite: "Cache Write",
@@ -892,10 +894,24 @@
     return base === "—" ? "—" : `${base}${unknown > 0 ? "+" : ""}`;
   }
 
-  function pct(v) {
+  function pct(v, digits = 1) {
     const n = Number(v);
-    if (!Number.isFinite(n)) return "0.0%";
-    return `${(n * 100).toFixed(1)}%`;
+    if (!Number.isFinite(n)) return `${(0).toFixed(digits)}%`;
+    return `${(n * 100).toFixed(digits)}%`;
+  }
+
+  function describeDonutSlice(cx, cy, rOuter, rInner, startDeg, endDeg) {
+    const rad = (d) => (d * Math.PI) / 180;
+    const largeArc = endDeg - startDeg > 180 ? 1 : 0;
+    const x1 = cx + rOuter * Math.cos(rad(startDeg));
+    const y1 = cy + rOuter * Math.sin(rad(startDeg));
+    const x2 = cx + rOuter * Math.cos(rad(endDeg));
+    const y2 = cy + rOuter * Math.sin(rad(endDeg));
+    const x3 = cx + rInner * Math.cos(rad(endDeg));
+    const y3 = cy + rInner * Math.sin(rad(endDeg));
+    const x4 = cx + rInner * Math.cos(rad(startDeg));
+    const y4 = cy + rInner * Math.sin(rad(startDeg));
+    return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${rOuter} ${rOuter} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} L ${x3.toFixed(2)} ${y3.toFixed(2)} A ${rInner} ${rInner} 0 ${largeArc} 0 ${x4.toFixed(2)} ${y4.toFixed(2)} Z`;
   }
 
   function fmtSec(ms, lang) {
@@ -2556,53 +2572,78 @@
           </span>
         </button>`).join("");
 
-      // Token Mix Donut (exact circumference normalization + cache_write slice)
-      const slices = [
-        { key: "cr", label: tr.kpi.cacheRead, val: Number(tot.cache_read || 0), color: dark ? "#34d399" : "#059669" },
-        { key: "in", label: tr.kpi.uncachedIn, val: Number(tot.input_uncached || 0), color: dark ? "#818cf8" : "#4338ca" },
+      // Token Mix Donut (Gemini-style interactive SVG wedges + bi-directional legend hover)
+      const rawSlices = [
+        { key: "cr", label: tr.kpi.cacheRead, val: Number(tot.cache_read || 0), color: dark ? "#34d399" : "#10b981" },
+        { key: "in", label: tr.kpi.uncachedIn, val: Number(tot.input_uncached || 0), color: dark ? "#818cf8" : "#6366f1" },
       ];
       if (Number(tot.cache_write || 0) > 0) {
-        slices.push({ key: "cw", label: tr.kpi.cacheWrite, val: Number(tot.cache_write || 0), color: dark ? "#c084fc" : "#7e22ce" });
+        rawSlices.push({ key: "cw", label: tr.kpi.cacheWrite, val: Number(tot.cache_write || 0), color: dark ? "#c084fc" : "#9333ea" });
       }
-      slices.push(
-        { key: "re", label: tr.kpi.reasoning, val: Number(tot.reasoning_tokens || 0), color: dark ? "#fbbf24" : "#b45309" },
-        { key: "an", label: tr.kpi.answer, val: Number(tot.answer_tokens || 0), color: dark ? "#38bdf8" : "#0369a1" }
+      rawSlices.push(
+        { key: "re", label: tr.kpi.reasoning, val: Number(tot.reasoning_tokens || 0), color: dark ? "#fbbf24" : "#f59e0b" },
+        { key: "an", label: tr.kpi.answer, val: Number(tot.answer_tokens || 0), color: dark ? "#38bdf8" : "#0284c7" }
       );
-      const R = 30;
-      const C = 2 * Math.PI * R;
+      const sumVal = rawSlices.reduce((acc, s) => acc + Math.max(0, s.val), 0);
+      const totalTok = Number(tot.tokens || sumVal || 0);
+      const shareDen = sumVal > 0 ? sumVal : 1;
+      const slices = rawSlices.map((s, idx) => ({
+        ...s,
+        idx,
+        share: sumVal > 0 ? Math.max(0, s.val) / shareDen : 0,
+      }));
       const activeSlices = slices.filter((s) => s.val > 0);
-      const sumVal = activeSlices.reduce((acc, s) => acc + s.val, 0) || 1;
-      const minPx = activeSlices.length > 1 ? Math.min(2, C / (activeSlices.length * 4)) : 0;
-      const lens = activeSlices.map((s) => (s.val / sumVal) * C);
-      let deficit = 0;
-      let flexTotal = 0;
-      for (let i = 0; i < lens.length; i++) {
-        if (lens[i] < minPx) {
-          deficit += minPx - lens[i];
-          lens[i] = minPx;
-        } else {
-          flexTotal += lens[i] - minPx;
-        }
-      }
-      if (deficit > 0 && flexTotal > 0) {
-        for (let i = 0; i < lens.length; i++) {
-          if (lens[i] > minPx) {
-            lens[i] -= deficit * ((lens[i] - minPx) / flexTotal);
+
+      let piePathsHtml = "";
+      if (!sumVal || !activeSlices.length) {
+        piePathsHtml = `<circle cx="50" cy="50" r="36.5" fill="none" stroke="var(--surface-subtle)" stroke-width="16" />`;
+      } else if (activeSlices.length === 1) {
+        const only = activeSlices[0];
+        const fullRing = "M 50 5.5 A 44.5 44.5 0 1 0 50 94.5 A 44.5 44.5 0 1 0 50 5.5 Z M 50 21.5 A 28.5 28.5 0 1 1 50 78.5 A 28.5 28.5 0 1 1 50 21.5 Z";
+        piePathsHtml = `<path class="token-pie-slice is-full" data-pie-idx="${only.idx}" d="${fullRing}" fill="${only.color}" fill-rule="evenodd" />`;
+      } else {
+        const degs = activeSlices.map((s) => s.share * 360);
+        const MIN_DEG = 10;
+        for (let pass = 0; pass < 3; pass++) {
+          let lockedSum = 0;
+          let freeSum = 0;
+          const locked = degs.map((d) => {
+            if (d < MIN_DEG) {
+              lockedSum += MIN_DEG;
+              return true;
+            }
+            freeSum += d;
+            return false;
+          });
+          if (lockedSum === 0 || freeSum <= 0) break;
+          const budget = 360 - lockedSum;
+          for (let i = 0; i < degs.length; i++) {
+            degs[i] = locked[i] ? MIN_DEG : (degs[i] / freeSum) * budget;
           }
         }
+        let cursor = -90;
+        piePathsHtml = activeSlices
+          .map((s, i) => {
+            const start = cursor;
+            const end = start + degs[i];
+            cursor = end;
+            const d = describeDonutSlice(50, 50, 44.5, 28.5, start, end);
+            return `<path class="token-pie-slice" data-pie-idx="${s.idx}" d="${d}" fill="${s.color}" />`;
+          })
+          .join("");
       }
-      let offset = 0;
-      const segsSvg = activeSlices.map((s, i) => {
-        const len = Math.max(0, lens[i]);
-        const out = `<circle cx="39" cy="39" r="${R}" fill="none" stroke="${s.color}" stroke-width="10" stroke-dasharray="${len.toFixed(2)} ${Math.max(0, C - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 39 39)"/>`;
-        offset += len;
-        return out;
+
+      const totalCompact = compact(totalTok);
+      const totalSizeClass = totalCompact.length >= 5 ? " is-sm" : "";
+      const legHtml = slices.map((s) => {
+        const shareStr = sumVal > 0 ? pct(s.share, 1) : "0.0%";
+        const exactStr = Number(s.val).toLocaleString();
+        return `
+        <div class="token-pie-leg-row" tabindex="0" data-pie-idx="${s.idx}" data-pie-label="${esc(s.label)}" data-pie-val="${esc(exactStr)}" data-pie-pct="${esc(pct(s.share, 2))}" data-pie-color="${s.color}">
+          <span class="token-pie-leg-name"><span class="token-pie-dot" style="background:${s.color}"></span><span>${esc(s.label)}</span></span>
+          <span class="token-pie-leg-vals num"><span class="token-pie-leg-num">${esc(compact(s.val))}</span><span class="token-pie-leg-pct">${esc(shareStr)}</span></span>
+        </div>`;
       }).join("");
-      const legHtml = slices.map((s) => `
-        <div class="mix-leg-row">
-          <span class="mix-leg-name"><span class="swatch" style="background:${s.color}"></span>${esc(s.label)}</span>
-          <span class="mix-leg-val num">${esc(compact(s.val))}</span>
-        </div>`).join("");
 
       const perfCard = `
         <div class="kpi-cell kpi-perf-cell">
@@ -2628,18 +2669,22 @@
         </div>`;
 
       const mixCard = `
-        <div class="kpi-cell kpi-mix-cell">
+        <div class="kpi-cell kpi-mix-cell" id="kpi-token-cell">
           <div class="kpi-head">
             <span class="kpi-label">${esc(tr.kpi.mixTitle)}</span>
             <span class="kpi-pill num">${esc(tr.kpi.estCost)} ${esc(fmtAggCost(tot))}</span>
           </div>
-          <div class="mix-row">
-            <svg class="donut-svg" viewBox="0 0 78 78" aria-hidden="true">
-              <circle cx="39" cy="39" r="${R}" fill="none" stroke="var(--surface-subtle)" stroke-width="10"/>
-              ${segsSvg}
-              <text x="39" y="42" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text)">${esc(compact(tot.tokens || 0))}</text>
-            </svg>
-            <div class="mix-legend">${legHtml}</div>
+          <div class="token-pie-body">
+            <div class="token-pie-wrap">
+              <svg class="token-pie-svg" viewBox="0 0 100 100" role="img" aria-label="${esc(`${tr.metrics.tokens}: ${totalCompact}`)}">
+                ${piePathsHtml}
+              </svg>
+              <div class="token-pie-center">
+                <span class="token-pie-total${totalSizeClass}">${esc(totalCompact)}</span>
+                <span class="token-pie-sub">${esc(tr.kpi.tokenTotalSub)}</span>
+              </div>
+            </div>
+            <div class="token-pie-legend">${legHtml}</div>
           </div>
         </div>`;
 
@@ -6483,6 +6528,65 @@
           renderPreservingFocusAndScroll();
         });
       });
+
+      const tokenPieBox = mount.querySelector("#kpi-token-cell");
+      if (tokenPieBox) {
+        const pieSlices = [...tokenPieBox.querySelectorAll(".token-pie-slice")];
+        const pieRows = [...tokenPieBox.querySelectorAll(".token-pie-leg-row")];
+        if (pieRows.length) {
+          const setPieActive = (idx) => {
+            pieSlices.forEach((el) => {
+              const match = idx != null && el.getAttribute("data-pie-idx") === String(idx);
+              el.classList.toggle("is-active", match);
+              el.classList.toggle("is-dim", idx != null && !match);
+            });
+            pieRows.forEach((el) => {
+              const match = idx != null && el.getAttribute("data-pie-idx") === String(idx);
+              el.classList.toggle("is-active", match);
+            });
+          };
+          const showPieTip = (idx, x, y) => {
+            const row = pieRows.find((r) => r.getAttribute("data-pie-idx") === String(idx));
+            if (!row) return;
+            const label = row.getAttribute("data-pie-label") || "";
+            const val = row.getAttribute("data-pie-val") || "";
+            const pctText = row.getAttribute("data-pie-pct") || "";
+            const color = row.getAttribute("data-pie-color") || "#10b981";
+            showTooltip(
+              `<div class="tip-title"><span><span class="swatch" style="background:${color};margin-right:5px"></span>${esc(label)}</span><span class="tip-val num">${esc(pctText)}</span></div>` +
+              `<div class="tip-row"><span class="tip-name">${esc(t().metrics.tokens)}</span><span class="tip-val num">${esc(val)}</span></div>`,
+              x,
+              y
+            );
+          };
+          [...pieSlices, ...pieRows].forEach((el) => {
+            const idx = el.getAttribute("data-pie-idx");
+            el.addEventListener("mouseenter", (ev) => {
+              setPieActive(idx);
+              showPieTip(idx, ev.clientX, ev.clientY);
+            });
+            el.addEventListener("mousemove", (ev) => {
+              showPieTip(idx, ev.clientX, ev.clientY);
+            });
+            el.addEventListener("mouseleave", () => {
+              setPieActive(null);
+              hideTooltip();
+            });
+          });
+          pieRows.forEach((row) => {
+            const idx = row.getAttribute("data-pie-idx");
+            row.addEventListener("focus", () => {
+              const r = row.getBoundingClientRect();
+              setPieActive(idx);
+              showPieTip(idx, r.right, r.top);
+            });
+            row.addEventListener("blur", () => {
+              setPieActive(null);
+              hideTooltip();
+            });
+          });
+        }
+      }
 
       mount.querySelectorAll("[data-heat-day]").forEach((cell) => {
         const showHeatTip = (x, y) => {
