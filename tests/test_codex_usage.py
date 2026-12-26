@@ -195,7 +195,7 @@ class CodexUsageTests(unittest.TestCase):
                 self.assertEqual(r1["decode_ms"], 8100)
                 self.assertAlmostEqual(r1["speed"], 49.4, places=1)
                 self.assertEqual(r1["service_tier"], "priority")
-                expected_p1 = round(((2000 * 4.0 + 138000 * 0.20 + 400 * 20.0) / 1e6) * 2.0, 6)
+                expected_p1 = round(((2000 * 8.0 + 138000 * 0.40 + 400 * 40.0) / 1e6) * 2.0, 6)
                 self.assertAlmostEqual(r1["cost"], expected_p1, places=5)
 
                 # Turn 2 cleared effort cleanly when turn_context set effort=""; done=15700ms (sq_span.done_ms) -> dur=6000ms, dec=4000ms -> 50.0 tok/s
@@ -449,9 +449,30 @@ class CodexUsageTests(unittest.TestCase):
                 self._restore_env(old_env)
 
     def test_enrich_invariants_tools_pricing_iso_dates_and_quota(self) -> None:
-        # 1. Strict pricing & tier multipliers (P1-B5)
+        # 1. Strict pricing & tier multipliers (P1-B5, v1.5.3 Standard API list calibration)
         self.assertAlmostEqual(module.estimate_cost("o3-pro", 1_000_000, 0, 0, 1_000_000), 100.0, places=4)
         self.assertAlmostEqual(module.estimate_cost("gpt-5-pro", 1_000_000, 0, 0, 1_000_000), 135.0, places=4)
+        # Official Standard API (<=272K) list prices: 1M uncached input + 1M cached input + 1M output
+        expected_std_totals = {
+            "gpt-6.3-astra": 8.00 + 0.40 + 40.00,
+            "gpt-6.2-astra": 8.00 + 0.40 + 40.00,
+            "gpt-6.2-sol": 2.00 + 0.10 + 10.00,
+            "gpt-6.1-sol": 2.00 + 0.10 + 10.00,
+            "gpt-6.1-terra": 1.00 + 0.05 + 5.00,
+            "gpt-6-astra": 10.00 + 1.00 + 50.00,
+            "gpt-6-sol": 2.00 + 0.20 + 10.00,
+            "gpt-6-luna": 0.10 + 0.01 + 0.50,
+            "gpt-5.6-sol": 5.00 + 0.50 + 30.00,
+            "gpt-5.6-terra": 2.00 + 0.20 + 12.00,
+            "gpt-5.6-luna": 0.20 + 0.02 + 1.20,
+        }
+        for model_key, exp_total in expected_std_totals.items():
+            self.assertAlmostEqual(
+                module.estimate_cost(model_key, 2_000_000, 1_000_000, 0, 1_000_000, service_tier="default"),
+                exp_total,
+                places=5,
+                msg=f"{model_key} Standard API list pricing mismatch",
+            )
         self.assertIsNone(module.estimate_cost("gpt-5.7", 1_000_000, 0, 0, 1_000_000), "Unknown future minor model must return None")
         self.assertIsNone(module.estimate_cost("o3-super", 1_000_000, 0, 0, 1_000_000))
         self.assertIsNotNone(module.estimate_cost("gpt-5-2026-01-01", 1000, 0, 0, 100))

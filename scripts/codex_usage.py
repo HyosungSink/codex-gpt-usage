@@ -95,20 +95,21 @@ VALID_AUTO_REFRESH_SECS = {0, 5, 10, 30}
 VALID_X_SCALES = {"active", "linear"}
 VALID_ADDITIVE_MODES = {"cumulative", "per_call"}
 
-# Reference list pricing ($ per 1M tokens): (uncached_input, output, cache_read, cache_write)
+# Reference Standard API list pricing (short context <=272K, $ per 1M tokens):
+# (uncached_input, output, cache_read, cache_write).
 # Priority / fast / ultrafast / flex service tiers apply tier multipliers where noted.
 MODEL_PRICES: dict[str, tuple[float, float, float, float]] = {
-    "gpt-6.3-astra": (4.00, 20.00, 0.20, 5.00),
-    "gpt-6.2-astra": (4.00, 20.00, 0.20, 5.00),
+    "gpt-6.3-astra": (8.00, 40.00, 0.40, 10.00),
+    "gpt-6.2-astra": (8.00, 40.00, 0.40, 10.00),
     "gpt-6.2-sol": (2.00, 10.00, 0.10, 2.50),
     "gpt-6.1-sol": (2.00, 10.00, 0.10, 2.50),
-    "gpt-6.1-terra": (1.50, 7.50, 0.075, 1.875),
+    "gpt-6.1-terra": (1.00, 5.00, 0.05, 1.25),
     "gpt-6-astra": (10.00, 50.00, 1.00, 12.50),
-    "gpt-6-sol": (2.00, 10.00, 0.10, 2.50),
-    "gpt-6-luna": (0.75, 4.50, 0.075, 0.9375),
-    "gpt-5.6-sol": (2.00, 10.00, 0.10, 2.50),
-    "gpt-5.6-terra": (1.50, 7.50, 0.075, 1.875),
-    "gpt-5.6-luna": (0.75, 4.50, 0.075, 0.9375),
+    "gpt-6-sol": (2.00, 10.00, 0.20, 2.50),
+    "gpt-6-luna": (0.10, 0.50, 0.01, 0.125),
+    "gpt-5.6-sol": (5.00, 30.00, 0.50, 6.25),
+    "gpt-5.6-terra": (2.00, 12.00, 0.20, 2.50),
+    "gpt-5.6-luna": (0.20, 1.20, 0.02, 0.25),
     "gpt-5.5": (2.50, 15.00, 0.25, 3.125),
     "gpt-5.4": (2.50, 15.00, 0.25, 3.125),
     "gpt-5.4-mini": (0.75, 4.50, 0.075, 0.9375),
