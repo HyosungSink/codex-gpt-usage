@@ -8360,14 +8360,22 @@ def build_codex_reconciliation(
         ]
         return models_out, sources_out
 
-    # 1. Partition raw quota transitions into window series and credits timeline
+    # 1. Partition raw quota transitions into contiguous subscription eras and credits timeline
     # Event tuple: (ts_ms, lid, plan, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal, sid)
     resolved_plans = _resolve_codex_unknown_plans(quota_events, end_ms_excl=end_ms_excl)
     has_primary_codex = any(
         ev[1] == "codex" and (end_ms_excl is None or ev[0] < end_ms_excl)
         for ev in quota_events
     )
-    by_series_raw: dict[tuple[str, str, str], list[tuple[int, float, int, int, float | None, str]]] = defaultdict(list)
+
+    # First collect eligible events per (limit_id, plan_type) so we can split non-contiguous subscription periods
+    # (either >14 days inactivity gap OR >=2 days gap with a different known subscription plan active strictly in between).
+    ERA_MAX_GAP_MS = 14 * 86_400_000
+    ERA_INTERVENE_GAP_MS = 2 * 86_400_000
+    ERA_INTERVENE_PAD_MS = 12 * 3_600_000
+
+    eligible_window_events: list[tuple[int, str, str, tuple[Any, ...]]] = []
+    known_plan_ts_by_lid: dict[str, list[tuple[int, str]]] = defaultdict(list)
     credit_raw: list[tuple[int, float, str, str, str]] = []
 
     for idx_ev, ev in enumerate(quota_events):
@@ -8381,17 +8389,65 @@ def build_codex_reconciliation(
         # when primary `codex` quota transitions exist, while keeping primary `codex` percentages uncorrupted.
         if has_primary_codex and lid != "codex":
             continue
-        for used_v, win_m, rst_s in ((p_used, p_win, p_rst), (s_used, s_win, s_rst)):
-            if used_v is not None and 0.0 <= used_v <= 100.0 and win_m > 0:
-                if win_m >= 40000:
-                    w_key = "30d"
-                elif win_m >= 10000:
-                    w_key = "weekly"
-                elif 240 <= win_m <= 360:
-                    w_key = "5h"
-                else:
-                    w_key = f"{win_m}m"
-                by_series_raw[(lid, plan_eff, w_key)].append((ts_ms, float(used_v), int(rst_s), int(win_m), cred_bal, sid))
+        eligible_window_events.append((ts_ms, lid, plan_eff, ev))
+        if plan_eff != "unknown":
+            known_plan_ts_by_lid[lid].append((ts_ms, plan_eff))
+
+    # Build sorted known-plan timestamps per limit_id for O(log N) intervening-plan checks
+    known_ts_keys_by_lid: dict[str, list[int]] = {}
+    for lid_k, pairs in known_plan_ts_by_lid.items():
+        pairs.sort(key=operator.itemgetter(0))
+        known_ts_keys_by_lid[lid_k] = [p[0] for p in pairs]
+
+    def _has_other_plan_between(lid_k: str, my_plan: str, t0: int, t1: int) -> bool:
+        pairs = known_plan_ts_by_lid.get(lid_k)
+        if not pairs:
+            return False
+        lo_t = t0 + ERA_INTERVENE_PAD_MS
+        hi_t = t1 - ERA_INTERVENE_PAD_MS
+        if hi_t <= lo_t:
+            return False
+        keys = known_ts_keys_by_lid[lid_k]
+        idx = bisect.bisect_left(keys, lo_t)
+        n_p = len(pairs)
+        while idx < n_p and keys[idx] <= hi_t:
+            if pairs[idx][1] != my_plan:
+                return True
+            idx += 1
+        return False
+
+    events_by_lp: dict[tuple[str, str], list[tuple[int, tuple[Any, ...]]]] = defaultdict(list)
+    for ts_ms, lid, plan_eff, ev in eligible_window_events:
+        events_by_lp[(lid, plan_eff)].append((ts_ms, ev))
+
+    by_series_raw: dict[tuple[str, str, int, str], list[tuple[int, float, int, int, float | None, str]]] = defaultdict(list)
+    era_start_ts: dict[tuple[str, str, int], int] = {}
+
+    for (lid, plan_eff), lp_evs in events_by_lp.items():
+        lp_evs.sort(key=operator.itemgetter(0))
+        era_idx = 0
+        prev_t: int | None = None
+        for ts_ms, ev in lp_evs:
+            if prev_t is not None:
+                dt = ts_ms - prev_t
+                if dt > ERA_MAX_GAP_MS or (dt >= ERA_INTERVENE_GAP_MS and _has_other_plan_between(lid, plan_eff, prev_t, ts_ms)):
+                    era_idx += 1
+            ek = (lid, plan_eff, era_idx)
+            if ek not in era_start_ts:
+                era_start_ts[ek] = ts_ms
+            prev_t = ts_ms
+            _ts, _l, _p, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal, sid = ev
+            for used_v, win_m, rst_s in ((p_used, p_win, p_rst), (s_used, s_win, s_rst)):
+                if used_v is not None and 0.0 <= used_v <= 100.0 and win_m > 0:
+                    if win_m >= 40000:
+                        w_key = "30d"
+                    elif win_m >= 10000:
+                        w_key = "weekly"
+                    elif 240 <= win_m <= 360:
+                        w_key = "5h"
+                    else:
+                        w_key = f"{win_m}m"
+                    by_series_raw[(lid, plan_eff, era_idx, w_key)].append((ts_ms, float(used_v), int(rst_s), int(win_m), cred_bal, sid))
 
     # 2. Build Credits Ledger & detect confirmed credit-overage intervals
     credit_raw.sort(key=operator.itemgetter(0))
@@ -8557,11 +8613,11 @@ def build_codex_reconciliation(
             idx -= 1
         return False
 
-    # 3. Build per-(limit_id, plan_type, window) reconciliation series
+    # 3. Build per-(limit_id, plan_type, era_idx, window) reconciliation series
     series_out: list[dict[str, Any]] = []
     total_unaccounted_episodes = 0
 
-    for (lid, plan_eff, w_key), raw_pts in by_series_raw.items():
+    for (lid, plan_eff, era_idx, w_key), raw_pts in by_series_raw.items():
         if not raw_pts:
             continue
         raw_pts.sort(key=operator.itemgetter(0))
@@ -8950,6 +9006,8 @@ def build_codex_reconciliation(
             "limit_id": lid,
             "limit_label": _codex_limit_display_name(lid),
             "plan_type": plan_eff,
+            "_era_idx": era_idx,
+            "_era_start_ts": era_start_ts.get((lid, plan_eff, era_idx), int(step_points[0][0]) if step_points else last_ts_ms),
             "window": w_key,
             "snapshot_count": in_range_snap_count,
             "window_count": active_windows,
@@ -8989,6 +9047,35 @@ def build_codex_reconciliation(
     ]
     if non_noise:
         series_out = non_noise
+
+    # Assign stable era-qualified pool_key/key ONLY when a (limit_id, plan_type) spans >=2 non-contiguous eras
+    eras_per_lp: dict[tuple[str, str], set[int]] = defaultdict(set)
+    for s in series_out:
+        eras_per_lp[(s["limit_id"], s["plan_type"])].add(int(s["_era_idx"]))
+
+    used_era_keys: dict[tuple[str, str, int], str] = {}
+    seen_pk_names: set[str] = set()
+    for s in series_out:
+        lid_s = s["limit_id"]
+        plan_s = s["plan_type"]
+        e_idx = int(s.pop("_era_idx"))
+        e_start = int(s.pop("_era_start_ts"))
+        if len(eras_per_lp[(lid_s, plan_s)]) > 1:
+            ek = (lid_s, plan_s, e_idx)
+            pk = used_era_keys.get(ek)
+            if pk is None:
+                try:
+                    ymd = datetime.fromtimestamp(e_start / 1000.0).astimezone().strftime("%Y-%m-%d")
+                except (OSError, ValueError, OverflowError):
+                    ymd = f"e{e_idx}"
+                cand_pk = f"{lid_s}:{plan_s}@{ymd}"
+                if cand_pk in seen_pk_names:
+                    cand_pk = f"{cand_pk}-{e_idx}"
+                seen_pk_names.add(cand_pk)
+                used_era_keys[ek] = cand_pk
+                pk = cand_pk
+            s["pool_key"] = pk
+            s["key"] = f"{pk}:{s['window']}"
 
     # Sort series: most recently active pool first (primary codex before spark on tie), weekly before 5h before 30d
     pool_latest: dict[str, int] = {}

@@ -4449,6 +4449,59 @@ console.log("CODEX_V160_RECON_ALL_OK");
             bin_path.write_bytes(bin_path.read_bytes()[:24])
             self.assertIsNone(module.ReconHistStore.load(bin_path, "deadbeef1234"))
 
+    def test_v168_contiguous_subscription_era_splitting(self) -> None:
+        """Regression for v1.6.8: split non-contiguous eras of same plan when interrupted by another plan or >14d gap."""
+        # Era 1: prolite on Day 0..1 -> pro on Day 10..20 -> Era 2: prolite on Day 30..31 -> plus on Day 36 -> Era 3: prolite on Day 40..41
+        # Also test same-day dual-account overlap (pro + free on Day 12) does NOT shatter pro into micro-eras!
+        d0 = 1_780_000_000_000
+        DAY = 86_400_000
+        quota_events = [
+            # Era 1: prolite
+            (d0 + 0 * DAY, "codex", "prolite", 10.0, 10080, (d0 // 1000) + 5 * 86400, None, 0, 0, None, "primary"),
+            (d0 + 1 * DAY, "codex", "prolite", 20.0, 10080, (d0 // 1000) + 5 * 86400, None, 0, 0, None, "primary"),
+            # Intervening pro era (with same-day free overlap on Day 12 -> must stay 1 single pro era!)
+            (d0 + 10 * DAY, "codex", "pro", 10.0, 10080, (d0 // 1000) + 17 * 86400, None, 0, 0, None, "primary"),
+            (d0 + 12 * DAY, "codex", "pro", 18.0, 10080, (d0 // 1000) + 17 * 86400, None, 0, 0, None, "primary"),
+            (d0 + 12 * DAY + 3600_000, "codex", "free", 5.0, 43200, (d0 // 1000) + 42 * 86400, None, 0, 0, None, "primary"),
+            (d0 + 12 * DAY + 7200_000, "codex", "free", 10.0, 43200, (d0 // 1000) + 42 * 86400, None, 0, 0, None, "primary"),
+            (d0 + 13 * DAY, "codex", "pro", 26.0, 10080, (d0 // 1000) + 17 * 86400, None, 0, 0, None, "primary"),
+            # Era 2: prolite (after >14d gap + intervening pro)
+            (d0 + 30 * DAY, "codex", "prolite", 10.0, 10080, (d0 // 1000) + 37 * 86400, None, 0, 0, None, "primary"),
+            (d0 + 31 * DAY, "codex", "prolite", 20.0, 10080, (d0 // 1000) + 37 * 86400, None, 0, 0, None, "primary"),
+            # Intervening plus (6-day gap with plus strictly inside -> splits Era 2 from Era 3!)
+            (d0 + 35 * DAY, "codex", "plus", 10.0, 10080, (d0 // 1000) + 42 * 86400, None, 0, 0, None, "primary"),
+            (d0 + 36 * DAY, "codex", "plus", 25.0, 10080, (d0 // 1000) + 42 * 86400, None, 0, 0, None, "primary"),
+            # Era 3: newest prolite
+            (d0 + 40 * DAY, "codex", "prolite", 10.0, 10080, (d0 // 1000) + 47 * 86400, None, 0, 0, None, "primary"),
+            (d0 + 41 * DAY, "codex", "prolite", 20.0, 10080, (d0 // 1000) + 47 * 86400, None, 0, 0, None, "primary"),
+        ]
+        records_compact = [
+            (d0 + 12 * 3600_000, 50.0, 500_000, 5000, "gpt-6.3-astra", "primary", False),   # Era 1: $50 / 10% = $500 full
+            (d0 + 30 * DAY + 12 * 3600_000, 60.0, 600_000, 6000, "gpt-6.3-astra", "primary", False),  # Era 2: $60 / 10% = $600 full
+            (d0 + 40 * DAY + 12 * 3600_000, 100.0, 1_000_000, 10000, "gpt-6.3-astra", "primary", False),  # Era 3: $100 / 10% = $1000 full
+        ]
+        recon = module.build_codex_reconciliation(
+            quota_events=quota_events,
+            records_compact=records_compact,
+            source_labels={"primary": "本机"},
+            cutoff_ms=None,
+            end_ms_excl=None,
+            now_ms=d0 + 42 * DAY,
+        )
+        prolite_pools = [p for p in recon["pools"] if p["plan_type"] == "prolite"]
+        pro_pools = [p for p in recon["pools"] if p["plan_type"] == "pro"]
+        plus_pools = [p for p in recon["pools"] if p["plan_type"] == "plus"]
+        # 1) prolite split cleanly into 3 eras (newest first!), each with its own unmixed full-window quota!
+        self.assertEqual(len(prolite_pools), 3)
+        self.assertEqual(recon["pools"][0]["key"], prolite_pools[0]["key"])
+        prolite_series = [s for s in recon["series"] if s["plan_type"] == "prolite"]
+        self.assertEqual([round(s["est_full_window_cost"]) for s in prolite_series], [1000, 600, 500])
+        # 2) Same-day dual-account overlap on Day 12 did NOT shatter pro into multiple eras (still 1 clean pool_key)
+        self.assertEqual(len(pro_pools), 1)
+        self.assertEqual(pro_pools[0]["key"], "codex:pro")
+        self.assertEqual(len(plus_pools), 1)
+        self.assertEqual(plus_pools[0]["key"], "codex:plus")
+
 
 if __name__ == "__main__":
     unittest.main()
