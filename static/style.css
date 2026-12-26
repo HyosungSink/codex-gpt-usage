@@ -1504,34 +1504,6 @@ table.req-table {
   vertical-align: middle;
 }
 
-.recon-devices-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-}
-
-.recon-dev-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-subtle);
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-.recon-dev-chip.is-primary {
-  border-color: rgba(5, 150, 105, 0.28);
-  background: var(--accent-soft);
-  color: var(--text);
-}
-
-.recon-dev-name { font-weight: 600; color: var(--text); }
-.recon-dev-meta { color: var(--text-muted); font-size: 10.5px; }
-
 .recon-kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

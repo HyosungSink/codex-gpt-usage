@@ -4578,11 +4578,6 @@
         return `<button class="seg-btn${active ? " active" : ""}" data-recon-win="${esc(w)}" aria-pressed="${active ? "true" : "false"}" type="button">${esc(r.winLabel(w))}</button>`;
       }).join("");
 
-      const srcChips = (recon.sources || []).map((s) => {
-        const lbl = s.is_primary ? tr.primarySource : (s.label || s.id);
-        return `<span class="recon-dev-chip${s.is_primary ? " is-primary" : ""}"><span class="recon-dev-name">${esc(lbl)}</span><span class="recon-dev-meta num">${Number(s.files || 0)}</span></span>`;
-      }).join("");
-
       const stats = computeReconRangeStats(activeSeries, credits, selWin, state.reconZoom);
       const kpiHtml = stats ? `<div class="recon-kpi-grid" id="recon-kpi-strip">${renderReconKpiStripInner(stats, tr)}</div>` : "";
 
@@ -4592,7 +4587,6 @@
             <div class="recon-title-row">
               <span class="recon-title">${esc(r.title)}</span>
               ${pillHtml}
-              ${srcChips ? `<div class="recon-devices-row">${srcChips}</div>` : ""}
             </div>
             <div class="recon-selectors">
               ${limitGroups.length > 1 ? `<div class="seg" role="group" aria-label="${esc(r.limitAria)}">${limitBtns}</div>` : ""}
