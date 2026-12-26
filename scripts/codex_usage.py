@@ -7678,12 +7678,7 @@ class QuotaTimelineCache:
 
 
 def _model_matches_codex_limit_id(model: str, limit_id: str) -> bool:
-    ml = (model or "").lower()
-    lid = (limit_id or "codex").lower()
-    if "bengalfox" in lid or "spark" in lid:
-        return "spark" in ml
-    if lid == "codex":
-        return "spark" not in ml
+    # Unify Codex & Codex Spark into a single Codex usage pool (never split Spark out of Codex totals)
     return True
 
 
@@ -8161,11 +8156,7 @@ class ReconHistStore:
         return cls(models, sources, pools)
 
     def _pool_keys_for_lid(self, lid: str) -> tuple[str, ...]:
-        lid_low = (lid or "codex").lower()
-        if lid_low == "codex":
-            return ("codex",)
-        if "bengalfox" in lid_low or "spark" in lid_low:
-            return ("codex_bengalfox",)
+        # Unify Codex & Spark historical rows so all Codex models reconcile together without a split pool
         return _RECON_POOL_NAMES
 
     def query_range(self, lid: str, t0: int, t1: int) -> tuple[int, float, int, int, int, float]:
@@ -8372,6 +8363,10 @@ def build_codex_reconciliation(
     # 1. Partition raw quota transitions into window series and credits timeline
     # Event tuple: (ts_ms, lid, plan, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal, sid)
     resolved_plans = _resolve_codex_unknown_plans(quota_events, end_ms_excl=end_ms_excl)
+    has_primary_codex = any(
+        ev[1] == "codex" and (end_ms_excl is None or ev[0] < end_ms_excl)
+        for ev in quota_events
+    )
     by_series_raw: dict[tuple[str, str, str], list[tuple[int, float, int, int, float | None, str]]] = defaultdict(list)
     credit_raw: list[tuple[int, float, str, str, str]] = []
 
@@ -8380,6 +8375,12 @@ def build_codex_reconciliation(
         if end_ms_excl is not None and ts_ms >= end_ms_excl:
             continue
         plan_eff = resolved_plans[idx_ev] or "unknown"
+        if cred_bal is not None:
+            credit_raw.append((ts_ms, float(cred_bal), plan_eff, lid, sid))
+        # Do not split auxiliary rate-limit buckets (e.g. codex_bengalfox / base_model_inference) into separate UI pools
+        # when primary `codex` quota transitions exist, while keeping primary `codex` percentages uncorrupted.
+        if has_primary_codex and lid != "codex":
+            continue
         for used_v, win_m, rst_s in ((p_used, p_win, p_rst), (s_used, s_win, s_rst)):
             if used_v is not None and 0.0 <= used_v <= 100.0 and win_m > 0:
                 if win_m >= 40000:
@@ -8391,8 +8392,6 @@ def build_codex_reconciliation(
                 else:
                     w_key = f"{win_m}m"
                 by_series_raw[(lid, plan_eff, w_key)].append((ts_ms, float(used_v), int(rst_s), int(win_m), cred_bal, sid))
-        if cred_bal is not None:
-            credit_raw.append((ts_ms, float(cred_bal), plan_eff, lid, sid))
 
     # 2. Build Credits Ledger & detect confirmed credit-overage intervals
     credit_raw.sort(key=operator.itemgetter(0))

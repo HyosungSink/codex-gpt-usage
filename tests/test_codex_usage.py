@@ -4260,7 +4260,8 @@ domReadyCb();
 await new Promise((r) => setTimeout(r, 60));
 while (rafQueue.length) { const fn = rafQueue.shift(); fn(); }
 assert.ok(appEl.innerHTML.includes("reconcile-page"), "Reconcile tab must render");
-assert.ok(appEl.innerHTML.includes('data-recon-limit="codex"') && appEl.innerHTML.includes("prolite"), "Dual pool+plan selector must render Codex and prolite");
+assert.ok(appEl.innerHTML.includes("prolite") && appEl.innerHTML.includes("recon-plan-"), "Plan selector must render prolite");
+assert.ok(!appEl.innerHTML.includes("data-recon-limit="), "Single unified Codex pool must not render redundant limit-pool pills");
 assert.ok(appEl.innerHTML.includes("reconcile-chart-stage"), "Stacked chart stage must render");
 assert.ok(appEl.innerHTML.includes("reconcile-brush-stage"), "Curtain brush stage must render");
 assert.ok(typeof overCan.onpointermove === "function", "Chart hover handler must attach");
@@ -4330,24 +4331,24 @@ console.log("CODEX_V160_RECON_ALL_OK");
             now_ms=base_ms + 60_000,
         )
         pool_keys = [p["key"] for p in recon["pools"]]
-        # 1) Noise pool filtered out
+        # 1) Auxiliary/noise pools (codex_bengalfox Spark & base_model_inference) are NOT split into separate pools
         self.assertNotIn("base_model_inference:pro", pool_keys)
-        # 2) Spark unknown merged cleanly into pro (zero codex_bengalfox:unknown)
-        self.assertIn("codex_bengalfox:pro", pool_keys)
+        self.assertNotIn("codex_bengalfox:pro", pool_keys)
         self.assertNotIn("codex_bengalfox:unknown", pool_keys)
-        # 3) Most recent active plan (prolite) is first; Tier 1 + Tier 3 unknown merged into prolite (4 snapshots)
+        self.assertTrue(all(p["limit_id"] == "codex" for p in recon["pools"]))
+        # 2) Most recent active plan (prolite) is first; Tier 1 + Tier 3 unknown merged into prolite (4 snapshots)
         self.assertEqual(pool_keys[0], "codex:prolite")
         prolite_s = next(s for s in recon["series"] if s["key"] == "codex:prolite:weekly")
         self.assertEqual(prolite_s["snapshot_count"], 4)
-        # 4) Legacy 180d-old unknown stays honestly separated as unknown
+        # 3) Legacy 180d-old unknown stays honestly separated as unknown
         self.assertIn("codex:unknown", pool_keys)
-        # 5) 43200m free window labeled "30d"
+        # 4) 43200m free window labeled "30d"
         free_s = next(s for s in recon["series"] if s["pool_key"] == "codex:free")
         self.assertEqual(free_s["window"], "30d")
 
-        # 6) Verify UI dual pool+plan selector markup (limit pills + compact plan <select>) and flicker-free cache wiring
+        # 5) Verify UI hides limit-pool pills when <=1 pool, renders plan <select>, and includes flicker-free cache
         ui_src = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("data-recon-limit=", ui_src)
+        self.assertIn("limitGroups.length > 1", ui_src)
         self.assertIn("data-recon-plan", ui_src)
         self.assertIn("recon-plan-select", ui_src)
         self.assertIn("reconcileCache", ui_src)

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.6.5] - 2026-12-27
+
+### 合并 `Codex` 与 `Codex Spark` 对账口径、隐藏冗余配额池按钮
+- **统一 Codex 对账配额池（`scripts/codex_usage.py` / `ui/app.js`）**
+  - 不再将 `Codex` 与 `Codex Spark`（`codex_bengalfox`）拆分为两个独立配额池按钮：当主 `codex` 额度轨迹存在时，自动过滤不相关的辅助配额池（同时保留全量 `credits` 扣费流水），并将全部 Codex 模型（含 Spark）统一计入主对账用量匹配（不污染主 `codex` 剩余百分比曲线）；
+  - 当仅存在单一配额池时前端自动隐藏冗余的配额池药丸组，顶栏仅保留紧凑的「订阅档位下拉 + 窗口/Credits 切换」。
+
+---
+
 ## [1.6.4] - 2026-12-27
 
 ### 修复 Magpie 桌面端沙箱 iframe `Load failed`（WKWebView `Origin: null` + `Sec-Fetch-Site: cross-site`）

@@ -4595,7 +4595,7 @@
               ${srcChips ? `<div class="recon-devices-row">${srcChips}</div>` : ""}
             </div>
             <div class="recon-selectors">
-              ${limitGroups.length ? `<div class="seg" role="group" aria-label="${esc(r.limitAria)}">${limitBtns}</div>` : ""}
+              ${limitGroups.length > 1 ? `<div class="seg" role="group" aria-label="${esc(r.limitAria)}">${limitBtns}</div>` : ""}
               ${planControlHtml}
               ${availWindows.length ? `<div class="seg" role="group" aria-label="${esc(r.winAria)}">${winBtns}</div>` : ""}
             </div>
