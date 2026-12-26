@@ -626,9 +626,8 @@ button { cursor: pointer; }
 .mix-leg-val { font-weight: 600; color: var(--text); white-space: nowrap; }
 
 .quota-box {
-  margin-top: auto;
-  padding-top: 8px;
-  border-top: 1px dashed var(--border-subtle);
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 5px;

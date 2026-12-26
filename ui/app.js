@@ -2682,6 +2682,7 @@
       }).join("");
       const rightCard = `
         <div class="kpi-cell kpi-activity-cell">
+          ${quotaHtml}
           <div class="heatmap-wrap">
             <div class="kpi-head">
               <span class="kpi-label">${esc(tr.kpi.heatmapTitle)}</span>
@@ -2700,7 +2701,6 @@
               <span>${esc(tr.kpi.more)}</span>
             </div>
           </div>
-          ${quotaHtml}
         </div>`;
 
       // Analytics Card
