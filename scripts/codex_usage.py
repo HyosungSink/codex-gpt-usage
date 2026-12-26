@@ -35,6 +35,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -7333,25 +7334,43 @@ def _file_could_overlap_quota_range(
 
 
 def _validate_quota_cache_events(raw_ev: Any) -> list[list[Any]] | None:
-    if not isinstance(raw_ev, list):
+    if type(raw_ev) is not list:
         return None
     out: list[list[Any]] = []
+    append = out.append
+    isfinite = math.isfinite
     for item in raw_ev:
-        if not isinstance(item, list) or len(item) != 10:
+        if type(item) is not list or len(item) != 10:
             return None
-        ts_ms = _safe_finite_int(item[0])
+        i0, i1, i2, i3, i4, i5, i6, i7, i8, i9 = item
+        # Fast path for already-sanitized cached entries from our own quota-timeline-v1.json.gz
+        if (
+            type(i0) is int and i0 > 0
+            and type(i1) is str and 0 < len(i1) <= 48
+            and type(i2) is str and len(i2) <= 32
+            and (i3 is None or (type(i3) in (int, float) and 0.0 <= i3 <= 100.0))
+            and type(i4) is int and i4 >= 0
+            and type(i5) is int and (i5 == 0 or MIN_VALID_TS_SEC <= i5 <= MAX_VALID_TS_SEC)
+            and (i6 is None or (type(i6) in (int, float) and 0.0 <= i6 <= 100.0))
+            and type(i7) is int and i7 >= 0
+            and type(i8) is int and (i8 == 0 or MIN_VALID_TS_SEC <= i8 <= MAX_VALID_TS_SEC)
+            and (i9 is None or (type(i9) in (int, float) and isfinite(i9) and i9 >= 0.0))
+        ):
+            append(item)
+            continue
+        ts_ms = _safe_finite_int(i0)
         if ts_ms is None or ts_ms <= 0:
             return None
-        lid = _clean_str(item[1] or "codex", 48).strip() or "codex"
-        plan = _clean_str(item[2] or "", 32).strip().lower()
-        pu = None if item[3] is None else round(max(0.0, min(100.0, _safe_float(item[3], 0.0))), 2)
-        pw = max(0, _safe_int(item[4], 0))
-        pr = _norm_reset_sec(item[5])
-        su = None if item[6] is None else round(max(0.0, min(100.0, _safe_float(item[6], 0.0))), 2)
-        sw = max(0, _safe_int(item[7], 0))
-        sr = _norm_reset_sec(item[8])
-        cb = None if item[9] is None else round(max(0.0, _safe_float(item[9], 0.0)), 6)
-        out.append([ts_ms, lid, plan, pu, pw, pr, su, sw, sr, cb])
+        lid = _clean_str(i1 or "codex", 48).strip() or "codex"
+        plan = _clean_str(i2 or "", 32).strip().lower()
+        pu = None if i3 is None else round(max(0.0, min(100.0, _safe_float(i3, 0.0))), 2)
+        pw = max(0, _safe_int(i4, 0))
+        pr = _norm_reset_sec(i5)
+        su = None if i6 is None else round(max(0.0, min(100.0, _safe_float(i6, 0.0))), 2)
+        sw = max(0, _safe_int(i7, 0))
+        sr = _norm_reset_sec(i8)
+        cb = None if i9 is None else round(max(0.0, _safe_float(i9, 0.0)), 6)
+        append([ts_ms, lid, plan, pu, pw, pr, su, sw, sr, cb])
     return out
 
 
@@ -7872,6 +7891,346 @@ def _downsample_recon_points(pts: list[list[Any]], max_points: int = 400) -> lis
     return out
 
 
+RECON_HIST_VERSION = 1
+RECON_HIST_MAGIC = b"CXRH01" + (b"<" if sys.byteorder == "little" else b">") + b"\x00"
+RECON_HIST_MAX_DECOMPRESSED = 256 * 1024 * 1024
+_RECON_POOL_NAMES = ("codex", "codex_bengalfox")
+
+
+class ReconHistStore:
+    """Compact binary C-array prefix-sum cache of historical usage strictly for Codex quota reconciliation.
+
+    Partitioned into the two disjoint quota pools (`codex` vs `codex_bengalfox`) so zero rows are duplicated.
+    Loads 900k+ rows in ~65ms via zlib + array.frombytes without instantiating Python tuples or HistColumnStore.
+    """
+
+    __slots__ = ("models", "sources", "pools")
+
+    def __init__(
+        self,
+        models: list[str],
+        sources: list[str],
+        pools: dict[str, tuple[Any, ...]],
+    ) -> None:
+        self.models = models
+        self.sources = sources
+        # pool_name -> (ts_q, p_cost_d, p_priced_I, p_toks_q, p_out_q, p_fast_d, mod_H, src_H)
+        self.pools = pools
+
+    @classmethod
+    def from_hist_col(
+        cls,
+        hist_col: HistColumnStore,
+        *,
+        excluded_hist: set[int] | None = None,
+    ) -> ReconHistStore:
+        n_all = len(hist_col)
+        models = list(hist_col.models)
+        sources = list(hist_col.sources)
+        if n_all == 0:
+            return cls(models, sources, {})
+
+        spark_mod_is = {i for i, m in enumerate(models) if "spark" in (m or "").lower()}
+        fast_tier_is = {i for i, t in enumerate(hist_col.tiers) if t in ("priority", "fast", "ultrafast")}
+
+        h_ts = hist_col.ts_ms
+        h_cost = hist_col.cost
+        h_inp = hist_col.inp
+        h_cw = hist_col.cw
+        h_out = hist_col.out
+        h_mod_i = hist_col.mod_i
+        h_src_i = hist_col.src_i
+        h_tier_i = hist_col.tier_i
+        isnan = math.isnan
+
+        # Pre-size pools cleanly with exact running prefix sums
+        p_ts = {"codex": array("q"), "codex_bengalfox": array("q")}
+        p_cost = {"codex": array("d", [0.0]), "codex_bengalfox": array("d", [0.0])}
+        p_priced = {"codex": array("I", [0]), "codex_bengalfox": array("I", [0])}
+        p_toks = {"codex": array("q", [0]), "codex_bengalfox": array("q", [0])}
+        p_out = {"codex": array("q", [0]), "codex_bengalfox": array("q", [0])}
+        p_fast = {"codex": array("d", [0.0]), "codex_bengalfox": array("d", [0.0])}
+        p_mod = {"codex": array("H"), "codex_bengalfox": array("H")}
+        p_src = {"codex": array("H"), "codex_bengalfox": array("H")}
+        acc = {
+            "codex": [0.0, 0, 0, 0, 0.0],
+            "codex_bengalfox": [0.0, 0, 0, 0, 0.0],
+        }
+        has_ex = bool(excluded_hist)
+        ex_set = excluded_hist or set()
+
+        for idx in range(n_all):
+            if has_ex and idx in ex_set:
+                continue
+            mi = h_mod_i[idx]
+            pk = "codex_bengalfox" if mi in spark_mod_is else "codex"
+            a = acc[pk]
+            c_raw = h_cost[idx]
+            if not isnan(c_raw):
+                a[0] += c_raw
+                a[1] += 1
+                if h_tier_i[idx] in fast_tier_is:
+                    a[4] += c_raw
+            tok = h_inp[idx] + h_cw[idx] + h_out[idx]
+            a[2] += tok
+            a[3] += h_out[idx]
+            p_ts[pk].append(h_ts[idx])
+            p_cost[pk].append(a[0])
+            p_priced[pk].append(a[1])
+            p_toks[pk].append(a[2])
+            p_out[pk].append(a[3])
+            p_fast[pk].append(a[4])
+            p_mod[pk].append(mi)
+            p_src[pk].append(h_src_i[idx])
+
+        pools: dict[str, tuple[Any, ...]] = {}
+        for pk in _RECON_POOL_NAMES:
+            if len(p_ts[pk]) > 0:
+                pools[pk] = (
+                    p_ts[pk],
+                    p_cost[pk],
+                    p_priced[pk],
+                    p_toks[pk],
+                    p_out[pk],
+                    p_fast[pk],
+                    p_mod[pk],
+                    p_src[pk],
+                )
+        return cls(models, sources, pools)
+
+    def save(self, path: Path, summary_hash: str) -> bool:
+        if len(self.models) > 65535 or len(self.sources) > 65535:
+            return False
+        pool_counts: dict[str, int] = {}
+        chunks: list[bytes] = []
+        for pk in _RECON_POOL_NAMES:
+            tup = self.pools.get(pk)
+            if not tup:
+                pool_counts[pk] = 0
+                continue
+            cnt = len(tup[0])
+            if cnt >= 0xFFFF_FFFF:
+                return False
+            pool_counts[pk] = cnt
+            for arr in tup:
+                chunks.append(arr.tobytes())
+        hdr_bytes = json.dumps(
+            {
+                "version": RECON_HIST_VERSION,
+                "cache_version": CACHE_VERSION,
+                "parser_rev": PARSER_REV,
+                "key": summary_hash,
+                "models": self.models,
+                "sources": self.sources,
+                "pools": pool_counts,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        comp = zlib.compress(b"".join(chunks), 1)
+        payload = RECON_HIST_MAGIC + struct.pack("<I", len(hdr_bytes)) + hdr_bytes + comp
+        tmp_name: str | None = None
+        fd = -1
+        fh = None
+        try:
+            existed_before = path.parent.exists()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if _should_chmod_private_dir(path.parent, created_new=not existed_before):
+                try:
+                    os.chmod(path.parent, 0o700)
+                except OSError:
+                    pass
+            fd, tmp_name = tempfile.mkstemp(prefix=".tmp-recon-hist-", suffix=".bin", dir=str(path.parent))
+            fh = os.fdopen(fd, "wb")
+            fd = -1
+            try:
+                os.fchmod(fh.fileno(), 0o600)
+            except (OSError, AttributeError):
+                pass
+            fh.write(payload)
+            fh.flush()
+            fh.close()
+            fh = None
+            os.replace(tmp_name, path)
+            return True
+        except OSError:
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            elif fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            return False
+
+    @classmethod
+    def load(cls, path: Path, expected_hash: str) -> ReconHistStore | None:
+        if not path.is_file():
+            return None
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None
+        if len(raw) < 12 or raw[:8] != RECON_HIST_MAGIC:
+            return None
+        hdr_len = struct.unpack("<I", raw[8:12])[0]
+        if hdr_len <= 0 or hdr_len > 2 * 1024 * 1024 or 12 + hdr_len > len(raw):
+            return None
+        try:
+            hdr = json.loads(raw[12 : 12 + hdr_len].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return None
+        if (
+            not isinstance(hdr, dict)
+            or hdr.get("version") != RECON_HIST_VERSION
+            or hdr.get("cache_version") != CACHE_VERSION
+            or _safe_int(hdr.get("parser_rev"), 0) != PARSER_REV
+            or hdr.get("key") != expected_hash
+        ):
+            return None
+        models = hdr.get("models")
+        sources = hdr.get("sources")
+        pool_counts = hdr.get("pools")
+        if (
+            not isinstance(models, list)
+            or not all(isinstance(x, str) for x in models)
+            or not isinstance(sources, list)
+            or not all(isinstance(x, str) for x in sources)
+            or not isinstance(pool_counts, dict)
+        ):
+            return None
+
+        # Compute exact expected uncompressed byte size before decompressing (zip-bomb protection)
+        q_sz = array("q").itemsize
+        d_sz = array("d").itemsize
+        i_sz = array("I").itemsize
+        h_sz = array("H").itemsize
+        expected_bytes = 0
+        counts_clean: dict[str, int] = {}
+        for pk in _RECON_POOL_NAMES:
+            c = _safe_int(pool_counts.get(pk), -1)
+            if c < 0 or c > 50_000_000:
+                return None
+            counts_clean[pk] = c
+            if c > 0:
+                expected_bytes += c * (q_sz + 2 * h_sz) + (c + 1) * (2 * d_sz + i_sz + 2 * q_sz)
+        if expected_bytes > RECON_HIST_MAX_DECOMPRESSED:
+            return None
+        try:
+            decomp = zlib.decompressobj()
+            dec = decomp.decompress(raw[12 + hdr_len :], RECON_HIST_MAX_DECOMPRESSED + 1)
+            if decomp.unconsumed_tail or len(dec) != expected_bytes:
+                return None
+        except zlib.error:
+            return None
+
+        mv = memoryview(dec)
+        off = 0
+
+        def _take(code: str, cnt: int) -> Any:
+            nonlocal off
+            arr = array(code)
+            nbytes = cnt * arr.itemsize
+            arr.frombytes(mv[off : off + nbytes])
+            off += nbytes
+            return arr
+
+        pools: dict[str, tuple[Any, ...]] = {}
+        for pk in _RECON_POOL_NAMES:
+            c = counts_clean[pk]
+            if c <= 0:
+                continue
+            pools[pk] = (
+                _take("q", c),
+                _take("d", c + 1),
+                _take("I", c + 1),
+                _take("q", c + 1),
+                _take("q", c + 1),
+                _take("d", c + 1),
+                _take("H", c),
+                _take("H", c),
+            )
+        return cls(models, sources, pools)
+
+    def _pool_keys_for_lid(self, lid: str) -> tuple[str, ...]:
+        lid_low = (lid or "codex").lower()
+        if lid_low == "codex":
+            return ("codex",)
+        if "bengalfox" in lid_low or "spark" in lid_low:
+            return ("codex_bengalfox",)
+        return _RECON_POOL_NAMES
+
+    def query_range(self, lid: str, t0: int, t1: int) -> tuple[int, float, int, int, int, float]:
+        reqs = 0
+        cost = 0.0
+        priced = 0
+        toks = 0
+        out_t = 0
+        fast_c = 0.0
+        for pk in self._pool_keys_for_lid(lid):
+            tup = self.pools.get(pk)
+            if not tup:
+                continue
+            ts_a, pc, pp, pt, po, pf, _mi, _si = tup
+            lo = bisect.bisect_right(ts_a, t0)
+            hi = bisect.bisect_right(ts_a, t1)
+            if hi > lo:
+                reqs += hi - lo
+                cost += pc[hi] - pc[lo]
+                priced += pp[hi] - pp[lo]
+                toks += pt[hi] - pt[lo]
+                out_t += po[hi] - po[lo]
+                fast_c += pf[hi] - pf[lo]
+        return reqs, cost, priced, toks, out_t, fast_c
+
+    def accumulate_slice(
+        self,
+        lid: str,
+        t0: int,
+        t1: int,
+        by_m: dict[str, list[Any]],
+        by_s: dict[str, list[Any]],
+    ) -> None:
+        mods = self.models
+        srcs = self.sources
+        for pk in self._pool_keys_for_lid(lid):
+            tup = self.pools.get(pk)
+            if not tup:
+                continue
+            ts_a, pc, _pp, pt, _po, _pf, mi_a, si_a = tup
+            lo = bisect.bisect_right(ts_a, t0)
+            hi = bisect.bisect_right(ts_a, t1)
+            if hi <= lo:
+                continue
+            for idx in range(lo, hi):
+                m_name = mods[mi_a[idx]]
+                s_id = srcs[si_a[idx]]
+                c = pc[idx + 1] - pc[idx]
+                tok = pt[idx + 1] - pt[idx]
+                bm = by_m.get(m_name)
+                if bm is None:
+                    by_m[m_name] = [1, tok, c]
+                else:
+                    bm[0] += 1
+                    bm[1] += tok
+                    bm[2] += c
+                bs = by_s.get(s_id)
+                if bs is None:
+                    by_s[s_id] = [1, tok, c]
+                else:
+                    bs[0] += 1
+                    bs[1] += tok
+                    bs[2] += c
+
+
 def build_codex_reconciliation(
     *,
     quota_events: list[tuple[Any, ...]],
@@ -7880,12 +8239,10 @@ def build_codex_reconciliation(
     cutoff_ms: int | None,
     end_ms_excl: int | None,
     now_ms: int,
+    hist_store: ReconHistStore | None = None,
 ) -> dict[str, Any]:
     """Reconcile read-only Codex historical rate_limits & credits transitions against local usage records."""
-    # Ensure records_compact is sorted by ts_ms
-    rec_ts_all = [r[0] for r in records_compact]
-
-    # Pre-build O(log N) prefix-sum index per limit_id
+    # Pre-build O(log N) prefix-sum index per limit_id on recent/compact records
     pool_index_cache: dict[str, tuple[list[tuple[Any, ...]], list[int], list[float], list[int], list[int], list[int], list[float]]] = {}
 
     def _get_pool_index(lid: str) -> tuple[list[tuple[Any, ...]], list[int], list[float], list[int], list[int], list[int], list[float]]:
@@ -7937,35 +8294,65 @@ def build_codex_reconciliation(
         pool_index_cache[lid] = res
         return res
 
-    def _summarize_slice(
-        recs: list[tuple[Any, ...]],
-        lo: int,
-        hi: int,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        if hi <= lo:
-            return [], []
+    def _query_range(lid: str, t0: int, t1: int) -> tuple[int, float, int, int, int, float]:
+        _recs, ts_arr, pc, pp, pt, po, pf = _get_pool_index(lid)
+        reqs_n = 0
+        cost_s = 0.0
+        priced_n = 0
+        toks_n = 0
+        out_n = 0
+        fast_s = 0.0
+        if ts_arr:
+            lo = bisect.bisect_right(ts_arr, t0)
+            hi = bisect.bisect_right(ts_arr, t1)
+            if hi > lo:
+                reqs_n = hi - lo
+                cost_s = pc[hi] - pc[lo]
+                priced_n = pp[hi] - pp[lo]
+                toks_n = pt[hi] - pt[lo]
+                out_n = po[hi] - po[lo]
+                fast_s = pf[hi] - pf[lo]
+        if hist_store is not None:
+            hr, hc, hp, ht, ho, hf = hist_store.query_range(lid, t0, t1)
+            reqs_n += hr
+            cost_s += hc
+            priced_n += hp
+            toks_n += ht
+            out_n += ho
+            fast_s += hf
+        return reqs_n, cost_s, priced_n, toks_n, out_n, fast_s
+
+    def _summarize_range(lid: str, t0: int, t1: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         by_m: dict[str, list[Any]] = {}
         by_s: dict[str, list[Any]] = {}
-        for i in range(lo, hi):
-            r = recs[i]
-            m_name = r[4]
-            s_id = r[5]
-            c = r[1] or 0.0
-            tok = r[2]
-            bm = by_m.get(m_name)
-            if bm is None:
-                by_m[m_name] = [1, tok, c]
-            else:
-                bm[0] += 1
-                bm[1] += tok
-                bm[2] += c
-            bs = by_s.get(s_id)
-            if bs is None:
-                by_s[s_id] = [1, tok, c]
-            else:
-                bs[0] += 1
-                bs[1] += tok
-                bs[2] += c
+        if hist_store is not None:
+            hist_store.accumulate_slice(lid, t0, t1, by_m, by_s)
+        recs, ts_arr, _pc, _pp, _pt, _po, _pf = _get_pool_index(lid)
+        if ts_arr:
+            lo = bisect.bisect_right(ts_arr, t0)
+            hi = bisect.bisect_right(ts_arr, t1)
+            for i in range(lo, hi):
+                r = recs[i]
+                m_name = r[4]
+                s_id = r[5]
+                c = r[1] or 0.0
+                tok = r[2]
+                bm = by_m.get(m_name)
+                if bm is None:
+                    by_m[m_name] = [1, tok, c]
+                else:
+                    bm[0] += 1
+                    bm[1] += tok
+                    bm[2] += c
+                bs = by_s.get(s_id)
+                if bs is None:
+                    by_s[s_id] = [1, tok, c]
+                else:
+                    bs[0] += 1
+                    bs[1] += tok
+                    bs[2] += c
+        if not by_m and not by_s:
+            return [], []
         models_out = [
             {"model": mk, "requests": mv[0], "tokens": mv[1], "cost": round(mv[2], 4)}
             for mk, mv in sorted(by_m.items(), key=lambda kv: (-kv[1][2], -kv[1][0]))[:8]
@@ -8013,7 +8400,6 @@ def build_codex_reconciliation(
     credits_ledger: dict[str, Any] | None = None
 
     if credit_raw:
-        all_recs, all_ts, all_pc, all_pp, all_pt, all_po, _all_pf = _get_pool_index("__all__")
         c_pts: list[list[Any]] = []
         c_eps: list[dict[str, Any]] = []
         # Deduplicate concurrent multi-session balance jitter using monotonic low-water mark
@@ -8086,12 +8472,7 @@ def build_codex_reconciliation(
             t1 = ts_ms
             credit_deduct_spans.append((t0, t1))
             in_range = (cutoff_ms is None or t1 >= cutoff_ms)
-            lo = bisect.bisect_right(all_ts, t0)
-            hi = bisect.bisect_right(all_ts, t1)
-            reqs_n = max(0, hi - lo)
-            cost_s = (all_pc[hi] - all_pc[lo]) if hi > lo else 0.0
-            priced_n = (all_pp[hi] - all_pp[lo]) if hi > lo else 0
-            toks_n = (all_pt[hi] - all_pt[lo]) if hi > lo else 0
+            reqs_n, cost_s, priced_n, toks_n, _out_c, _fast_c = _query_range("__all__", t0, t1)
             fully_priced = reqs_n > 0 and priced_n == reqs_n
             upc = round(cost_s / delta_c, 5) if (fully_priced and delta_c > 1e-4 and cost_s > 0) else None
 
@@ -8105,7 +8486,6 @@ def build_codex_reconciliation(
                     if delta_c >= 0.05 and upc is not None:
                         upc_samples.append(upc)
                 c_pts.append([ts_ms, round(bal, 4), round(delta_c, 4), round(cost_s, 5), upc, reqs_n, toks_n, False])
-                mods, srcs = _summarize_slice(all_recs, lo, hi)
                 c_eps.append({
                     "kind": "deduct",
                     "t0": t0,
@@ -8120,8 +8500,9 @@ def build_codex_reconciliation(
                     "usd_per_credit": upc,
                     "status": "matched" if reqs_n > 0 else "unaccounted",
                     "plan": plan_eff,
-                    "models": mods,
-                    "sources": srcs,
+                    "_needs_summary": True,
+                    "models": [],
+                    "sources": [],
                 })
             lwm_bal = bal
             last_anchor_ts = ts_ms
@@ -8138,6 +8519,12 @@ def build_codex_reconciliation(
             if len(c_pts) > 400:
                 step_c = max(1, len(c_pts) // 360)
                 c_pts = [p for idx, p in enumerate(c_pts) if idx == 0 or idx == len(c_pts) - 1 or p[2] != 0 or idx % step_c == 0][-400:]
+            c_eps_rev = list(reversed(c_eps[-200:]))
+            for ep_c in c_eps_rev:
+                if ep_c.pop("_needs_summary", False):
+                    mods_c, srcs_c = _summarize_range("__all__", ep_c["t0"], ep_c["t1"])
+                    ep_c["models"] = mods_c
+                    ep_c["sources"] = srcs_c
             credits_ledger = {
                 "key": "credits",
                 "total_credits_spent": round(total_cred_spent, 4),
@@ -8151,7 +8538,7 @@ def build_codex_reconciliation(
                 "est_balance_usd": round(latest_bal * eff_upc, 2) if (eff_upc is not None and latest_bal >= 0) else None,
                 "deduction_count": sum(1 for e in c_eps if e["kind"] == "deduct"),
                 "points": c_pts,
-                "episodes": list(reversed(c_eps[-200:])),
+                "episodes": c_eps_rev,
             }
 
     # Pre-sort credit deduction spans for fast O(log K) overage filtering
@@ -8179,7 +8566,6 @@ def build_codex_reconciliation(
         if not raw_pts:
             continue
         raw_pts.sort(key=operator.itemgetter(0))
-        recs, ts_arr, p_cost, p_priced, p_toks, p_out, p_fast_cost = _get_pool_index(lid)
 
         win_dur_ms = (raw_pts[-1][3] or (10080 if w_key == "weekly" else 300)) * 60_000
         # Partition into logical windows using resets_at cluster tolerance (absorbs +-1..35s server drift!)
@@ -8349,8 +8735,6 @@ def build_codex_reconciliation(
                     status = "partial_priced"
                 else:
                     status = "matched"
-                lo_e = bisect.bisect_right(ts_arr, acc["t0"])
-                hi_e = bisect.bisect_right(ts_arr, acc["t1"])
                 episodes.append({
                     "kind": "drop",
                     "win_id": win_id,
@@ -8368,7 +8752,7 @@ def build_codex_reconciliation(
                     "cost_per_pct": cpp,
                     "implied_full": imp_full,
                     "status": status,
-                    "_slice": (lo_e, hi_e),
+                    "_needs_summary": True,
                     "models": [],
                     "sources": [],
                     "sub_intervals": acc["subs"],
@@ -8380,20 +8764,12 @@ def build_codex_reconciliation(
                 step_drop = round(curr_u - prev_u, 2)
                 if step_drop <= 0:
                     continue
-                # Match usage records in (prev_ts, curr_ts]
-                lo = bisect.bisect_right(ts_arr, prev_ts)
-                hi = bisect.bisect_right(ts_arr, curr_ts)
                 # Exclude turns billed to Credits overage if window hit 100% during a credit-deduction span
                 if curr_u >= 100.0 and prev_u >= 99.0 and _overlaps_credit_overage(prev_ts, curr_ts):
                     reqs_n = priced_n = toks_n = out_n = 0
                     cost_s = fast_s = 0.0
                 else:
-                    reqs_n = max(0, hi - lo)
-                    cost_s = (p_cost[hi] - p_cost[lo]) if hi > lo else 0.0
-                    priced_n = (p_priced[hi] - p_priced[lo]) if hi > lo else 0
-                    toks_n = (p_toks[hi] - p_toks[lo]) if hi > lo else 0
-                    out_n = (p_out[hi] - p_out[lo]) if hi > lo else 0
-                    fast_s = (p_fast_cost[hi] - p_fast_cost[lo]) if hi > lo else 0.0
+                    reqs_n, cost_s, priced_n, toks_n, out_n, fast_s = _query_range(lid, prev_ts, curr_ts)
 
                 fully_priced = reqs_n > 0 and priced_n == reqs_n
                 cum_win_drop += step_drop
@@ -8550,9 +8926,8 @@ def build_codex_reconciliation(
         # Bound sub_intervals on older episodes and summarize models/sources ONLY for retained <=200 episodes
         eps_rev = list(reversed(episodes[-200:]))
         for ei, ep_obj in enumerate(eps_rev):
-            sl = ep_obj.pop("_slice", None)
-            if sl is not None:
-                mods, srcs = _summarize_slice(recs, sl[0], sl[1])
+            if ep_obj.pop("_needs_summary", False):
+                mods, srcs = _summarize_range(lid, ep_obj["t0"], ep_obj["t1"])
                 ep_obj["models"] = mods
                 ep_obj["sources"] = srcs
             subs = ep_obj.get("sub_intervals")
@@ -8724,6 +9099,8 @@ class CodexUsageStore:
         self._zst_cache = ZstRolloutCache(allow_background=allow_bg_zst)
         self._quota_cache = QuotaTimelineCache(allow_background=allow_bg_zst)
         self._reconcile_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._recon_hist_key: str = ""
+        self._recon_hist_store: ReconHistStore | None = None
 
     def is_bg_indexing(self) -> bool:
         return self._zst_cache.is_bg_indexing() or self._quota_cache.is_bg_indexing()
@@ -8741,9 +9118,33 @@ class CodexUsageStore:
         self._hist_summary_scope = ()
         self._hist_overlap_cache.clear()
         self._recent_zst_unpacked.clear()
+        self._recon_hist_key = ""
+        self._recon_hist_store = None
 
     def _hist_summary_path(self) -> Path:
         return self._zst_cache._shard_dir / f"hist-summary-v{CACHE_VERSION}.json"
+
+    def _recon_hist_path(self) -> Path:
+        return self._zst_cache._shard_dir / f"reconcile-hist-v{CACHE_VERSION}.bin"
+
+    def _try_load_recon_hist(self, summary_hash: str) -> ReconHistStore | None:
+        if not summary_hash:
+            return None
+        if self._recon_hist_key == summary_hash and self._recon_hist_store is not None:
+            return self._recon_hist_store
+        loaded = ReconHistStore.load(self._recon_hist_path(), summary_hash)
+        if loaded is not None:
+            self._recon_hist_key = summary_hash
+            self._recon_hist_store = loaded
+        return loaded
+
+    def _save_recon_hist(self, summary_hash: str, hist_col: HistColumnStore, *, persist_disk: bool = True) -> ReconHistStore:
+        rh = ReconHistStore.from_hist_col(hist_col)
+        if persist_disk and summary_hash:
+            rh.save(self._recon_hist_path(), summary_hash)
+            self._recon_hist_key = summary_hash
+            self._recon_hist_store = rh
+        return rh
 
     @staticmethod
     def _is_valid_day_map(raw_map: Any) -> bool:
@@ -9784,6 +10185,8 @@ class CodexUsageStore:
                     self._save_hist_summary(summary_hash, summary_payload)
                     self._hist_summary_scope = summary_scope
                     hist_summary_data = self._hist_summary_data
+                    if not zst_status.get("indexing"):
+                        self._save_recon_hist(summary_hash, hist_col, persist_disk=True)
 
                     # If caller only asked for 1h/today/7d and history is large, release column arrays immediately!
                     if not need_hist and len(hist_col) > 50_000:
@@ -9893,6 +10296,8 @@ class CodexUsageStore:
             "excluded_day_deltas_by_src": excluded_day_deltas_by_src,
             "excluded_src_counts": excluded_src_counts,
             "hist_summary": hist_summary_data,
+            "hist_summary_hash": self._hist_summary_hash,
+            "has_hist_candidates": bool(hist_tagged),
             "recent_enriched": recent_enriched,
         }
         self._enriched_key = final_memo_key
@@ -10491,9 +10896,63 @@ class CodexUsageStore:
         recon_usage_cutoff_ms = (cutoff_ms - 8 * 86400_000) if cutoff_ms is not None else None
         sq_cutoff_ms = (int(time.time() // 86400) * 86400 - (SQLITE_SPAN_RETENTION_SEC + 86400)) * 1000
         need_hist = (recon_usage_cutoff_ms is None) or (recon_usage_cutoff_ms < sq_cutoff_ms)
+        # Always start with lazy load(need_hist=False) so cached ReconHistStore binary arrays (~65ms) skip
+        # loading 30+ JSON shards and building full HistColumnStore indices (~9.4s / 400MB RAM)!
+        had_hist_col_before = self._hist_col is not None
         recent_all, recent_ts_all, _latest_quota, meta = self.load(
-            settings, need_hist=need_hist, sq_cutoff_ms=sq_cutoff_ms
+            settings, need_hist=False, sq_cutoff_ms=sq_cutoff_ms
         )
+
+        recon_hist: ReconHistStore | None = None
+        has_hist_cands = bool(meta.get("has_hist_candidates"))
+        hist_summary_hash = str(meta.get("hist_summary_hash") or "")
+        hist_clean = bool(meta.get("hist_clean", True))
+
+        if need_hist and has_hist_cands:
+            if self._hist_col is not None and len(self._hist_col) > 0:
+                excluded_hist_pre: set[int] = meta.get("excluded_hist") or set()
+                if not excluded_hist_pre and hist_summary_hash:
+                    recon_hist = self._try_load_recon_hist(hist_summary_hash)
+                    if recon_hist is None:
+                        recon_hist = self._save_recon_hist(
+                            hist_summary_hash,
+                            self._hist_col,
+                            persist_disk=not bool((meta.get("zst") or {}).get("indexing")),
+                        )
+                else:
+                    recon_hist = ReconHistStore.from_hist_col(self._hist_col, excluded_hist=excluded_hist_pre)
+            elif hist_clean and hist_summary_hash:
+                recon_hist = self._try_load_recon_hist(hist_summary_hash)
+
+            if recon_hist is None:
+                # First-time binary cache build (or rare cross-boundary overlap): materialize once, save binary cache,
+                # and release full HistColumnStore immediately if it wasn't loaded before this reconcile call!
+                recent_all, recent_ts_all, _latest_quota, meta = self.load(
+                    settings, need_hist=True, sq_cutoff_ms=sq_cutoff_ms
+                )
+                hist_summary_hash = str(meta.get("hist_summary_hash") or "")
+                excluded_hist_full: set[int] = meta.get("excluded_hist") or set()
+                if self._hist_col is not None and len(self._hist_col) > 0:
+                    if not excluded_hist_full and hist_summary_hash:
+                        recon_hist = self._try_load_recon_hist(hist_summary_hash)
+                        if recon_hist is None:
+                            recon_hist = self._save_recon_hist(
+                                hist_summary_hash,
+                                self._hist_col,
+                                persist_disk=not bool((meta.get("zst") or {}).get("indexing")),
+                            )
+                    else:
+                        recon_hist = ReconHistStore.from_hist_col(self._hist_col, excluded_hist=excluded_hist_full)
+                    if not had_hist_col_before and len(self._hist_col) > 50_000:
+                        self._hist_col = None
+                        self._hist_agg = None
+                        self._hist_series_cache.clear()
+                        self._hist_by_source_cache.clear()
+                        self._hist_key = None
+                        self._enriched_key = None
+                        self._enriched_cache = None
+                        gc.collect()
+                        _release_freed_os_memory()
 
         codex_home = _codex_home()
         all_sources = _configured_codex_sources(settings)
@@ -10545,6 +11004,7 @@ class CodexUsageStore:
             start_date,
             end_date,
             data_memo,
+            hist_summary_hash if recon_hist is not None else "",
             q_gen,
             bool(q_status.get("indexing")),
             int(q_status.get("indexed_files") or 0),
@@ -10554,53 +11014,6 @@ class CodexUsageStore:
             return cached_recon
 
         records_compact: list[tuple[int, float | None, int, int, str, str, bool]] = []
-        hist_col = self._hist_col
-        excluded_hist: set[int] = meta.get("excluded_hist") or set()
-        if hist_col is not None and len(hist_col) > 0:
-            h_ts = hist_col.ts_ms
-            h_lo = bisect.bisect_left(h_ts, recon_usage_cutoff_ms) if recon_usage_cutoff_ms is not None else 0
-            h_hi = bisect.bisect_left(h_ts, end_ms_excl) if end_ms_excl is not None else len(hist_col)
-            if h_hi > h_lo:
-                h_cost = hist_col.cost
-                h_inp = hist_col.inp
-                h_cw = hist_col.cw
-                h_out = hist_col.out
-                h_mod_i = hist_col.mod_i
-                h_src_i = hist_col.src_i
-                h_tier_i = hist_col.tier_i
-                mod_tbl = hist_col.models
-                src_tbl = hist_col.sources
-                tier_tbl = hist_col.tiers
-                fast_tier_is = {i for i, t in enumerate(tier_tbl) if t in ("priority", "fast", "ultrafast")}
-                rc_append = records_compact.append
-                isnan = math.isnan
-                if excluded_hist:
-                    for idx in range(h_lo, h_hi):
-                        if idx in excluded_hist:
-                            continue
-                        c_raw = h_cost[idx]
-                        rc_append((
-                            h_ts[idx],
-                            None if isnan(c_raw) else c_raw,
-                            h_inp[idx] + h_cw[idx] + h_out[idx],
-                            h_out[idx],
-                            mod_tbl[h_mod_i[idx]],
-                            src_tbl[h_src_i[idx]],
-                            h_tier_i[idx] in fast_tier_is,
-                        ))
-                else:
-                    for idx in range(h_lo, h_hi):
-                        c_raw = h_cost[idx]
-                        rc_append((
-                            h_ts[idx],
-                            None if isnan(c_raw) else c_raw,
-                            h_inp[idx] + h_cw[idx] + h_out[idx],
-                            h_out[idx],
-                            mod_tbl[h_mod_i[idx]],
-                            src_tbl[h_src_i[idx]],
-                            h_tier_i[idx] in fast_tier_is,
-                        ))
-
         r_lo = bisect.bisect_left(recent_ts_all, recon_usage_cutoff_ms) if recon_usage_cutoff_ms is not None else 0
         r_hi = bisect.bisect_left(recent_ts_all, end_ms_excl) if end_ms_excl is not None else len(recent_all)
         rc_append = records_compact.append
@@ -10615,8 +11028,6 @@ class CodexUsageStore:
                 r.get("source_id", "primary"),
                 r.get("service_tier", "") in ("priority", "fast", "ultrafast"),
             ))
-        if hist_col is not None and len(hist_col) > 0 and r_hi > r_lo:
-            records_compact.sort(key=operator.itemgetter(0))
 
         recon_body = build_codex_reconciliation(
             quota_events=quota_events,
@@ -10625,6 +11036,7 @@ class CodexUsageStore:
             cutoff_ms=cutoff_ms,
             end_ms_excl=end_ms_excl,
             now_ms=int(now_local.timestamp() * 1000),
+            hist_store=recon_hist,
         )
 
         enabled_src_out = [

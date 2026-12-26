@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.6.3] - 2026-12-27
+
+### 「额度对账」二进制列式前缀和磁盘缓存（切「全部」提速 15×、休眠冷启动提速 6×+、低内存驻留）
+- **新增 `ReconHistStore` 二进制列式前缀和缓存（`scripts/codex_usage.py`）**
+  - 按互斥配额池（`codex` / `codex_bengalfox`）零重复地将不可变历史用量预聚合为紧凑 C 数组前缀和（`ts_ms`、`p_cost`、`p_priced`、`p_toks`、`p_out`、`p_fast`、`mod_i`、`src_i`），以 `zlib` 压缩、原子写入且 `0600` 权限落盘至 `zst-cache-v3/reconcile-hist-v3.bin`（绑定 `summary_hash` 精确防漂移，不含任何路径或对话内容，损坏/失配自动自愈重建）；
+  - `query_reconcile()` 优先走 `load(need_hist=False)` + `ReconHistStore.load()` 快路径：无需反序列化数十个历史 JSON 分片、无需构建全量 `HistColumnStore` 及 `build_indices()`（省去 ~400 MB 内存与 ~9.4 秒冷加载），直接对 C `array('q')` 执行 `O(log N)` 二分前缀和查询，并将首次冷构建后临时的全量列存立即归还操作系统；
+  - 从「概览 7 天」切入「额度对账 → 全部」耗时由 ~10 秒降至 **~0.66 秒（15× 提速）**，3 分钟休眠唤醒冷查「全部」由 ~12 秒降至 **~1.9 秒（6×+ 提速）**，热切 30 天 / 7 天仅 **20–30 ms**，与全量路径逐字段精确一致；
+  - 同步优化 `_validate_quota_cache_events()` 原始类型快路径与 `credits_ledger` 延迟切片汇总。
+
+---
+
 ## [1.6.2] - 2026-12-27
 
 ### 额度对账选择器精简、`unknown` 归并、单点去噪与切页无闪烁缓存

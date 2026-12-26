@@ -4331,6 +4331,99 @@ console.log("CODEX_V160_RECON_ALL_OK");
         self.assertIn("reconcileCache", ui_src)
         self.assertNotIn("正在只读回溯本地 Codex 额度变化记录", ui_src)
 
+    def test_v163_recon_hist_binary_cache_parity_perms_and_self_healing(self) -> None:
+        """Regression for v1.6.3: ReconHistStore binary C-array cache exact parity, 0600 perms, and self-healing."""
+        import math as _math
+        import stat as _stat
+
+        tz_sig = module._current_tz_sig()
+        base_ms = 1_785_000_000_000
+        # Build HistColumnStore containing codex (standard + fast) and codex_bengalfox (spark) rows
+        raw_rows = [
+            ("s1", 1, base_ms + 10_000, "rh1", "gpt-6.3-astra", "gpt-6.3-astra", "high", "", "Codex", 50000, 40000, 0, 500, 100, None, "", None, "", None, 0, None, 0, []),
+            ("s1", 2, base_ms + 40_000, "rh2", "gpt-6.2-sol", "gpt-6.2-sol", "high", "priority", "Codex", 40000, 30000, 0, 400, 80, None, "", None, "", None, 0, None, 0, []),
+            ("s2", 1, base_ms + 70_000, "rh3", "gpt-5.3-codex-spark", "gpt-5.3-codex-spark", "", "", "Codex", 20000, 15000, 0, 200, 0, None, "", None, "", None, 0, None, 0, []),
+            ("s2", 2, base_ms + 110_000, "rh4", "gpt-6.3-astra", "gpt-6.3-astra", "xhigh", "", "Codex", 60000, 50000, 0, 600, 120, None, "", None, "", None, 0, None, 0, []),
+        ]
+        validated = module._validate_packed_rows(raw_rows)
+        assert validated is not None
+        hc = module.HistColumnStore(capacity=4)
+        seen_rids: set[str] = set()
+        seen_fps: dict[int, Any] = {}
+        tier_c: dict[str, str] = {}
+        eff_c: dict[str, str] = {}
+        price_c: dict[Any, Any] = {}
+        hc.append_packed_rows(validated[:2], tz_sig, "primary", seen_rids, seen_fps, tier_cache=tier_c, eff_cache=eff_c, price_cache=price_c)
+        hc.append_packed_rows(validated[2:], tz_sig, "src_peer1", seen_rids, seen_fps, tier_cache=tier_c, eff_cache=eff_c, price_cache=price_c)
+        hc.finalize(seen_rids, seen_fps)
+
+        # Build equivalent reference records_compact list directly from HistColumnStore
+        fast_is = {i for i, t in enumerate(hc.tiers) if t in ("priority", "fast", "ultrafast")}
+        ref_compact = [
+            (
+                hc.ts_ms[i],
+                None if _math.isnan(hc.cost[i]) else hc.cost[i],
+                hc.inp[i] + hc.cw[i] + hc.out[i],
+                hc.out[i],
+                hc.models[hc.mod_i[i]],
+                hc.sources[hc.src_i[i]],
+                hc.tier_i[i] in fast_is,
+            )
+            for i in range(len(hc))
+        ]
+        recent_extra = [
+            (base_ms + 200_000, 1.25, 100_000, 500, "gpt-6.3-astra", "primary", False),
+        ]
+
+        rst_s = (base_ms // 1000) + 500_000
+        quota_events = [
+            (base_ms, "codex", "prolite", 10.0, 10080, rst_s, None, 0, 0, 100.0, "primary"),
+            (base_ms + 50_000, "codex", "prolite", 15.0, 10080, rst_s, None, 0, 0, 100.0, "primary"),
+            (base_ms + 120_000, "codex", "prolite", 22.0, 10080, rst_s, None, 0, 0, 95.0, "primary"),
+            (base_ms + 220_000, "codex", "prolite", 27.0, 10080, rst_s, None, 0, 0, 95.0, "primary"),
+            (base_ms + 50_000, "codex_bengalfox", "prolite", 5.0, 10080, rst_s + 200, None, 0, 0, None, "src_peer1"),
+            (base_ms + 90_000, "codex_bengalfox", "prolite", 12.0, 10080, rst_s + 200, None, 0, 0, None, "src_peer1"),
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            bin_path = Path(td) / "sub" / f"reconcile-hist-v{module.CACHE_VERSION}.bin"
+            rh = module.ReconHistStore.from_hist_col(hc)
+            self.assertTrue(rh.save(bin_path, "deadbeef1234"))
+            if os.name == "posix":
+                self.assertEqual(_stat.S_IMODE(bin_path.stat().st_mode), 0o600)
+                self.assertEqual(_stat.S_IMODE(bin_path.parent.stat().st_mode), 0o700)
+
+            # Wrong hash returns None; correct hash loads cleanly
+            self.assertIsNone(module.ReconHistStore.load(bin_path, "wronghash"))
+            rh_loaded = module.ReconHistStore.load(bin_path, "deadbeef1234")
+            self.assertIsNotNone(rh_loaded)
+
+            # Exact parity between (records_compact=ref_compact+recent_extra, hist_store=None)
+            # and (records_compact=recent_extra, hist_store=rh_loaded)
+            res_ref = module.build_codex_reconciliation(
+                quota_events=quota_events,
+                records_compact=sorted(ref_compact + recent_extra, key=lambda x: x[0]),
+                source_labels={"primary": "本机", "src_peer1": "Peer"},
+                cutoff_ms=None,
+                end_ms_excl=None,
+                now_ms=base_ms + 300_000,
+                hist_store=None,
+            )
+            res_bin = module.build_codex_reconciliation(
+                quota_events=quota_events,
+                records_compact=recent_extra,
+                source_labels={"primary": "本机", "src_peer1": "Peer"},
+                cutoff_ms=None,
+                end_ms_excl=None,
+                now_ms=base_ms + 300_000,
+                hist_store=rh_loaded,
+            )
+            self.assertEqual(res_bin, res_ref)
+
+            # Corrupt / truncated file self-heals by returning None
+            bin_path.write_bytes(bin_path.read_bytes()[:24])
+            self.assertIsNone(module.ReconHistStore.load(bin_path, "deadbeef1234"))
+
 
 if __name__ == "__main__":
     unittest.main()
