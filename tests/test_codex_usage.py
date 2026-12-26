@@ -3251,6 +3251,247 @@ console.log("DRAW_CHART_E2E_OK");
         self.assertEqual(res.returncode, 0, f"drawChart VM test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
         self.assertIn("DRAW_CHART_E2E_OK", res.stdout)
 
+    def test_v150_hist_column_store_lazy_summary_eviction_and_idle_sleep(self) -> None:
+        """Verify v1.5.0 columnar historical storage, lazy 7d summary, shard row eviction/save safety, and idle worker sleep."""
+        zstd_bin = shutil.which("zstd") or (
+            "/opt/homebrew/bin/zstd" if Path("/opt/homebrew/bin/zstd").is_file() else None
+        )
+        if not zstd_bin:
+            self.skipTest("zstd binary unavailable for test fixture generation")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex_home = root / "primary_codex"
+            extra_home = root / "extra_mini_codex"
+            cache_dir = root / "cache"
+            settings_path = root / "cfg" / "settings.json"
+
+            now_dt = datetime.now(timezone.utc)
+            hist_dt = now_dt - timedelta(days=25)
+            hist_iso_dir = hist_dt.strftime("%Y/%m/%d")
+            recent_dt = now_dt - timedelta(hours=2)
+            recent_iso_dir = recent_dt.strftime("%Y/%m/%d")
+
+            def _make_session_lines(sess_id: str, base_dt: datetime, count: int, model: str, rid_prefix: str) -> str:
+                rows = [
+                    json.dumps({
+                        "timestamp": base_dt.isoformat().replace("+00:00", "Z"),
+                        "type": "session_meta",
+                        "payload": {"id": sess_id},
+                    })
+                ]
+                for i in range(count):
+                    t_item = (base_dt + timedelta(seconds=i * 15 + 1)).isoformat().replace("+00:00", "Z")
+                    t_use = (base_dt + timedelta(seconds=i * 15 + 2)).isoformat().replace("+00:00", "Z")
+                    rows.append(json.dumps({
+                        "timestamp": t_item,
+                        "type": "response_item",
+                        "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]},
+                    }))
+                    rows.append(json.dumps({
+                        "timestamp": t_use,
+                        "type": "token_usage_record",
+                        "payload": {
+                            "response_id": f"{rid_prefix}_{i}" if rid_prefix else "",
+                            "model": model,
+                            "usage": {
+                                "input_tokens": 2000 + i * 10,
+                                "cached_input_tokens": 1500,
+                                "output_tokens": 120 + i,
+                                "reasoning_output_tokens": 30,
+                            },
+                        },
+                    }))
+                return "\n".join(rows) + "\n"
+
+            def _write_zst(path: Path, text: str) -> None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                raw = path.with_suffix("")
+                raw.write_text(text, encoding="utf-8")
+                subprocess.run([zstd_bin, "-q", "-f", "--rm", str(raw)], check=True)
+
+            # 1) Primary historical .zst (2 files in same historical month to also test eviction + sibling dirty save)
+            p_hist1 = codex_home / "sessions" / hist_iso_dir / "rollout-hist-a.jsonl.zst"
+            p_hist2 = codex_home / "sessions" / hist_iso_dir / "rollout-hist-b.jsonl.zst"
+            _write_zst(p_hist1, _make_session_lines("sess-hist-a", hist_dt, 6, "gpt-6.3-astra", "rid_a"))
+            _write_zst(p_hist2, _make_session_lines("sess-hist-b", hist_dt + timedelta(minutes=10), 4, "gpt-6.2-sol", "rid_b"))
+
+            # 2) Extra source historical .zst with 2 overlapping response_ids (must dedup cleanly against primary!) + 5 unique
+            e_hist1 = extra_home / "sessions" / hist_iso_dir / "rollout-extra-a.jsonl.zst"
+            _write_zst(e_hist1, _make_session_lines("sess-hist-a", hist_dt, 2, "gpt-6.3-astra", "rid_a"))
+            e_hist2 = extra_home / "sessions" / hist_iso_dir / "rollout-extra-b.jsonl.zst"
+            _write_zst(e_hist2, _make_session_lines("sess-extra-u", hist_dt + timedelta(minutes=25), 5, "gpt-6.1-sol", "rid_extra"))
+
+            # 3) Primary recent plain .jsonl (2h ago)
+            p_recent = codex_home / "sessions" / recent_iso_dir / "rollout-recent-1.jsonl"
+            p_recent.parent.mkdir(parents=True, exist_ok=True)
+            p_recent.write_text(_make_session_lines("sess-recent-1", recent_dt, 3, "gpt-6.3-astra", "rid_rec"), encoding="utf-8")
+
+            old_env = {
+                k: os.environ.get(k)
+                for k in ("HOME", "CODEX_HOME", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_SETTINGS_PATH")
+            }
+            try:
+                os.environ["HOME"] = str(root / "fake_home")
+                os.environ["CODEX_HOME"] = str(codex_home)
+                os.environ["CODEX_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["CODEX_USAGE_SETTINGS_PATH"] = str(settings_path)
+
+                module.save_ui_settings({
+                    "include_zst": True,
+                    "extra_codex_homes": [{"path": str(extra_home), "label": "MiniBox", "enabled": True}],
+                })
+
+                # Index synchronously so shards + manifest.json are written
+                store1 = module.CodexUsageStore(allow_bg_zst=False)
+                st = store1.index_zst_now(include_archived=False, budget_sec=15.0)
+                self.assertEqual(st["indexed_files"], 4)
+                self.assertEqual(st["pending_files"], 0)
+
+                # Query "all" to build HistColumnStore and persist hist-summary-v3.json
+                rep_all_1 = store1.query_report(period="all", limit=50)
+                self.assertIsNotNone(store1._hist_col)
+                # 6 + 4 primary hist + 5 unique extra hist (2 dupes dropped) + 3 recent = 18 total
+                self.assertEqual(rep_all_1["totals"]["requests"], 18)
+                self.assertEqual(rep_all_1["requests_total"], 18)
+                self.assertEqual(len(rep_all_1["requests"]), 18)
+
+                # Privacy check on manifest.json and hist-summary-v3.json: zero OS paths
+                shard_dir = cache_dir / f"zst-cache-v{module.CACHE_VERSION}"
+                manifest_path = shard_dir / "manifest.json"
+                summary_path = shard_dir / f"hist-summary-v{module.CACHE_VERSION}.json"
+                self.assertTrue(manifest_path.is_file())
+                self.assertTrue(summary_path.is_file())
+                for fpath in (manifest_path, summary_path):
+                    txt = fpath.read_text(encoding="utf-8")
+                    self.assertNotIn(str(codex_home), txt)
+                    self.assertNotIn(str(extra_home), txt)
+                    self.assertNotIn("primary_codex", txt)
+                    self.assertNotIn("extra_mini_codex", txt)
+
+                # Fresh store querying default 7d MUST take lazy summary fast path (_hist_col remains None!)
+                store2 = module.CodexUsageStore(allow_bg_zst=False)
+                rep_7d = store2.query_report(period="7d", limit=50)
+                self.assertIsNone(store2._hist_col, "7d lazy fast path must not load historical column store into RAM")
+                self.assertEqual(rep_7d["totals"]["requests"], 3)
+                self.assertEqual(rep_7d["heatmap"], rep_all_1["heatmap"])
+                self.assertEqual(sum(d["requests"] for d in rep_7d["heatmap"]["days"]), 18)
+                # Verify per-source all-time counts match full store without loading historical shards
+                src_counts_7d = {s["id"]: s["requests_all"] for s in rep_7d["sources"]}
+                src_counts_all = {s["id"]: s["requests_all"] for s in rep_all_1["sources"]}
+                self.assertEqual(src_counts_7d, src_counts_all)
+                self.assertEqual(sum(src_counts_7d.values()), 18)
+
+                # Now click "all" on store2: builds HistColumnStore on demand and evicts historical raw rows from ZstRolloutCache
+                rep_all_2 = store2.query_report(period="all", limit=50)
+                self.assertIsNotNone(store2._hist_col)
+                self.assertEqual(rep_all_2["totals"], rep_all_1["totals"])
+                self.assertEqual(rep_all_2["models"], rep_all_1["models"])
+                self.assertEqual(rep_all_2["series"], rep_all_1["series"])
+                self.assertEqual(
+                    [(r["ts_ms"], r["model"], r["source_id"], r["input_total"]) for r in rep_all_2["requests"]],
+                    [(r["ts_ms"], r["model"], r["source_id"], r["input_total"]) for r in rep_all_1["requests"]],
+                )
+                # Check source filter + model filter + search + pagination on HistColumnStore
+                extra_sid = next(s["id"] for s in rep_all_2["sources"] if s["label"] == "MiniBox")
+                rep_extra = store2.query_report(period="all", source=extra_sid, limit=10)
+                self.assertEqual(rep_extra["totals"]["requests"], 5)
+                rep_search = store2.query_report(period="all", model="gpt-6.1-sol", q="MiniBox", limit=2, offset=1)
+                self.assertEqual(rep_search["requests_matched"], 5)
+                self.assertEqual(len(rep_search["requests"]), 2)
+                rep_search_src = store2.query_report(period="all", q="MiniBox", limit=10)
+                self.assertEqual(rep_search_src["requests_matched"], 5)
+                rep_model = store2.query_report(period="all", model="gpt-6.2-sol", limit=10)
+                self.assertEqual(rep_model["requests_matched"], 4)
+
+                # Verify historical entries in ZstRolloutCache were evicted (rows is None)
+                evicted_count = sum(1 for ent in store2._zst_cache._entries.values() if ent.get("rows") is None)
+                self.assertGreaterEqual(evicted_count, 4, "Historical shard raw rows should be evicted from ZstRolloutCache RAM")
+
+                # Add a new sibling .zst file in the SAME historical month -> _save_dirty_months MUST reload evicted sibling rows from disk without losing them!
+                p_hist3 = codex_home / "sessions" / hist_iso_dir / "rollout-hist-c.jsonl.zst"
+                _write_zst(p_hist3, _make_session_lines("sess-hist-c", hist_dt + timedelta(minutes=40), 2, "gpt-6.3-astra", "rid_c"))
+                store2._zst_cache.invalidate_discovery()
+                st2 = store2.index_zst_now(include_archived=False, budget_sec=15.0)
+                self.assertEqual(st2["indexed_files"], 5)
+
+                # Verify fresh store3 still sees ALL 20 records (no evicted sibling dropped when dirty month saved!)
+                store3 = module.CodexUsageStore(allow_bg_zst=False)
+                rep_all_3 = store3.query_report(period="all", limit=50)
+                self.assertEqual(rep_all_3["totals"]["requests"], 20)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            # 4) Verify service.mjs idle worker auto-sleep & transparent wake-up!
+            idle_js = """
+import assert from "node:assert/strict";
+import { startServer } from "./service.mjs";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const srv = await startServer({ port: 0 });
+try {
+  // Lazy boot: no Python worker spawned until first query
+  const h0 = await (await fetch(`http://127.0.0.1:${srv.port}/api/health`)).json();
+  assert.equal(h0.ok, true);
+  assert.equal(h0.worker_alive, false, "Codex service must not spawn worker eagerly at boot");
+
+  // First query wakes worker
+  const r1 = await fetch(`http://127.0.0.1:${srv.port}/api/data?period=7d`);
+  assert.equal(r1.status, 200);
+  const d1 = await r1.json();
+  assert.equal(d1.totals.requests, 3);
+  const h1 = await (await fetch(`http://127.0.0.1:${srv.port}/api/health`)).json();
+  assert.equal(h1.worker_alive, true, "Worker should be alive right after query");
+
+  // Wait past CODEX_WORKER_IDLE_MS (250ms) -> worker auto-sleeps cleanly to 0 RAM
+  let slept = false;
+  for (let i = 0; i < 20; i++) {
+    await sleep(100);
+    const h = await (await fetch(`http://127.0.0.1:${srv.port}/api/health`)).json();
+    if (h.worker_alive === false) {
+      slept = true;
+      break;
+    }
+  }
+  assert.equal(slept, true, "Worker did not auto-sleep after idle timeout");
+
+  // Next request transparently respawns worker and returns exact data
+  const r2 = await fetch(`http://127.0.0.1:${srv.port}/api/data?period=7d`);
+  assert.equal(r2.status, 200);
+  const d2 = await r2.json();
+  assert.equal(d2.totals.requests, 3);
+  const h2 = await (await fetch(`http://127.0.0.1:${srv.port}/api/health`)).json();
+  assert.equal(h2.worker_alive, true, "Worker should respawn transparently on next query");
+  console.log("CODEX_IDLE_SLEEP_OK");
+} finally {
+  await srv.stop();
+}
+"""
+            env_srv = dict(os.environ)
+            env_srv["HOME"] = str(root / "fake_home")
+            env_srv["CODEX_HOME"] = str(codex_home)
+            env_srv["CODEX_USAGE_CACHE_DIR"] = str(cache_dir)
+            env_srv["CODEX_USAGE_SETTINGS_PATH"] = str(settings_path)
+            env_srv["CODEX_WORKER_IDLE_MS"] = "250"
+            res_idle = subprocess.run(
+                ["node", "--input-type=module", "-e", idle_js],
+                cwd=str(ROOT),
+                env=env_srv,
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+            self.assertEqual(
+                res_idle.returncode,
+                0,
+                f"Codex idle sleep test failed:\nSTDOUT:\n{res_idle.stdout}\nSTDERR:\n{res_idle.stderr}",
+            )
+            self.assertIn("CODEX_IDLE_SLEEP_OK", res_idle.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

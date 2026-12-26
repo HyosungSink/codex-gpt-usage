@@ -20,6 +20,7 @@ Security & Safety Guarantees:
 from __future__ import annotations
 
 import argparse
+from array import array
 import bisect
 import ctypes
 import ctypes.util
@@ -335,6 +336,43 @@ def _sanitize_json_obj(obj: Any) -> Any:
     return _clean_str(obj, 256)
 
 
+_OS_MEM_TRIM_FN: Any = None
+_OS_MEM_TRIM_INIT = False
+
+
+def _release_freed_os_memory() -> None:
+    """Ask the OS allocator to reclaim freed heap pages (macOS malloc_zone_pressure_relief / Linux malloc_trim)."""
+    global _OS_MEM_TRIM_FN, _OS_MEM_TRIM_INIT
+    if not _OS_MEM_TRIM_INIT:
+        _OS_MEM_TRIM_INIT = True
+        try:
+            if sys.platform == "darwin":
+                lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                fn = lib.malloc_zone_pressure_relief
+                fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                fn.restype = ctypes.c_size_t
+                _OS_MEM_TRIM_FN = ("darwin", fn)
+            elif sys.platform.startswith("linux"):
+                libc_name = ctypes.util.find_library("c") or "libc.so.6"
+                lib = ctypes.CDLL(libc_name)
+                fn = lib.malloc_trim
+                fn.argtypes = [ctypes.c_size_t]
+                fn.restype = ctypes.c_int
+                _OS_MEM_TRIM_FN = ("linux", fn)
+        except Exception:
+            _OS_MEM_TRIM_FN = None
+    if _OS_MEM_TRIM_FN is None:
+        return
+    try:
+        kind, fn = _OS_MEM_TRIM_FN
+        if kind == "darwin":
+            fn(None, 0)
+        else:
+            fn(0)
+    except Exception:
+        pass
+
+
 def _codex_home() -> Path:
     override = os.environ.get("CODEX_HOME", "").strip()
     if override:
@@ -497,12 +535,19 @@ def _atomic_write_json_gz(path: Path, data: Any, *, pre_sanitized: bool = False)
 
 
 def _read_bounded_gzip(path: Path, max_bytes: int = MAX_SHARD_DECOMPRESSED_BYTES) -> bytes:
-    """Decompress a gzip file with a hard byte ceiling to prevent OOM on corrupt/malformed archives."""
+    """Decompress a gzip file in fixed 1 MiB chunks (zero realloc staircase) with a hard byte ceiling."""
+    chunks: list[bytes] = []
+    total = 0
     with gzip.open(path, "rb") as gfh:
-        data = gfh.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise ValueError("gzip shard exceeded maximum decompressed size")
-    return data
+        while True:
+            chunk = gfh.read(1_048_576)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("gzip shard exceeded maximum decompressed size")
+            chunks.append(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
 def _default_source_label(path_str: str) -> str:
@@ -3399,6 +3444,1771 @@ def _materialize_display_record(r: dict[str, Any], tz_sig: tuple[Any, ...] | Non
     return r
 
 
+_HIST_SPEED_KINDS: tuple[str, ...] = ("none", "decode", "e2e", "e2e_lower_bound")
+_HIST_TIMING_SOURCES: tuple[str, ...] = ("none", "rollout", "rollout_dur_only", "sqlite_log")
+_HIST_CALL_KINDS: tuple[str, ...] = ("message", "tool", "mixed")
+_MAX_U32 = 0xFFFFFFFF
+_MIN_I32 = -2_147_483_648
+_MAX_I32 = 2_147_483_647
+
+
+def _hash64_str(s: str) -> int:
+    # Pure C in-process 64-bit hash (never persisted; exact string equality verified on every hit)
+    return hash(s) & 0xFFFFFFFFFFFFFFFF
+
+
+def _hash64_fp(ts_ms: int, model: str, inp: int, cr: int, out_t: int, reas_t: int) -> int:
+    # Pure C in-process 64-bit hash (never persisted; exact 6-field equality verified on every hit)
+    return hash((ts_ms, model, inp, cr, out_t, reas_t)) & 0xFFFFFFFFFFFFFFFF
+
+
+def _bisect_u64_contains(arr: array, val: int) -> bool:
+    if not arr:
+        return False
+    i = bisect.bisect_left(arr, val)
+    return i < len(arr) and arr[i] == val
+
+
+class HistColumnStore:
+    """Ultra-compact C-contiguous columnar store for immutable (>15d) historical Codex records.
+
+    Replaces ~900K 33-key Python dicts (~1.4 GB + heavy GC pressure) with stdlib `array.array`
+    columns (~100 MB, zero GC-tracked per-row objects, native C bisect, and O(limit) row materialization).
+    """
+
+    __slots__ = (
+        "sources", "_src_map",
+        "sessions", "_sess_map",
+        "days", "_day_map",
+        "models", "_mod_map",
+        "raw_models", "_rmod_map",
+        "efforts", "_eff_map",
+        "tiers", "_tier_map",
+        "originators", "_orig_map",
+        "first_items", "_fi_map",
+        "ts_ms", "step", "src_i", "sess_i", "day_i", "mod_i", "rmod_i",
+        "eff_i", "tier_i", "orig_i", "fi_i", "flags",
+        "inp", "cr", "cw", "out", "reas", "cost",
+        "ttft", "tt_ans", "think", "dur", "dec",
+        "rid_buf", "rid_off",
+        "rid_hashes", "fp_hashes",
+        "_last_ts", "_last_step", "_needs_sort",
+        "_cap", "_len", "_rid_chunks", "_rid_bytes",
+    )
+
+    def __init__(self, capacity: int = 0) -> None:
+        self.sources: list[str] = []
+        self._src_map: dict[str, int] = {}
+        self.sessions: list[str] = []
+        self._sess_map: dict[str, int] = {}
+        self.days: list[str] = []
+        self._day_map: dict[str, int] = {}
+        self.models: list[str] = []
+        self._mod_map: dict[str, int] = {}
+        self.raw_models: list[str] = []
+        self._rmod_map: dict[str, int] = {}
+        self.efforts: list[str] = [""]
+        self._eff_map: dict[str, int] = {"": 0}
+        self.tiers: list[str] = [""]
+        self._tier_map: dict[str, int] = {"": 0}
+        self.originators: list[str] = ["Codex"]
+        self._orig_map: dict[str, int] = {"Codex": 0}
+        self.first_items: list[str] = [""]
+        self._fi_map: dict[str, int] = {"": 0}
+
+        cap = max(0, int(capacity))
+        self._cap = cap
+        self._len = 0
+        if cap > 0:
+            self.ts_ms = array("q", [0]) * cap
+            self.step = array("i", [0]) * cap
+            self.src_i = array("H", [0]) * cap
+            self.sess_i = array("I", [0]) * cap
+            self.day_i = array("H", [0]) * cap
+            self.mod_i = array("H", [0]) * cap
+            self.rmod_i = array("H", [0]) * cap
+            self.eff_i = array("B", [0]) * cap
+            self.tier_i = array("B", [0]) * cap
+            self.orig_i = array("H", [0]) * cap
+            self.fi_i = array("B", [0]) * cap
+            self.flags = array("B", [0]) * cap
+
+            self.inp = array("q", [0]) * cap
+            self.cr = array("q", [0]) * cap
+            self.cw = array("q", [0]) * cap
+            self.out = array("q", [0]) * cap
+            self.reas = array("q", [0]) * cap
+            self.cost = array("d", [0.0]) * cap
+
+            self.ttft = array("I", [0]) * cap
+            self.tt_ans = array("I", [0]) * cap
+            self.think = array("I", [0]) * cap
+            self.dur = array("I", [0]) * cap
+            self.dec = array("I", [0]) * cap
+            self.rid_off = array("I", [0]) * (cap + 1)
+        else:
+            self.ts_ms = array("q")
+            self.step = array("i")
+            self.src_i = array("H")
+            self.sess_i = array("I")
+            self.day_i = array("H")
+            self.mod_i = array("H")
+            self.rmod_i = array("H")
+            self.eff_i = array("B")
+            self.tier_i = array("B")
+            self.orig_i = array("H")
+            self.fi_i = array("B")
+            self.flags = array("B")
+
+            self.inp = array("q")
+            self.cr = array("q")
+            self.cw = array("q")
+            self.out = array("q")
+            self.reas = array("q")
+            self.cost = array("d")
+
+            self.ttft = array("I")
+            self.tt_ans = array("I")
+            self.think = array("I")
+            self.dur = array("I")
+            self.dec = array("I")
+            self.rid_off = array("I", [0])
+
+        self.rid_buf = bytearray()
+        self._rid_chunks: list[bytes] = []
+        self._rid_bytes = 0
+        self.rid_hashes = array("Q")
+        self.fp_hashes = array("Q")
+        self._last_ts = -1
+        self._last_step = -1
+        self._needs_sort = False
+
+    def __len__(self) -> int:
+        return self._len
+
+    @staticmethod
+    def _intern(table: list[str], mapping: dict[str, int], val: str, max_idx: int) -> int:
+        idx = mapping.get(val)
+        if idx is not None:
+            return idx
+        idx = len(table)
+        if idx > max_idx:
+            return 0
+        s = sys.intern(val)
+        table.append(s)
+        mapping[s] = idx
+        return idx
+
+    def _matches_fp_at(self, idx: int, ts_ms: int, mod_i: int, inp: int, cr: int, out_t: int, reas_t: int) -> bool:
+        return (
+            self.ts_ms[idx] == ts_ms
+            and self.mod_i[idx] == mod_i
+            and self.inp[idx] == inp
+            and self.cr[idx] == cr
+            and self.out[idx] == out_t
+            and self.reas[idx] == reas_t
+        )
+
+    def append_packed_rows(
+        self,
+        rows: list[tuple[Any, ...]] | tuple[tuple[Any, ...], ...],
+        tz_sig: tuple[Any, ...],
+        source_id: str,
+        seen_rids: set[str],
+        seen_fp_map: dict[int, int | list[int]],
+        *,
+        tier_cache: dict[str, str],
+        eff_cache: dict[str, str],
+        price_cache: dict[tuple[str, str], tuple[float, float, float, float, float] | None],
+    ) -> None:
+        """Ingest validated 23-tuples directly into columnar arrays with zero per-row dict allocation."""
+        if not rows:
+            return
+        global _TS_SLOT_CACHE_TZ
+        if tz_sig != _TS_SLOT_CACHE_TZ:
+            _TS_SLOT_CACHE.clear()
+            _TS_SLOT_CACHE_TZ = tz_sig
+
+        src_idx = self._intern(self.sources, self._src_map, source_id or "primary", 65535)
+        slot_cache = _TS_SLOT_CACHE
+        slot_get = slot_cache.get
+        max_speed = MAX_DECODE_SPEED_TPS
+        san_tier = _sanitize_tier
+        san_eff = _sanitize_effort
+        res_pm = _resolve_price_mult
+        fmt_ts_day = _format_local_ts_day
+        nan = math.nan
+
+        ts_a = self.ts_ms
+        step_a = self.step
+        src_a = self.src_i
+        sess_a = self.sess_i
+        day_a = self.day_i
+        mod_a = self.mod_i
+        rmod_a = self.rmod_i
+        eff_a = self.eff_i
+        tier_a = self.tier_i
+        orig_a = self.orig_i
+        fi_a = self.fi_i
+        flg_a = self.flags
+        inp_a = self.inp
+        cr_a = self.cr
+        cw_a = self.cw
+        out_a = self.out
+        reas_a = self.reas
+        cost_a = self.cost
+        ttft_a = self.ttft
+        tta_a = self.tt_ans
+        thk_a = self.think
+        dur_a = self.dur
+        dec_a = self.dec
+        rid_off_a = self.rid_off
+        rid_chunks_app = self._rid_chunks.append
+        rid_bytes = self._rid_bytes
+        cap = self._cap
+
+        sess_tbl, sess_map = self.sessions, self._sess_map
+        day_tbl, day_map = self.days, self._day_map
+        mod_tbl, mod_map = self.models, self._mod_map
+        rmod_tbl, rmod_map = self.raw_models, self._rmod_map
+        eff_tbl, eff_map = self.efforts, self._eff_map
+        tier_tbl, tier_map = self.tiers, self._tier_map
+        orig_tbl, orig_map = self.originators, self._orig_map
+        fi_tbl, fi_map = self.first_items, self._fi_map
+        intern_fn = self._intern
+
+        last_slot = -1
+        last_day_str = ""
+        last_day_idx = 0
+        last_sess_str = ""
+        last_sess_idx = 0
+        last_ts = self._last_ts
+        last_step = self._last_step
+        needs_sort = self._needs_sort
+        cur_n = self._len
+        rids_add = seen_rids.add
+        h64_fp = _hash64_fp
+
+        for row in rows:
+            ts_ms: int = row[2]
+            out_t = row[12]
+            if out_t < 0:
+                out_t = 0
+            reas_t = row[13]
+            if reas_t < 0:
+                reas_t = 0
+            elif reas_t > out_t:
+                reas_t = out_t
+            inp_total = row[9]
+            if inp_total < 0:
+                inp_total = 0
+            cr = row[10]
+            if cr < 0:
+                cr = 0
+            elif cr > inp_total:
+                cr = inp_total
+            cw = row[11]
+            if cw < 0:
+                cw = 0
+
+            model_name = row[5] or "unknown"
+            m_idx = mod_map.get(model_name)
+            if m_idx is None:
+                m_idx = intern_fn(mod_tbl, mod_map, model_name, 65535)
+
+            rid = row[3]
+            if rid:
+                if rid in seen_rids:
+                    continue
+                rids_add(rid)
+            else:
+                fp_h = h64_fp(ts_ms, model_name, inp_total, cr, out_t, reas_t)
+                prev_fp = seen_fp_map.get(fp_h)
+                if prev_fp is not None:
+                    if type(prev_fp) is int:
+                        if self._matches_fp_at(prev_fp, ts_ms, m_idx, inp_total, cr, out_t, reas_t):
+                            continue
+                        seen_fp_map[fp_h] = [prev_fp, cur_n]
+                    else:
+                        dup = False
+                        for pidx in prev_fp:
+                            if self._matches_fp_at(pidx, ts_ms, m_idx, inp_total, cr, out_t, reas_t):
+                                dup = True
+                                break
+                        if dup:
+                            continue
+                        prev_fp.append(cur_n)
+                else:
+                    seen_fp_map[fp_h] = cur_n
+
+            sec = ts_ms // 1000
+            if MIN_VALID_TS_SEC <= sec <= MAX_VALID_TS_SEC:
+                slot = sec // 900
+                if slot == last_slot:
+                    d_idx = last_day_idx
+                else:
+                    ent = slot_get(slot)
+                    if ent is None:
+                        _, day_str = fmt_ts_day(ts_ms, tz_sig)
+                        ent = slot_get(slot)
+                    else:
+                        day_str = ent[0]
+                    if day_str != last_day_str:
+                        di = day_map.get(day_str)
+                        if di is None:
+                            di = intern_fn(day_tbl, day_map, day_str, 65535)
+                        last_day_str = day_str
+                        last_day_idx = di
+                    if ent is not None:
+                        last_slot = slot
+                    d_idx = last_day_idx
+            else:
+                _, day_str = fmt_ts_day(ts_ms, tz_sig)
+                di = day_map.get(day_str)
+                if di is None:
+                    di = intern_fn(day_tbl, day_map, day_str, 65535)
+                d_idx = di
+
+            raw_tier = row[7]
+            if raw_tier == "":
+                service_tier = ""
+                t_idx = 0
+            else:
+                service_tier = tier_cache.get(raw_tier)
+                if service_tier is None:
+                    service_tier = san_tier(raw_tier)
+                    tier_cache[raw_tier] = service_tier
+                t_idx = tier_map.get(service_tier)
+                if t_idx is None:
+                    t_idx = intern_fn(tier_tbl, tier_map, service_tier, 255)
+
+            raw_eff = row[6]
+            if raw_eff == "":
+                e_idx = 0
+            else:
+                effort = eff_cache.get(raw_eff)
+                if effort is None:
+                    effort = san_eff(raw_eff)
+                    eff_cache[raw_eff] = effort
+                e_idx = eff_map.get(effort)
+                if e_idx is None:
+                    e_idx = intern_fn(eff_tbl, eff_map, effort, 255)
+
+            send_ms: int | None = None
+            first_item_ms: int | None = None
+            first_item_type = ""
+            first_msg_ms: int | None = None
+            thinking_ms = 0
+            done_ms = ts_ms
+            tsrc_code = 0  # 0=none, 1=rollout, 2=rollout_dur_only, 3=sqlite_log
+
+            prev_b = row[14]
+            if prev_b is not None:
+                max_gap = 180_000 if row[15] == "prev_turn" else 600_000
+                gap = ts_ms - prev_b
+                if 0 < gap <= max_gap:
+                    send_ms = prev_b
+                    d_cand = row[20]
+                    if d_cand is not None and prev_b <= d_cand <= ts_ms:
+                        done_ms = d_cand
+                    rf_ms = row[16]
+                    if rf_ms is not None and prev_b <= rf_ms <= ts_ms:
+                        first_item_ms = rf_ms
+                        first_item_type = row[17]
+                        tsrc_code = 1
+                    rm_ms = row[18]
+                    if rm_ms is not None and prev_b <= rm_ms <= ts_ms:
+                        first_msg_ms = rm_ms
+                    r_ms = row[19]
+                    thinking_ms = r_ms if r_ms > 0 else 0
+                    if tsrc_code == 0:
+                        tsrc_code = 2
+
+            ttft_ms = 0
+            tt_answer_ms = 0
+            duration_ms = 0
+            decode_ms = 0
+            sk_code = 0  # 0=none, 1=decode, 2=e2e, 3=e2e_lower_bound
+
+            if send_ms is not None and done_ms >= send_ms:
+                duration_ms = done_ms - send_ms
+                if duration_ms < 1:
+                    duration_ms = 1
+                if first_item_ms is not None and first_item_ms >= send_ms:
+                    ttft_ms = first_item_ms - send_ms
+                    if ttft_ms > duration_ms:
+                        duration_ms = ttft_ms
+                if first_msg_ms is not None and first_msg_ms >= send_ms:
+                    tt_answer_ms = first_msg_ms - send_ms
+                    if ttft_ms > 0 and tt_answer_ms < ttft_ms:
+                        tt_answer_ms = ttft_ms
+                    if tt_answer_ms > duration_ms:
+                        duration_ms = tt_answer_ms
+                if thinking_ms > duration_ms:
+                    thinking_ms = duration_ms
+
+            if out_t > 0 and duration_ms > 0:
+                if ttft_ms > 0 and duration_ms > ttft_ms:
+                    decode_ms = duration_ms - ttft_ms
+                    if decode_ms >= 400 and out_t >= 12:
+                        if out_t * 1000.0 <= max_speed * decode_ms or round(out_t / (decode_ms / 1000.0), 1) <= max_speed:
+                            sk_code = 1
+                        elif duration_ms >= 500 and (
+                            out_t * 1000.0 <= max_speed * duration_ms or round(out_t / (duration_ms / 1000.0), 1) <= max_speed
+                        ):
+                            sk_code = 2
+                    elif duration_ms >= 500:
+                        if out_t * 1000.0 <= max_speed * duration_ms or round(out_t / (duration_ms / 1000.0), 1) <= max_speed:
+                            sk_code = 2
+                elif duration_ms >= 1000 and out_t >= 30:
+                    if out_t * 1000.0 <= max_speed * duration_ms or round(out_t / (duration_ms / 1000.0), 1) <= max_speed:
+                        sk_code = 3
+
+            rflags: int = row[21]
+            has_tc = bool(rflags & 1)
+            has_msg = bool(rflags & 2)
+            ck_code = 1 if (has_tc and not has_msg) else (2 if has_tc else 0)
+
+            raw_model = row[4] or model_name
+            rm_idx = rmod_map.get(raw_model)
+            if rm_idx is None:
+                rm_idx = intern_fn(rmod_tbl, rmod_map, raw_model, 65535)
+
+            orig_s = row[8] or "Codex"
+            o_idx = orig_map.get(orig_s)
+            if o_idx is None:
+                o_idx = intern_fn(orig_tbl, orig_map, orig_s, 65535)
+
+            if first_item_type == "":
+                f_idx = 0
+            else:
+                f_idx = fi_map.get(first_item_type)
+                if f_idx is None:
+                    f_idx = intern_fn(fi_tbl, fi_map, first_item_type, 255)
+
+            sess_s = row[0]
+            if sess_s == last_sess_str and cur_n > 0:
+                s_idx = last_sess_idx
+            else:
+                si = sess_map.get(sess_s)
+                if si is None:
+                    si = intern_fn(sess_tbl, sess_map, sess_s, _MAX_U32)
+                last_sess_str = sess_s
+                last_sess_idx = si
+                s_idx = si
+
+            pk = (model_name, service_tier)
+            if pk not in price_cache:
+                price_cache[pk] = res_pm(model_name, service_tier)
+            pc = price_cache[pk]
+            if pc is None:
+                c_val = nan
+            else:
+                p_in, p_out, p_cr, p_cw, mult = pc
+                c_val = ((((inp_total - cr) * p_in) + (cr * p_cr) + (cw * p_cw) + (out_t * p_out)) * 1e-6) * mult
+
+            st_val: int = row[1]
+            if st_val < _MIN_I32:
+                st_val = _MIN_I32
+            elif st_val > _MAX_I32:
+                st_val = _MAX_I32
+
+            if ts_ms < last_ts or (ts_ms == last_ts and st_val < last_step):
+                needs_sort = True
+            last_ts = ts_ms
+            last_step = st_val
+
+            if rid:
+                rb = rid.encode("utf-8", errors="surrogatepass")
+                rid_chunks_app(rb)
+                rid_bytes += len(rb)
+            if cur_n < cap:
+                ts_a[cur_n] = ts_ms
+                step_a[cur_n] = st_val
+                src_a[cur_n] = src_idx
+                sess_a[cur_n] = s_idx
+                day_a[cur_n] = d_idx
+                mod_a[cur_n] = m_idx
+                rmod_a[cur_n] = rm_idx
+                eff_a[cur_n] = e_idx
+                tier_a[cur_n] = t_idx
+                orig_a[cur_n] = o_idx
+                fi_a[cur_n] = f_idx
+                flg_a[cur_n] = sk_code | (tsrc_code << 2) | (ck_code << 4)
+                inp_a[cur_n] = inp_total
+                cr_a[cur_n] = cr
+                cw_a[cur_n] = cw
+                out_a[cur_n] = out_t
+                reas_a[cur_n] = reas_t
+                cost_a[cur_n] = c_val
+                ttft_a[cur_n] = ttft_ms if ttft_ms <= _MAX_U32 else _MAX_U32
+                tta_a[cur_n] = tt_answer_ms if tt_answer_ms <= _MAX_U32 else _MAX_U32
+                thk_a[cur_n] = thinking_ms if thinking_ms <= _MAX_U32 else _MAX_U32
+                dur_a[cur_n] = duration_ms if duration_ms <= _MAX_U32 else _MAX_U32
+                dec_a[cur_n] = decode_ms if decode_ms <= _MAX_U32 else _MAX_U32
+                rid_off_a[cur_n + 1] = rid_bytes
+            else:
+                ts_a.append(ts_ms)
+                step_a.append(st_val)
+                src_a.append(src_idx)
+                sess_a.append(s_idx)
+                day_a.append(d_idx)
+                mod_a.append(m_idx)
+                rmod_a.append(rm_idx)
+                eff_a.append(e_idx)
+                tier_a.append(t_idx)
+                orig_a.append(o_idx)
+                fi_a.append(f_idx)
+                flg_a.append(sk_code | (tsrc_code << 2) | (ck_code << 4))
+                inp_a.append(inp_total)
+                cr_a.append(cr)
+                cw_a.append(cw)
+                out_a.append(out_t)
+                reas_a.append(reas_t)
+                cost_a.append(c_val)
+                ttft_a.append(ttft_ms if ttft_ms <= _MAX_U32 else _MAX_U32)
+                tta_a.append(tt_answer_ms if tt_answer_ms <= _MAX_U32 else _MAX_U32)
+                thk_a.append(thinking_ms if thinking_ms <= _MAX_U32 else _MAX_U32)
+                dur_a.append(duration_ms if duration_ms <= _MAX_U32 else _MAX_U32)
+                dec_a.append(decode_ms if decode_ms <= _MAX_U32 else _MAX_U32)
+                rid_off_a.append(rid_bytes)
+            cur_n += 1
+
+        self._len = cur_n
+        self._rid_bytes = rid_bytes
+        self._last_ts = last_ts
+        self._last_step = last_step
+        self._needs_sort = needs_sort
+
+    def finalize(self, seen_rids: set[str], seen_fp_map: dict[int, int | list[int]]) -> None:
+        """Trim excess pre-allocation, sort columnar arrays with zero realloc churn, and seal overlap digests."""
+        col_attrs = (
+            "ts_ms", "step", "src_i", "sess_i", "day_i", "mod_i", "rmod_i",
+            "eff_i", "tier_i", "orig_i", "fi_i", "flags",
+            "inp", "cr", "cw", "out", "reas", "cost",
+            "ttft", "tt_ans", "think", "dur", "dec",
+        )
+        n = self._len
+        if len(self.ts_ms) > n:
+            for attr in col_attrs:
+                del getattr(self, attr)[n:]
+            del self.rid_off[n + 1 :]
+        self._cap = n
+
+        if self._rid_chunks:
+            self.rid_buf = bytearray(b"".join(self._rid_chunks))
+            self._rid_chunks.clear()
+
+        self.rid_hashes = array("Q", sorted({_hash64_str(r) for r in seen_rids})) if seen_rids else array("Q")
+        seen_rids.clear()
+        self.fp_hashes = array("Q", sorted(seen_fp_map.keys())) if seen_fp_map else array("Q")
+        seen_fp_map.clear()
+
+        if n > 1 and self._needs_sort:
+            ts_a = self.ts_ms
+            st_a = self.step
+            can_pack = n < (1 << 24)
+            if can_pack:
+                # Verify step fits in 20 unsigned bits and ts_ms >= 0 for fast packed integer Timsort
+                for i in range(n):
+                    st_v = st_a[i]
+                    if st_v < 0 or st_v >= 1_048_576 or ts_a[i] < 0:
+                        can_pack = False
+                        break
+            chunk_sz = 16_384
+            if can_pack:
+                keys = [(((ts_a[i] << 20) | st_a[i]) << 24) | i for i in range(n)]
+                keys.sort()
+                order = array("I", [0]) * n
+                for s0 in range(0, n, chunk_sz):
+                    s1 = s0 + chunk_sz
+                    order[s0:s1] = array("I", [k & 0xFFFFFF for k in keys[s0:s1]])
+                del keys
+            else:
+                order = array("I", sorted(range(n), key=lambda i: (ts_a[i], st_a[i])))
+
+            for attr in col_attrs:
+                old_a = getattr(self, attr)
+                tc = old_a.typecode
+                new_a = array(tc, [0.0 if tc == "d" else 0]) * n
+                old_get = old_a.__getitem__
+                for s0 in range(0, n, chunk_sz):
+                    s1 = s0 + chunk_sz
+                    new_a[s0:s1] = array(tc, list(map(old_get, order[s0:s1])))
+                setattr(self, attr, new_a)
+                del old_a
+
+            if self.rid_buf:
+                old_buf = self.rid_buf
+                old_off = self.rid_off
+                new_buf = bytearray(len(old_buf))
+                new_off = array("I", [0]) * (n + 1)
+                pos = 0
+                for j, idx in enumerate(order):
+                    a0 = old_off[idx]
+                    a1 = old_off[idx + 1]
+                    ln = a1 - a0
+                    if ln > 0:
+                        new_buf[pos : pos + ln] = old_buf[a0:a1]
+                        pos += ln
+                    new_off[j + 1] = pos
+                self.rid_buf = new_buf
+                self.rid_off = new_off
+                del old_buf, old_off
+            else:
+                self.rid_off = array("I", [0]) * (n + 1)
+            del order
+            self._needs_sort = False
+
+        # Re-allocate the small session/table string lists cleanly outside json.loads() pymalloc arenas
+        # so zero surviving references pin 256KB temporary shard arenas in RAM.
+        if self.sessions:
+            fresh_sess = [s.encode("utf-8", errors="surrogatepass").decode("utf-8", errors="surrogatepass") for s in self.sessions]
+            self.sessions = fresh_sess
+            self._sess_map = {s: idx for idx, s in enumerate(fresh_sess)}
+
+    def get_rid(self, idx: int) -> str:
+        a0 = self.rid_off[idx]
+        a1 = self.rid_off[idx + 1]
+        if a1 <= a0:
+            return ""
+        return self.rid_buf[a0:a1].decode("utf-8", errors="surrogatepass")
+
+    def materialize_row(self, idx: int, tz_sig: tuple[Any, ...] | None = None) -> dict[str, Any]:
+        """Hydrate a single complete 33-key display dict on demand (only called on <=250 paginated rows!)."""
+        ts_ms = self.ts_ms[idx]
+        time_str, day_str = _format_local_ts_day(ts_ms, tz_sig)
+        inp_t = self.inp[idx]
+        cr = self.cr[idx]
+        cw = self.cw[idx]
+        out_t = self.out[idx]
+        reas_t = self.reas[idx]
+        flg = self.flags[idx]
+        sk = _HIST_SPEED_KINDS[flg & 3]
+        tsrc = _HIST_TIMING_SOURCES[(flg >> 2) & 3]
+        ck = _HIST_CALL_KINDS[(flg >> 4) & 3]
+        dur = self.dur[idx]
+        dec = self.dec[idx]
+        sp = 0.0
+        if out_t > 0:
+            if sk == "decode" and dec > 0:
+                sp = round(out_t / (dec / 1000.0), 1)
+            elif (sk == "e2e" or sk == "e2e_lower_bound") and dur > 0:
+                sp = round(out_t / (dur / 1000.0), 1)
+        c_raw = self.cost[idx]
+        cost_out = None if math.isnan(c_raw) else round(c_raw, 6)
+        return {
+            "session_id": self.sessions[self.sess_i[idx]],
+            "source_id": self.sources[self.src_i[idx]],
+            "step": self.step[idx],
+            "response_id": self.get_rid(idx),
+            "ts": round(ts_ms / 1000.0, 3),
+            "ts_ms": ts_ms,
+            "time": time_str,
+            "day": day_str,
+            "model": self.models[self.mod_i[idx]],
+            "raw_model": self.raw_models[self.rmod_i[idx]],
+            "effort": self.efforts[self.eff_i[idx]],
+            "service_tier": self.tiers[self.tier_i[idx]],
+            "originator": self.originators[self.orig_i[idx]],
+            "input_total": inp_t,
+            "input_uncached": inp_t - cr,
+            "cache_read": cr,
+            "cache_write": cw,
+            "output": out_t,
+            "reasoning_tokens": reas_t,
+            "answer_tokens": out_t - reas_t,
+            "tokens": inp_t + cw + out_t,
+            "cache_hit": round(cr / inp_t, 4) if inp_t > 0 else 0.0,
+            "cost": cost_out,
+            "ttft_ms": self.ttft[idx],
+            "tt_answer_ms": self.tt_ans[idx],
+            "thinking_ms": self.think[idx],
+            "duration_ms": dur,
+            "decode_ms": dec,
+            "speed": sp,
+            "speed_kind": sk,
+            "timing_source": tsrc,
+            "first_item_type": self.first_items[self.fi_i[idx]],
+            "call_kind": ck,
+        }
+
+    def find_overlap_indices(
+        self,
+        recent_rids: set[str],
+        recent_fps: set[tuple[int, str, int, int, int, int]],
+    ) -> set[int]:
+        """O(len(recent) * log N) exact overlap detector against recent records using compact 64-bit digest arrays."""
+        hit_rids: set[bytes] = set()
+        if recent_rids and self.rid_hashes:
+            r_arr = self.rid_hashes
+            for rid in recent_rids:
+                if _bisect_u64_contains(r_arr, _hash64_str(rid)):
+                    hit_rids.add(rid.encode("utf-8", errors="surrogatepass"))
+        hit_fps: list[tuple[int, int, int, int, int, int]] = []
+        if recent_fps and self.fp_hashes:
+            f_arr = self.fp_hashes
+            mod_map = self._mod_map
+            for fp in recent_fps:
+                if _bisect_u64_contains(f_arr, _hash64_fp(*fp)):
+                    mi = mod_map.get(fp[1])
+                    if mi is not None:
+                        hit_fps.append((fp[0], mi, fp[2], fp[3], fp[4], fp[5]))
+        if not hit_rids and not hit_fps:
+            return set()
+
+        excluded: set[int] = set()
+        if hit_rids:
+            rid_buf = self.rid_buf
+            rid_off = self.rid_off
+            for i in range(len(self.ts_ms)):
+                a0 = rid_off[i]
+                a1 = rid_off[i + 1]
+                if a1 > a0 and bytes(rid_buf[a0:a1]) in hit_rids:
+                    excluded.add(i)
+        if hit_fps:
+            ts_a = self.ts_ms
+            n = len(ts_a)
+            rid_off = self.rid_off
+            for fp_t, fp_mi, fp_in, fp_cr, fp_out, fp_reas in hit_fps:
+                lo = bisect.bisect_left(ts_a, fp_t)
+                hi = bisect.bisect_right(ts_a, fp_t)
+                for i in range(lo, min(hi, n)):
+                    if rid_off[i + 1] == rid_off[i] and self._matches_fp_at(i, fp_t, fp_mi, fp_in, fp_cr, fp_out, fp_reas):
+                        excluded.add(i)
+        return excluded
+
+    def build_indices(
+        self,
+        warm_slot: int,
+        *,
+        build_by_source: bool = False,
+        src_span_hints: dict[str, tuple[int, int]] | None = None,
+    ) -> tuple[
+        tuple[dict[str, _AggBucket], Any, int] | None,
+        dict[str, list[Any]] | None,
+        dict[tuple[int, str], list[Any]],
+        dict[str, int],
+        dict[str, dict[str, Any]],
+    ]:
+        """Single-pass columnar index builder producing compact array('I') ttft_vals and per-source index arrays."""
+        n = len(self.ts_ms)
+        if not n:
+            return None, None, {}, {}, {}
+
+        ts_a = self.ts_ms
+        src_a = self.src_i
+        sess_a = self.sess_i
+        day_a = self.day_i
+        mod_a = self.mod_i
+        flg_a = self.flags
+        inp_a = self.inp
+        cr_a = self.cr
+        cw_a = self.cw
+        out_a = self.out
+        reas_a = self.reas
+        cost_a = self.cost
+        ttft_a = self.ttft
+        tta_a = self.tt_ans
+        thk_a = self.think
+        dur_a = self.dur
+        dec_a = self.dec
+
+        src_tbl = self.sources
+        sess_tbl = self.sessions
+        day_tbl = self.days
+        mod_tbl = self.models
+        isnan = math.isnan
+
+        warm_buckets: dict[tuple[int, str], list[Any]] = {}
+        wb_get = warm_buckets.get
+        do_warm = warm_slot > 0
+
+        if not build_by_source:
+            by_model: dict[int, _AggBucket] = {}
+            by_day_i: dict[int, list[Any]] = {}
+            last_mi = -1
+            b: _AggBucket | None = None
+            last_si = -1
+            last_di_m = -1
+            last_di = -1
+            d_cell: list[Any] | None = None
+
+            for i in range(n):
+                ts = ts_a[i]
+                mi = mod_a[i]
+                if mi != last_mi:
+                    b = by_model.get(mi)
+                    if b is None:
+                        b = _AggBucket(compact_ttft=True)
+                        by_model[mi] = b
+                    last_mi = mi
+                    last_si = -1
+                    last_di_m = -1
+                assert b is not None
+                inp_v = inp_a[i]
+                cr_v = cr_a[i]
+                cw_v = cw_a[i]
+                out_v = out_a[i]
+                reas_v = reas_a[i]
+                tok = inp_v + cw_v + out_v
+                c_v = cost_a[i]
+                has_c = not isnan(c_v)
+                tf = ttft_a[i]
+                ta = tta_a[i]
+                th = thk_a[i]
+                dur = dur_a[i]
+                flg = flg_a[i]
+                is_dec = (flg & 3) == 1
+                dms = dec_a[i] if is_dec else 0
+                di = day_a[i]
+
+                b.requests += 1
+                b.tokens += tok
+                b.input_total += inp_v
+                b.input_uncached += inp_v - cr_v
+                b.cache_read += cr_v
+                b.cache_write += cw_v
+                b.output += out_v
+                b.reasoning_tokens += reas_v
+                b.answer_tokens += out_v - reas_v
+                if has_c:
+                    b.cost += c_v
+                    b.cost_known += 1
+                else:
+                    b.cost_unknown += 1
+                if tf > 0:
+                    b.ttft_vals.append(tf)
+                    b.ttft_sum += tf
+                    tsrc_c = (flg >> 2) & 3
+                    if tsrc_c == 3:
+                        b.sqlite_ttft_count += 1
+                    elif tsrc_c == 1:
+                        b.rollout_ttft_count += 1
+                if ta > 0:
+                    b.tt_ans_sum += ta
+                    b.tt_ans_cnt += 1
+                if th > 0:
+                    b.think_sum += th
+                    b.think_cnt += 1
+                if dur > 0:
+                    b.dur_sum += dur
+                    b.dur_cnt += 1
+                if is_dec and dms > 0:
+                    b.decode_tok += out_v
+                    b.decode_ms += dms
+                    b.decode_count += 1
+                si = sess_a[i]
+                if si != last_si:
+                    b.sessions.add(sess_tbl[si])
+                    last_si = si
+                if di != last_di_m:
+                    b.days.add(day_tbl[di])
+                    last_di_m = di
+
+                if di != last_di:
+                    d_cell = by_day_i.get(di)
+                    if d_cell is None:
+                        d_cell = [0, 0, 0.0]
+                        by_day_i[di] = d_cell
+                    last_di = di
+                assert d_cell is not None
+                d_cell[0] += 1
+                d_cell[1] += tok
+                if has_c:
+                    d_cell[2] += c_v
+
+                if do_warm:
+                    bkey = (ts // warm_slot, mod_tbl[mi])
+                    s = wb_get(bkey)
+                    if s is None:
+                        s = [ts, 0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                        warm_buckets[bkey] = s
+                    elif ts > s[0]:
+                        s[0] = ts
+                    s[1] += 1
+                    s[2] += tok
+                    if has_c:
+                        s[3] += c_v
+                        s[4] += 1
+                    if tf > 0:
+                        s[5] += tf
+                        s[6] += 1
+                    if ta > 0:
+                        s[7] += ta
+                        s[8] += 1
+                    if th > 0:
+                        s[9] += th
+                        s[10] += 1
+                    if dur > 0:
+                        s[11] += dur
+                        s[12] += 1
+                    if is_dec and dms > 0:
+                        s[13] += out_v
+                        s[14] += dms
+                    s[15] += cr_v
+                    s[16] += inp_v
+
+            by_model_str: dict[str, _AggBucket] = {}
+            tot_ttft_list: list[int] = []
+            tot_ttft_sum = 0
+            for mi, mb in by_model.items():
+                if mb.ttft_vals:
+                    s_vals = sorted(mb.ttft_vals)
+                    mb.ttft_vals = array("I", s_vals)
+                    tot_ttft_list.extend(s_vals)
+                    tot_ttft_sum += mb.ttft_sum
+                by_model_str[mod_tbl[mi]] = mb
+            tot_ttft_list.sort()
+            tot_ttft_arr = array("I", tot_ttft_list)
+            del tot_ttft_list
+            by_day_str = {day_tbl[di]: cell for di, cell in by_day_i.items()}
+            src0 = src_tbl[0] if src_tbl else "primary"
+            return (by_model_str, tot_ttft_arr, tot_ttft_sum), by_day_str, warm_buckets, {src0: n}, {}
+
+        # Multi-source fused single pass: update ONLY per-source accumulators, then roll up in <1ms!
+        src_slots: dict[int, int] = {}
+        if src_span_hints:
+            for h_sid, (mn_t, mx_t) in src_span_hints.items():
+                h_si = self._src_map.get(h_sid)
+                if h_si is not None:
+                    sp_ms = max(60_000.0, float(max(0, mx_t - mn_t)))
+                    src_slots[h_si] = _choose_series_slot_ms(sp_ms)
+
+        # [0:idx_arr, 1:ts_arr, 2:by_model_i, 3:by_day_i, 4:ser_buckets, 5:s_slot, 6:last_mi, 7:cur_b, 8:last_si, 9:last_di_m, 10:last_di, 11:cur_dc]
+        src_states: dict[int, list[Any]] = {}
+        ss_get = src_states.get
+        last_src_i = -1
+        st: list[Any] | None = None
+
+        for i in range(n):
+            ts = ts_a[i]
+            rsi = src_a[i]
+            if rsi != last_src_i:
+                st = ss_get(rsi)
+                if st is None:
+                    s_sl = src_slots.get(rsi, warm_slot)
+                    st = [array("I"), array("q"), {}, {}, {}, s_sl, -1, None, -1, -1, -1, None]
+                    src_states[rsi] = st
+                last_src_i = rsi
+            assert st is not None
+            st[0].append(i)
+            st[1].append(ts)
+
+            mi = mod_a[i]
+            if mi != st[6]:
+                s_bm: dict[int, _AggBucket] = st[2]
+                b = s_bm.get(mi)
+                if b is None:
+                    b = _AggBucket(compact_ttft=True)
+                    s_bm[mi] = b
+                st[6] = mi
+                st[7] = b
+                st[8] = -1
+                st[9] = -1
+            else:
+                b = st[7]
+            assert b is not None
+
+            inp_v = inp_a[i]
+            cr_v = cr_a[i]
+            cw_v = cw_a[i]
+            out_v = out_a[i]
+            reas_v = reas_a[i]
+            tok = inp_v + cw_v + out_v
+            c_v = cost_a[i]
+            has_c = not isnan(c_v)
+            tf = ttft_a[i]
+            ta = tta_a[i]
+            th = thk_a[i]
+            dur = dur_a[i]
+            flg = flg_a[i]
+            is_dec = (flg & 3) == 1
+            dms = dec_a[i] if is_dec else 0
+            di = day_a[i]
+
+            b.requests += 1
+            b.tokens += tok
+            b.input_total += inp_v
+            b.input_uncached += inp_v - cr_v
+            b.cache_read += cr_v
+            b.cache_write += cw_v
+            b.output += out_v
+            b.reasoning_tokens += reas_v
+            b.answer_tokens += out_v - reas_v
+            if has_c:
+                b.cost += c_v
+                b.cost_known += 1
+            else:
+                b.cost_unknown += 1
+            if tf > 0:
+                b.ttft_vals.append(tf)
+                b.ttft_sum += tf
+                tsrc_c = (flg >> 2) & 3
+                if tsrc_c == 3:
+                    b.sqlite_ttft_count += 1
+                elif tsrc_c == 1:
+                    b.rollout_ttft_count += 1
+            if ta > 0:
+                b.tt_ans_sum += ta
+                b.tt_ans_cnt += 1
+            if th > 0:
+                b.think_sum += th
+                b.think_cnt += 1
+            if dur > 0:
+                b.dur_sum += dur
+                b.dur_cnt += 1
+            if is_dec and dms > 0:
+                b.decode_tok += out_v
+                b.decode_ms += dms
+                b.decode_count += 1
+            si = sess_a[i]
+            if si != st[8]:
+                b.sessions.add(sess_tbl[si])
+                st[8] = si
+            if di != st[9]:
+                b.days.add(day_tbl[di])
+                st[9] = di
+
+            if di != st[10]:
+                s_bd: dict[int, list[Any]] = st[3]
+                d_cell = s_bd.get(di)
+                if d_cell is None:
+                    d_cell = [0, 0, 0.0]
+                    s_bd[di] = d_cell
+                st[10] = di
+                st[11] = d_cell
+            else:
+                d_cell = st[11]
+            assert d_cell is not None
+            d_cell[0] += 1
+            d_cell[1] += tok
+            if has_c:
+                d_cell[2] += c_v
+
+            m_name = mod_tbl[mi]
+            if do_warm:
+                bkey = (ts // warm_slot, m_name)
+                s = wb_get(bkey)
+                if s is None:
+                    s = [ts, 0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    warm_buckets[bkey] = s
+                elif ts > s[0]:
+                    s[0] = ts
+                s[1] += 1
+                s[2] += tok
+                if has_c:
+                    s[3] += c_v
+                    s[4] += 1
+                if tf > 0:
+                    s[5] += tf
+                    s[6] += 1
+                if ta > 0:
+                    s[7] += ta
+                    s[8] += 1
+                if th > 0:
+                    s[9] += th
+                    s[10] += 1
+                if dur > 0:
+                    s[11] += dur
+                    s[12] += 1
+                if is_dec and dms > 0:
+                    s[13] += out_v
+                    s[14] += dms
+                s[15] += cr_v
+                s[16] += inp_v
+
+            s_sl = st[5]
+            if s_sl > 0:
+                sb_map: dict[tuple[int, str], list[Any]] = st[4]
+                skey = (ts // s_sl, m_name)
+                sb_v = sb_map.get(skey)
+                if sb_v is None:
+                    sb_v = [ts, 0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    sb_map[skey] = sb_v
+                elif ts > sb_v[0]:
+                    sb_v[0] = ts
+                sb_v[1] += 1
+                sb_v[2] += tok
+                if has_c:
+                    sb_v[3] += c_v
+                    sb_v[4] += 1
+                if tf > 0:
+                    sb_v[5] += tf
+                    sb_v[6] += 1
+                if ta > 0:
+                    sb_v[7] += ta
+                    sb_v[8] += 1
+                if th > 0:
+                    sb_v[9] += th
+                    sb_v[10] += 1
+                if dur > 0:
+                    sb_v[11] += dur
+                    sb_v[12] += 1
+                if is_dec and dms > 0:
+                    sb_v[13] += out_v
+                    sb_v[14] += dms
+                sb_v[15] += cr_v
+                sb_v[16] += inp_v
+
+        # Roll up per-source buckets into combined by_model & by_day (< 1 ms) with compact array('I') ttfts
+        comb_by_model: dict[str, _AggBucket] = {}
+        comb_by_day: dict[str, list[Any]] = {}
+        comb_ttft_list: list[int] = []
+        comb_ttft_sum = 0
+        src_counts: dict[str, int] = {}
+        by_source_out: dict[str, dict[str, Any]] = {}
+
+        for rsi, st in src_states.items():
+            rsid = src_tbl[rsi]
+            s_idx_arr, s_ts_arr, s_bm_i, s_bd_i, s_sb, s_sl = st[0], st[1], st[2], st[3], st[4], st[5]
+            src_counts[rsid] = len(s_idx_arr)
+            s_bm_str: dict[str, _AggBucket] = {}
+            s_ttft_list: list[int] = []
+            s_ttft_sum = 0
+            for mi, mb in s_bm_i.items():
+                m_name = mod_tbl[mi]
+                if mb.ttft_vals:
+                    sv = sorted(mb.ttft_vals)
+                    mb.ttft_vals = array("I", sv)
+                    s_ttft_list.extend(sv)
+                    s_ttft_sum += mb.ttft_sum
+                s_bm_str[m_name] = mb
+                cm = comb_by_model.get(m_name)
+                if cm is None:
+                    cm = _AggBucket(compact_ttft=True)
+                    comb_by_model[m_name] = cm
+                _merge_agg_bucket_into(cm, mb)
+            s_ttft_list.sort()
+            s_ttft_arr = array("I", s_ttft_list)
+            comb_ttft_list.extend(s_ttft_list)
+            comb_ttft_sum += s_ttft_sum
+            del s_ttft_list
+
+            s_bd_str: dict[str, list[Any]] = {}
+            for di, dc in s_bd_i.items():
+                d_name = day_tbl[di]
+                s_bd_str[d_name] = dc
+                cdc = comb_by_day.get(d_name)
+                if cdc is None:
+                    comb_by_day[d_name] = [dc[0], dc[1], dc[2]]
+                else:
+                    cdc[0] += dc[0]
+                    cdc[1] += dc[1]
+                    cdc[2] += dc[2]
+            ser_dict: dict[int, dict[tuple[int, str], list[Any]]] = {}
+            if s_sl > 0 and len(s_idx_arr) > SERIES_BUCKET_THRESHOLD:
+                ser_dict[s_sl] = s_sb
+            by_source_out[rsid] = {
+                "idx": s_idx_arr,
+                "ts": s_ts_arr,
+                "agg": (s_bm_str, s_ttft_arr, s_ttft_sum),
+                "by_day": s_bd_str,
+                "series": ser_dict,
+                "min_day": day_tbl[day_a[s_idx_arr[0]]] if s_idx_arr else "",
+                "max_day": day_tbl[day_a[s_idx_arr[-1]]] if s_idx_arr else "",
+            }
+
+        for cm in comb_by_model.values():
+            if cm.ttft_vals:
+                cm.ttft_vals = array("I", sorted(cm.ttft_vals))
+        comb_ttft_list.sort()
+        comb_ttft_arr = array("I", comb_ttft_list)
+        del comb_ttft_list
+        return (
+            (comb_by_model, comb_ttft_arr, comb_ttft_sum),
+            comb_by_day,
+            warm_buckets,
+            src_counts,
+            by_source_out,
+        )
+
+    def fold_series_buckets_range(
+        self,
+        slot_ms: int,
+        buckets: dict[tuple[int, str], list[Any]],
+        *,
+        lo: int = 0,
+        hi: int | None = None,
+        idx_arr: array | None = None,
+        excluded: set[int] | None = None,
+    ) -> None:
+        """Fold historical rows directly from arrays into epoch-aligned 17-element series buckets."""
+        ts_a = self.ts_ms
+        mod_a = self.mod_i
+        mod_tbl = self.models
+        inp_a = self.inp
+        cr_a = self.cr
+        cw_a = self.cw
+        out_a = self.out
+        cost_a = self.cost
+        ttft_a = self.ttft
+        tta_a = self.tt_ans
+        thk_a = self.think
+        dur_a = self.dur
+        dec_a = self.dec
+        flg_a = self.flags
+        isnan = math.isnan
+        b_get = buckets.get
+
+        end_pos = (len(idx_arr) if idx_arr is not None else len(ts_a)) if hi is None else hi
+        if idx_arr is not None:
+            it: Any = (idx_arr[p] for p in range(lo, end_pos))
+        else:
+            it = range(lo, end_pos)
+
+        for i in it:
+            if excluded and i in excluded:
+                continue
+            ts = ts_a[i]
+            m = mod_tbl[mod_a[i]]
+            key = (ts // slot_ms, m)
+            s = b_get(key)
+            if s is None:
+                s = [ts, 0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                buckets[key] = s
+            elif ts > s[0]:
+                s[0] = ts
+            inp_v = inp_a[i]
+            out_v = out_a[i]
+            s[1] += 1
+            s[2] += inp_v + cw_a[i] + out_v
+            c_v = cost_a[i]
+            if not isnan(c_v):
+                s[3] += c_v
+                s[4] += 1
+            tf = ttft_a[i]
+            if tf > 0:
+                s[5] += tf
+                s[6] += 1
+            ta = tta_a[i]
+            if ta > 0:
+                s[7] += ta
+                s[8] += 1
+            th = thk_a[i]
+            if th > 0:
+                s[9] += th
+                s[10] += 1
+            dur = dur_a[i]
+            if dur > 0:
+                s[11] += dur
+                s[12] += 1
+            if (flg_a[i] & 3) == 1:
+                dms = dec_a[i]
+                if dms > 0:
+                    s[13] += out_v
+                    s[14] += dms
+            s[15] += cr_a[i]
+            s[16] += inp_v
+
+    def aggregate_and_series_window(
+        self,
+        lo: int,
+        hi: int,
+        recent_slice: list[dict[str, Any]],
+        *,
+        idx_arr: array | None = None,
+        excluded: set[int] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+        """Aggregate & build series over a historical window [lo, hi) + recent_slice without allocating row dicts."""
+        ts_a = self.ts_ms
+        mod_a = self.mod_i
+        mod_tbl = self.models
+        sess_a = self.sess_i
+        sess_tbl = self.sessions
+        day_a = self.day_i
+        day_tbl = self.days
+        inp_a = self.inp
+        cr_a = self.cr
+        cw_a = self.cw
+        out_a = self.out
+        reas_a = self.reas
+        cost_a = self.cost
+        ttft_a = self.ttft
+        tta_a = self.tt_ans
+        thk_a = self.think
+        dur_a = self.dur
+        dec_a = self.dec
+        flg_a = self.flags
+        isnan = math.isnan
+
+        # Count active historical rows in slice and find exact [first_ms, last_ms]
+        n_hist_raw = 0
+        first_ms: int | None = None
+        last_ms: int | None = None
+        if hi > lo:
+            if not excluded:
+                n_hist_raw = hi - lo
+                i_first = idx_arr[lo] if idx_arr is not None else lo
+                i_last = idx_arr[hi - 1] if idx_arr is not None else (hi - 1)
+                first_ms = ts_a[i_first]
+                last_ms = ts_a[i_last]
+            else:
+                for p in range(lo, hi):
+                    i = idx_arr[p] if idx_arr is not None else p
+                    if i in excluded:
+                        continue
+                    n_hist_raw += 1
+                    t = ts_a[i]
+                    if first_ms is None:
+                        first_ms = t
+                    last_ms = t
+        if recent_slice:
+            rt0 = recent_slice[0]["ts_ms"]
+            rt1 = recent_slice[-1]["ts_ms"]
+            first_ms = rt0 if (first_ms is None or rt0 < first_ms) else first_ms
+            last_ms = rt1 if (last_ms is None or rt1 > last_ms) else last_ms
+        n_total = n_hist_raw + len(recent_slice)
+
+        if n_total == 0:
+            tot_e, mod_e = _aggregate_records([])
+            return tot_e, mod_e, _build_series([], [])
+
+        use_bucket = n_total > SERIES_BUCKET_THRESHOLD
+        slot_ms = (
+            _choose_series_slot_ms(max(60_000.0, float(max(0, (last_ms or 0) - (first_ms or 0)))))
+            if use_bucket
+            else 0
+        )
+        by_model: dict[str, _AggBucket] = {}
+        buckets: dict[tuple[int, str], list[Any]] = {}
+        b_get = buckets.get
+
+        # 1) Accumulate historical slice directly from arrays
+        last_mi = -1
+        b: _AggBucket | None = None
+        last_si = -1
+        last_di = -1
+        for p in range(lo, hi):
+            i = idx_arr[p] if idx_arr is not None else p
+            if excluded and i in excluded:
+                continue
+            ts = ts_a[i]
+            mi = mod_a[i]
+            m_name = mod_tbl[mi]
+            if mi != last_mi:
+                b = by_model.get(m_name)
+                if b is None:
+                    b = _AggBucket()
+                    by_model[m_name] = b
+                last_mi = mi
+                last_si = -1
+                last_di = -1
+            assert b is not None
+            inp_v = inp_a[i]
+            cr_v = cr_a[i]
+            cw_v = cw_a[i]
+            out_v = out_a[i]
+            reas_v = reas_a[i]
+            tok = inp_v + cw_v + out_v
+            c_v = cost_a[i]
+            has_c = not isnan(c_v)
+            tf = ttft_a[i]
+            ta = tta_a[i]
+            th = thk_a[i]
+            dur = dur_a[i]
+            flg = flg_a[i]
+            is_dec = (flg & 3) == 1
+            dms = dec_a[i] if is_dec else 0
+
+            b.requests += 1
+            b.tokens += tok
+            b.input_total += inp_v
+            b.input_uncached += inp_v - cr_v
+            b.cache_read += cr_v
+            b.cache_write += cw_v
+            b.output += out_v
+            b.reasoning_tokens += reas_v
+            b.answer_tokens += out_v - reas_v
+            if has_c:
+                b.cost += c_v
+                b.cost_known += 1
+            else:
+                b.cost_unknown += 1
+            if tf > 0:
+                b.ttft_vals.append(tf)
+                b.ttft_sum += tf
+                tsrc_c = (flg >> 2) & 3
+                if tsrc_c == 3:
+                    b.sqlite_ttft_count += 1
+                elif tsrc_c == 1:
+                    b.rollout_ttft_count += 1
+            if ta > 0:
+                b.tt_ans_sum += ta
+                b.tt_ans_cnt += 1
+            if th > 0:
+                b.think_sum += th
+                b.think_cnt += 1
+            if dur > 0:
+                b.dur_sum += dur
+                b.dur_cnt += 1
+            if is_dec and dms > 0:
+                b.decode_tok += out_v
+                b.decode_ms += dms
+                b.decode_count += 1
+            si = sess_a[i]
+            if si != last_si:
+                b.sessions.add(sess_tbl[si])
+                last_si = si
+            di = day_a[i]
+            if di != last_di:
+                b.days.add(day_tbl[di])
+                last_di = di
+
+            if use_bucket:
+                bkey = (ts // slot_ms, m_name)
+                s = b_get(bkey)
+                if s is None:
+                    s = [ts, 0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                    buckets[bkey] = s
+                elif ts > s[0]:
+                    s[0] = ts
+                s[1] += 1
+                s[2] += tok
+                if has_c:
+                    s[3] += c_v
+                    s[4] += 1
+                if tf > 0:
+                    s[5] += tf
+                    s[6] += 1
+                if ta > 0:
+                    s[7] += ta
+                    s[8] += 1
+                if th > 0:
+                    s[9] += th
+                    s[10] += 1
+                if dur > 0:
+                    s[11] += dur
+                    s[12] += 1
+                if is_dec and dms > 0:
+                    s[13] += out_v
+                    s[14] += dms
+                s[15] += cr_v
+                s[16] += inp_v
+
+        # 2) Fold recent_slice into the same by_model & buckets
+        if recent_slice:
+            rec_agg = _build_agg_state(recent_slice, sort_ttfts=False)
+            for rm, rmb in rec_agg[0].items():
+                cm = by_model.get(rm)
+                if cm is None:
+                    by_model[rm] = rmb
+                else:
+                    _merge_agg_bucket_into(cm, rmb)
+            if use_bucket:
+                _fold_series_buckets(recent_slice, slot_ms, buckets)
+
+        tot_ttfts: list[int] = []
+        tot_ttft_sum = 0
+        for mb in by_model.values():
+            if mb.ttft_vals:
+                tot_ttfts.extend(mb.ttft_vals)
+                tot_ttft_sum += mb.ttft_sum
+                mb.ttft_vals.sort()
+        if tot_ttfts:
+            tot_ttfts.sort()
+
+        totals, models_out = _merge_finalize_agg((by_model, tot_ttfts, tot_ttft_sum), ({}, [], 0))
+        model_order = [mo["model"] for mo in models_out]
+        if use_bucket:
+            series = _emit_bucketed_series(buckets, model_order, n_total)
+        else:
+            # Small slice (<= 4000 rows): build lossless per-request series
+            small_rows: list[dict[str, Any]] = []
+            for p in range(lo, hi):
+                i = idx_arr[p] if idx_arr is not None else p
+                if excluded and i in excluded:
+                    continue
+                small_rows.append(self.materialize_row(i))
+            if recent_slice:
+                small_rows.extend(recent_slice)
+                small_rows.sort(key=_SORT_TS_STEP)
+            series = _build_series(small_rows, model_order)
+        return totals, models_out, series
+
+    def paginate_window(
+        self,
+        lo: int,
+        hi: int,
+        recent_slice: list[dict[str, Any]],
+        *,
+        idx_arr: array | None = None,
+        excluded: set[int] | None = None,
+        m_filter: str = "",
+        q_filter: str = "",
+        source_label_by_id: dict[str, str] | None = None,
+        safe_offset: int = 0,
+        safe_limit: int = 250,
+        models_out: list[dict[str, Any]] | None = None,
+        tz_sig: tuple[Any, ...] | None = None,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Paginate newest-first across historical arrays + recent_slice using two-pointer merge & integer column scans."""
+        ts_a = self.ts_ms
+        st_a = self.step
+        mod_a = self.mod_i
+        rmod_a = self.rmod_i
+        eff_a = self.eff_i
+        tier_a = self.tier_i
+        fi_a = self.fi_i
+        flg_a = self.flags
+        sess_a = self.sess_i
+        src_a = self.src_i
+        src_labels = source_label_by_id or {}
+
+        # Count active historical rows in [lo, hi)
+        if not excluded:
+            n_hist = max(0, hi - lo)
+        else:
+            n_hist = 0
+            for p in range(lo, hi):
+                i = idx_arr[p] if idx_arr is not None else p
+                if i not in excluded:
+                    n_hist += 1
+        n_rec = len(recent_slice)
+        n_sel = n_hist + n_rec
+
+        # Check fast-path chronological separation (recent strictly newer than history -> 99.5% of cases)
+        last_h_ts = -1
+        if hi > lo:
+            for p in range(hi - 1, lo - 1, -1):
+                i = idx_arr[p] if idx_arr is not None else p
+                if not excluded or i not in excluded:
+                    last_h_ts = ts_a[i]
+                    break
+        recent_after_hist = (n_rec == 0) or (n_hist == 0) or (recent_slice[0]["ts_ms"] > last_h_ts)
+
+        def _iter_desc_merged() -> Iterator[tuple[bool, Any]]:
+            """Yield (is_recent, dict_or_hist_idx) strictly newest-first by (ts_ms, step)."""
+            rp = n_rec - 1
+            hp = hi - 1
+            while hp >= lo:
+                h_i = idx_arr[hp] if idx_arr is not None else hp
+                if excluded and h_i in excluded:
+                    hp -= 1
+                    continue
+                break
+            while rp >= 0 and hp >= lo:
+                r_obj = recent_slice[rp]
+                h_i = idx_arr[hp] if idx_arr is not None else hp
+                r_t = r_obj["ts_ms"]
+                h_t = ts_a[h_i]
+                if r_t > h_t or (r_t == h_t and r_obj["step"] >= st_a[h_i]):
+                    yield True, r_obj
+                    rp -= 1
+                else:
+                    yield False, h_i
+                    hp -= 1
+                    while hp >= lo:
+                        cand_i = idx_arr[hp] if idx_arr is not None else hp
+                        if excluded and cand_i in excluded:
+                            hp -= 1
+                            continue
+                        break
+            while rp >= 0:
+                yield True, recent_slice[rp]
+                rp -= 1
+            while hp >= lo:
+                h_i = idx_arr[hp] if idx_arr is not None else hp
+                if not excluded or h_i not in excluded:
+                    yield False, h_i
+                hp -= 1
+
+        # Case 1: Unfiltered (O(limit) direct indexing when separated!)
+        if not m_filter and not q_filter:
+            if safe_offset >= n_sel:
+                return n_sel, []
+            page_out: list[dict[str, Any]] = []
+            if recent_after_hist and not excluded:
+                # Pure O(limit) arithmetic slicing without scanning!
+                rem_off = safe_offset
+                rem_lim = safe_limit
+                if rem_off < n_rec:
+                    r_hi = n_rec - rem_off
+                    r_lo = max(0, r_hi - rem_lim)
+                    chunk = recent_slice[r_lo:r_hi][::-1]
+                    page_out.extend(chunk)
+                    rem_lim -= len(chunk)
+                    rem_off = 0
+                else:
+                    rem_off -= n_rec
+                if rem_lim > 0 and n_hist > 0:
+                    h_hi = hi - rem_off
+                    h_lo = max(lo, h_hi - rem_lim)
+                    for p in range(h_hi - 1, h_lo - 1, -1):
+                        i = idx_arr[p] if idx_arr is not None else p
+                        page_out.append(self.materialize_row(i, tz_sig))
+                return n_sel, page_out
+            # Overlapping boundary or rare exclusions: two-pointer merge stopping at safe_offset + safe_limit
+            seen = 0
+            stop_at = safe_offset + safe_limit
+            for is_rec, item in _iter_desc_merged():
+                if seen >= safe_offset:
+                    page_out.append(item if is_rec else self.materialize_row(item, tz_sig))
+                    if len(page_out) >= safe_limit:
+                        break
+                seen += 1
+                if seen >= stop_at:
+                    break
+            return n_sel, page_out
+
+        # Case 2: Model-only filter (O(1) total from models_out + uint16 mod_i scan + immediate break!)
+        if m_filter and not q_filter:
+            matched_cnt = 0
+            for mo in (models_out or ()):
+                if mo["model"].lower() == m_filter:
+                    matched_cnt = mo["requests"]
+                    break
+            if matched_cnt <= safe_offset:
+                return matched_cnt, []
+            target_mod_is = {i for i, m in enumerate(self.models) if m.lower() == m_filter}
+            page_out = []
+            seen_m = 0
+            if recent_after_hist:
+                for r in reversed(recent_slice):
+                    if r["model"].lower() != m_filter:
+                        continue
+                    if seen_m >= safe_offset:
+                        page_out.append(r)
+                        if len(page_out) >= safe_limit:
+                            return matched_cnt, page_out
+                    seen_m += 1
+                if target_mod_is and hi > lo:
+                    for p in range(hi - 1, lo - 1, -1):
+                        i = idx_arr[p] if idx_arr is not None else p
+                        if excluded and i in excluded:
+                            continue
+                        if mod_a[i] not in target_mod_is:
+                            continue
+                        if seen_m >= safe_offset:
+                            page_out.append(self.materialize_row(i, tz_sig))
+                            if len(page_out) >= safe_limit:
+                                return matched_cnt, page_out
+                        seen_m += 1
+                return matched_cnt, page_out
+            for is_rec, item in _iter_desc_merged():
+                if is_rec:
+                    if item["model"].lower() != m_filter:
+                        continue
+                else:
+                    if mod_a[item] not in target_mod_is:
+                        continue
+                if seen_m >= safe_offset:
+                    page_out.append(item if is_rec else self.materialize_row(item, tz_sig))
+                    if len(page_out) >= safe_limit:
+                        break
+                seen_m += 1
+            return matched_cnt, page_out
+
+        # Case 3: Keyword search (pre-match string tables in <0.1ms -> pure integer set checks on columns!)
+        slice_end = safe_offset + safe_limit
+        multi_token = " " in q_filter
+        target_mod_is = {i for i, m in enumerate(self.models) if m.lower() == m_filter} if m_filter else None
+        hit_src_ids = {sid for sid, slbl in src_labels.items() if slbl and q_filter in slbl}
+        hit_src_is = {i for i, sid in enumerate(self.sources) if sid in hit_src_ids}
+        hit_mod_is = {i for i, s in enumerate(self.models) if q_filter in s.lower()}
+        hit_rmod_is = {i for i, s in enumerate(self.raw_models) if q_filter in s.lower()}
+        hit_eff_is = {i for i, s in enumerate(self.efforts) if s and q_filter in s.lower()}
+        hit_tier_is = {i for i, s in enumerate(self.tiers) if s and q_filter in s.lower()}
+        hit_fi_is = {i for i, s in enumerate(self.first_items) if s and q_filter in s.lower()}
+        hit_sess_is = {i for i, s in enumerate(self.sessions) if q_filter in s.lower()}
+        hit_flg_set: set[int] = set()
+        for tsrc_c, tsrc_s in enumerate(_HIST_TIMING_SOURCES):
+            tsrc_hit = q_filter in tsrc_s
+            for ck_c, ck_s in enumerate(_HIST_CALL_KINDS):
+                if tsrc_hit or (q_filter in ck_s):
+                    for sk_c in range(4):
+                        hit_flg_set.add(sk_c | (tsrc_c << 2) | (ck_c << 4))
+
+        meta_multi_cache: dict[tuple[int, int, int, int, int, int, int], bool] = {}
+        mm_get = meta_multi_cache.get
+
+        def _hist_matches_q(i: int) -> bool:
+            if target_mod_is is not None and mod_a[i] not in target_mod_is:
+                return False
+            if not multi_token:
+                return (
+                    mod_a[i] in hit_mod_is
+                    or src_a[i] in hit_src_is
+                    or rmod_a[i] in hit_rmod_is
+                    or eff_a[i] in hit_eff_is
+                    or tier_a[i] in hit_tier_is
+                    or fi_a[i] in hit_fi_is
+                    or flg_a[i] in hit_flg_set
+                    or sess_a[i] in hit_sess_is
+                )
+            if src_a[i] in hit_src_is or mod_a[i] in hit_mod_is or sess_a[i] in hit_sess_is:
+                return True
+            mi = mod_a[i]
+            rmi = rmod_a[i]
+            ei = eff_a[i]
+            ti = tier_a[i]
+            fii = fi_a[i]
+            flg = flg_a[i]
+            si_s = src_a[i]
+            mk = (mi, rmi, ei, ti, fii, flg, si_s)
+            mh = mm_get(mk)
+            if mh is None:
+                tsrc_s = _HIST_TIMING_SOURCES[(flg >> 2) & 3]
+                ck_s = _HIST_CALL_KINDS[(flg >> 4) & 3]
+                slbl = src_labels.get(self.sources[si_s], "")
+                mh = q_filter in (
+                    f"{self.models[mi]} {self.raw_models[rmi]} {self.efforts[ei]} {self.tiers[ti]} {tsrc_s} {self.first_items[fii]} {ck_s} {slbl}"
+                ).lower()
+                meta_multi_cache[mk] = mh
+            return mh
+
+        def _recent_matches_q(r: dict[str, Any]) -> bool:
+            rm = r["model"]
+            if m_filter and rm.lower() != m_filter:
+                return False
+            rsid = r.get("source_id", "primary")
+            if rsid in hit_src_ids or q_filter in rm.lower():
+                return True
+            if not multi_token:
+                return (
+                    q_filter in r["raw_model"].lower()
+                    or q_filter in r["effort"].lower()
+                    or q_filter in r["service_tier"].lower()
+                    or q_filter in r["timing_source"].lower()
+                    or q_filter in r["first_item_type"].lower()
+                    or q_filter in r["call_kind"].lower()
+                    or q_filter in r["session_id"].lower()
+                )
+            slbl = src_labels.get(rsid, "")
+            return q_filter in (
+                f"{rm} {r['raw_model']} {r['effort']} {r['service_tier']} {r['timing_source']} {r['first_item_type']} {r['call_kind']} {slbl}"
+            ).lower() or q_filter in r["session_id"].lower()
+
+        matched_cnt = 0
+        page_out = []
+        if recent_after_hist:
+            for r in reversed(recent_slice):
+                if not _recent_matches_q(r):
+                    continue
+                if safe_offset <= matched_cnt < slice_end:
+                    page_out.append(r)
+                matched_cnt += 1
+            for p in range(hi - 1, lo - 1, -1):
+                i = idx_arr[p] if idx_arr is not None else p
+                if excluded and i in excluded:
+                    continue
+                if not _hist_matches_q(i):
+                    continue
+                if safe_offset <= matched_cnt < slice_end:
+                    page_out.append(self.materialize_row(i, tz_sig))
+                matched_cnt += 1
+            return matched_cnt, page_out
+
+        for is_rec, item in _iter_desc_merged():
+            ok = _recent_matches_q(item) if is_rec else _hist_matches_q(item)
+            if not ok:
+                continue
+            if safe_offset <= matched_cnt < slice_end:
+                page_out.append(item if is_rec else self.materialize_row(item, tz_sig))
+            matched_cnt += 1
+        return matched_cnt, page_out
+
+
 def _enrich_packed_hist_rows(
     rows: list[tuple[Any, ...]] | tuple[tuple[Any, ...], ...],
     tz_sig: tuple[Any, ...] | None = None,
@@ -3911,6 +5721,7 @@ class ZstRolloutCache:
 
     def __init__(self, *, allow_background: bool = False) -> None:
         self._shard_dir = _cache_dir() / f"zst-cache-v{CACHE_VERSION}"
+        self._manifest_path = self._shard_dir / "manifest.json"
         self._allow_bg = allow_background
         self._lock = threading.RLock()
         self._init_lock = threading.Lock()
@@ -3918,6 +5729,7 @@ class ZstRolloutCache:
         self._loaded_disk = False
         self._loaded_zst_disk = False
         self._loaded_jsonl_disk = False
+        self._retain_rows_since_ms = 0
         self._unloaded_months: set[str] = set()
         self._enabled_epoch = 0
         self._home_sig = ""
@@ -3953,6 +5765,10 @@ class ZstRolloutCache:
         t = self._bg_thread
         if t is not None and t.is_alive():
             t.join(timeout=1.2)
+
+    def is_bg_indexing(self) -> bool:
+        with self._lock:
+            return bool(self._bg_running and self._bg_thread is not None and self._bg_thread.is_alive())
 
     def invalidate_discovery(self) -> None:
         with self._lock:
@@ -4049,22 +5865,29 @@ class ZstRolloutCache:
         raw_month = _clean_str(raw.get("month") or sp.name[:-8], 16)
         if not _RE_VALID_SHARD_MONTH.match(raw_month):
             raw_month = _zst_shard_month(sp.name)
+        raw_files = raw.pop("files")
+        fmap = raw.pop("failed", None)
+        del raw
         shared_str_cache: dict[str, str] = {}
-        for k, ent in raw["files"].items():
+        for k in list(raw_files.keys()):
+            ent = raw_files.pop(k, None)
             if not isinstance(k, str) or not isinstance(ent, dict):
                 continue
             sig = ent.get("sig")
             if not isinstance(sig, str):
                 continue
             if "r" in ent:
-                rows = _validate_packed_rows(ent.get("r"), str_cache=shared_str_cache)
+                raw_r = ent.pop("r", None)
+                rows = _validate_packed_rows(raw_r, str_cache=shared_str_cache)
+                del raw_r
                 if rows is None:
                     continue
             else:
-                recs = ent.get("records")
+                recs = ent.pop("records", None)
                 if not isinstance(recs, list) or not all(_is_valid_cached_raw_record(r) for r in recs):
                     continue
                 rows = _pack_raw_records(recs)
+                del recs
             # Selective migration (v1.3.10): re-parse only older cached legacy token_count files
             # (empty response_id) without invalidating modern token_usage_record .zst shards.
             if shard_rev < PARSER_REV and rows and not rows[0][3]:
@@ -4072,23 +5895,188 @@ class ZstRolloutCache:
             quotas = ent.get("quotas")
             if not isinstance(quotas, dict):
                 quotas = {}
+            min_ts = min((r[2] for r in rows), default=0)
             max_ts = max((r[2] for r in rows), default=0)
             loaded[k] = {
                 "sig": sig,
                 "month": raw_month,
+                "min_ts": min_ts,
                 "max_ts": max_ts,
+                "row_count": len(rows),
                 "rows": rows,
                 "quotas": quotas,
             }
-        fmap = raw.get("failed")
+        del raw_files
         if isinstance(fmap, dict):
             for fk, fsig in fmap.items():
                 if isinstance(fk, str) and isinstance(fsig, str):
                     loaded_failed[fk] = fsig
         return loaded, loaded_failed
 
-    def _load_disk_shards(self, *, load_zst: bool = True, load_jsonl: bool = True) -> None:
+    def _read_manifest_disk(self) -> dict[str, Any]:
+        mp = self._manifest_path
+        if not mp.is_file():
+            return {}
+        try:
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return {}
+        if (
+            not isinstance(raw, dict)
+            or raw.get("version") != CACHE_VERSION
+            or _safe_int(raw.get("parser_rev"), 0) != PARSER_REV
+            or not isinstance(raw.get("shards"), dict)
+        ):
+            return {}
+        return raw["shards"]
+
+    def _write_manifest_disk(self, shards_map: dict[str, Any]) -> None:
+        try:
+            _atomic_write_json(
+                self._manifest_path,
+                {"version": CACHE_VERSION, "parser_rev": PARSER_REV, "shards": shards_map},
+                pre_sanitized=True,
+            )
+        except (OSError, TypeError, ValueError):
+            pass
+
+    @staticmethod
+    def _manifest_entry_from_parsed(
+        shard_sig: str,
+        s_files: dict[str, dict[str, Any]],
+        s_failed: dict[str, str],
+    ) -> dict[str, Any]:
+        return {
+            "sig": shard_sig,
+            "files": {
+                k: {
+                    "sig": v["sig"],
+                    "month": v["month"],
+                    "min_ts": _safe_int(v.get("min_ts"), 0),
+                    "max_ts": _safe_int(v.get("max_ts"), 0),
+                    "row_count": _safe_int(v.get("row_count"), len(v.get("rows") or ())),
+                    "quotas": v.get("quotas") or {},
+                }
+                for k, v in s_files.items()
+            },
+            "failed": dict(s_failed),
+        }
+
+    def get_shard_sigs(self) -> tuple[tuple[str, int, int], ...]:
+        if not self._shard_dir.is_dir():
+            return ()
+        out: list[tuple[str, int, int]] = []
+        try:
+            with os.scandir(self._shard_dir) as it:
+                for e in it:
+                    if e.name.endswith(".json.gz") and not e.name.startswith(".tmp-") and e.is_file():
+                        try:
+                            st = e.stat()
+                            out.append((e.name, st.st_size, st.st_mtime_ns))
+                        except OSError:
+                            continue
+        except OSError:
+            return ()
+        out.sort()
+        return tuple(out)
+
+    def stream_entries_rows(
+        self,
+        tagged_entries: list[tuple[str, dict[str, Any], str]],
+        on_entry: Any,
+    ) -> None:
+        """Stream rows for tagged_entries ONE shard at a time so primary always wins dedup without pinning 400MB in RAM."""
+        if not tagged_entries:
+            return
+        # Split primary vs extra so primary files are ALWAYS ingested before extra sources (deterministic dedup!)
+        pri_items: list[tuple[str, dict[str, Any], str]] = []
+        ext_items: list[tuple[str, dict[str, Any], str]] = []
+        for item in tagged_entries:
+            if item[2] == "primary":
+                pri_items.append(item)
+            else:
+                ext_items.append(item)
+
+        def _process_group(items: list[tuple[str, dict[str, Any], str]]) -> None:
+            if not items:
+                return
+            by_month: dict[str, list[tuple[str, dict[str, Any], str]]] = defaultdict(list)
+            for it in items:
+                m = str(it[1].get("month") or _zst_shard_month(it[0]))
+                by_month[m].append(it)
+            for month in sorted(by_month.keys()):
+                grp = by_month[month]
+                need_disk = any(ent.get("rows") is None for _zk, ent, _sid in grp)
+                raw_files: dict[str, Any] | None = None
+                shard_rev = PARSER_REV
+                shard_big = False
+                if need_disk:
+                    sp = self._shard_dir / f"{month}.json.gz"
+                    if sp.is_file():
+                        try:
+                            try:
+                                shard_big = sp.stat().st_size >= 1_500_000
+                            except OSError:
+                                shard_big = False
+                            raw_bytes = _read_bounded_gzip(sp)
+                            raw_obj = json.loads(raw_bytes.decode("utf-8"))
+                            del raw_bytes
+                            if (
+                                isinstance(raw_obj, dict)
+                                and raw_obj.get("version") == CACHE_VERSION
+                                and isinstance(raw_obj.get("files"), dict)
+                            ):
+                                shard_rev = _safe_int(raw_obj.get("parser_rev"), 1)
+                                raw_files = raw_obj.pop("files")
+                            del raw_obj
+                        except (OSError, gzip.BadGzipFile, EOFError, zlib.error, json.JSONDecodeError, ValueError, KeyError):
+                            raw_files = None
+                shared_str_cache: dict[str, str] = {}
+                for zk, ent, z_sid in grp:
+                    rows = ent.get("rows")
+                    from_disk = False
+                    if rows is None and raw_files is not None:
+                        raw_ent = raw_files.pop(zk, None)
+                        if isinstance(raw_ent, dict):
+                            if "r" in raw_ent:
+                                raw_r = raw_ent.pop("r", None)
+                                rows = _validate_packed_rows(raw_r, str_cache=shared_str_cache)
+                                del raw_r
+                            else:
+                                recs = raw_ent.pop("records", None)
+                                if isinstance(recs, list) and all(_is_valid_cached_raw_record(r) for r in recs):
+                                    rows = _pack_raw_records(recs)
+                                del recs
+                            if rows and shard_rev < PARSER_REV and not rows[0][3]:
+                                rows = None
+                            from_disk = True
+                        del raw_ent
+                    if rows:
+                        on_entry(zk, z_sid, rows)
+                    if from_disk:
+                        del rows
+                # Drop remaining unused entries in this shard immediately before loading the next month
+                if raw_files is not None:
+                    raw_files.clear()
+                    del raw_files
+                shared_str_cache.clear()
+                if shard_big:
+                    gc.collect(0)
+                    _release_freed_os_memory()
+
+        _process_group(pri_items)
+        _process_group(ext_items)
+
+    def _load_disk_shards(
+        self,
+        *,
+        load_zst: bool = True,
+        load_jsonl: bool = True,
+        retain_rows_since_ms: int | None = None,
+    ) -> None:
         with self._lock:
+            if retain_rows_since_ms is not None and retain_rows_since_ms > 0:
+                self._retain_rows_since_ms = retain_rows_since_ms
             need_zst = bool(load_zst and self._enabled and not self._loaded_zst_disk)
             need_jsonl = bool(load_jsonl and not self._loaded_jsonl_disk)
             if not need_zst and not need_jsonl:
@@ -4104,6 +6092,11 @@ class ZstRolloutCache:
             loaded: dict[str, dict[str, Any]] = {}
             loaded_failed: dict[str, str] = {}
             unloaded_months: set[str] = set()
+            evict_before = retain_rows_since_ms if (retain_rows_since_ms is not None and retain_rows_since_ms > 0) else 0
+            manifest_shards = self._read_manifest_disk() if evict_before > 0 else {}
+            manifest_dirty = False
+            live_shard_names: set[str] = set()
+
             if self._shard_dir.is_dir():
                 try:
                     shard_paths = sorted(
@@ -4117,26 +6110,84 @@ class ZstRolloutCache:
                     # Do NOT mark loaded when iterdir() failed transiently (would risk wiping unread shards!)
                     return
                 for sp in shard_paths:
+                    live_shard_names.add(sp.name)
                     is_jsonl_shard = sp.name.startswith("jsonl-")
                     if is_jsonl_shard and not need_jsonl:
                         continue
                     if not is_jsonl_shard and not need_zst:
                         continue
+                    shard_sig = ""
+                    if evict_before > 0:
+                        try:
+                            st_sp = sp.stat()
+                            shard_sig = f"{st_sp.st_size}:{st_sp.st_mtime_ns}"
+                        except OSError:
+                            unloaded_months.add(_zst_shard_month(sp.name[:-8]))
+                            continue
+                        m_ent = manifest_shards.get(sp.name)
+                        if (
+                            isinstance(m_ent, dict)
+                            and m_ent.get("sig") == shard_sig
+                            and isinstance(m_ent.get("files"), dict)
+                        ):
+                            m_files = m_ent["files"]
+                            # Only skip decompressing if EVERY file in this shard is strictly historical (< evict_before)
+                            all_hist = all(
+                                isinstance(fv, dict) and _safe_int(fv.get("max_ts"), 0) < evict_before
+                                for fv in m_files.values()
+                            )
+                            if all_hist:
+                                for fk, fv in m_files.items():
+                                    if isinstance(fk, str) and isinstance(fv, dict) and isinstance(fv.get("sig"), str):
+                                        loaded[fk] = {
+                                            "sig": fv["sig"],
+                                            "month": str(fv.get("month") or _zst_shard_month(sp.name[:-8])),
+                                            "min_ts": _safe_int(fv.get("min_ts"), 0),
+                                            "max_ts": _safe_int(fv.get("max_ts"), 0),
+                                            "row_count": _safe_int(fv.get("row_count"), 0),
+                                            "rows": None,
+                                            "quotas": fv.get("quotas") if isinstance(fv.get("quotas"), dict) else {},
+                                        }
+                                m_fail = m_ent.get("failed")
+                                if isinstance(m_fail, dict):
+                                    for fk, fsig in m_fail.items():
+                                        if isinstance(fk, str) and isinstance(fsig, str):
+                                            loaded_failed[fk] = fsig
+                                continue
                     try:
                         s_files, s_failed = self._parse_shard_file(sp)
+                        if evict_before > 0:
+                            if shard_sig:
+                                manifest_shards[sp.name] = self._manifest_entry_from_parsed(shard_sig, s_files, s_failed)
+                                manifest_dirty = True
+                            for v in s_files.values():
+                                if _safe_int(v.get("max_ts"), 0) < evict_before:
+                                    v["rows"] = None
                         loaded.update(s_files)
                         loaded_failed.update(s_failed)
-                    except (gzip.BadGzipFile, EOFError, zlib.error, json.JSONDecodeError, ValueError, TypeError, KeyError, AttributeError):
+                    except (gzip.BadGzipFile, EOFError, zlib.error, json.JSONDecodeError, ValueError, KeyError):
                         # Self-heal corrupt shard so it never crashes subsequent queries or restarts
                         try:
                             sp.unlink()
                         except OSError:
                             pass
+                        if sp.name in manifest_shards:
+                            manifest_shards.pop(sp.name, None)
+                            manifest_dirty = True
                         continue
                     except OSError:
                         # Transient I/O / permission / EMFILE error: skip without deleting AND mark month unloaded so saves never overwrite it
                         unloaded_months.add(_zst_shard_month(sp.name[:-8]))
                         continue
+                if evict_before > 0 and manifest_shards:
+                    for dead_sh in [sn for sn in manifest_shards.keys() if sn not in live_shard_names]:
+                        manifest_shards.pop(dead_sh, None)
+                        manifest_dirty = True
+                if manifest_dirty:
+                    self._write_manifest_disk(manifest_shards)
+                    if evict_before > 0:
+                        gc.collect(0)
+                        _release_freed_os_memory()
             with self._lock:
                 allow_zst = bool(need_zst and self._enabled and self._enabled_epoch == my_epoch)
                 changed = False
@@ -4171,6 +6222,8 @@ class ZstRolloutCache:
         # Serialize all disk shard writes so concurrent fg eviction & bg indexing never clobber each other,
         # while still keeping self._lock released during gzip compression and disk I/O!
         with self._shard_write_lock:
+            manifest_updates: dict[str, Any] = {}
+            manifest_removals: set[str] = set()
             for month in sorted(months):
                 if not _RE_VALID_SHARD_MONTH.match(month):
                     continue
@@ -4184,8 +6237,13 @@ class ZstRolloutCache:
                     if expected_epoch is not None and not is_jsonl_month and self._enabled_epoch != expected_epoch:
                         continue
                     is_unloaded = month in self._unloaded_months
-                if is_unloaded:
-                    # Retry loading the previously unread shard before writing; if OSError persists, refuse to overwrite!
+                    need_disk_rows = any(
+                        ent.get("month") == month and ent.get("rows") is None
+                        for ent in self._entries.values()
+                    )
+                disk_rows_map: dict[str, list[tuple[Any, ...]]] = {}
+                if is_unloaded or need_disk_rows:
+                    # Load the shard from disk to preserve unloaded entries and any evicted historical rows
                     if shard_path.is_file():
                         try:
                             s_files, s_failed = self._parse_shard_file(shard_path)
@@ -4193,19 +6251,23 @@ class ZstRolloutCache:
                             s_files, s_failed = {}, {}
                         except OSError:
                             continue
-                        with self._lock:
-                            if not self._loaded_disk:
-                                return
-                            if not is_jsonl_month and (not self._enabled or (expected_epoch is not None and self._enabled_epoch != expected_epoch)):
-                                continue
-                            for k, v in s_files.items():
-                                if k not in self._entries:
-                                    self._entries[k] = v
-                            for fk, fsig in s_failed.items():
-                                if fk not in self._entries and fk not in self._failed_sigs:
-                                    self._failed_sigs[fk] = fsig
-                            self._unloaded_months.discard(month)
-                    else:
+                        for dk, dv in s_files.items():
+                            if dv.get("rows") is not None:
+                                disk_rows_map[dk] = dv["rows"]
+                        if is_unloaded:
+                            with self._lock:
+                                if not self._loaded_disk:
+                                    return
+                                if not is_jsonl_month and (not self._enabled or (expected_epoch is not None and self._enabled_epoch != expected_epoch)):
+                                    continue
+                                for k, v in s_files.items():
+                                    if k not in self._entries:
+                                        self._entries[k] = v
+                                for fk, fsig in s_failed.items():
+                                    if fk not in self._entries and fk not in self._failed_sigs:
+                                        self._failed_sigs[fk] = fsig
+                                self._unloaded_months.discard(month)
+                    elif is_unloaded:
                         with self._lock:
                             self._unloaded_months.discard(month)
                 with self._lock:
@@ -4213,11 +6275,26 @@ class ZstRolloutCache:
                         return
                     if not is_jsonl_month and (not self._enabled or (expected_epoch is not None and self._enabled_epoch != expected_epoch)):
                         continue
-                    shard_files = {
-                        k: {"sig": ent["sig"], "r": ent["rows"], "quotas": ent["quotas"]}
-                        for k, ent in self._entries.items()
-                        if ent.get("month") == month
-                    }
+                    retain_ms = self._retain_rows_since_ms
+                    shard_files: dict[str, dict[str, Any]] = {}
+                    month_meta: dict[str, dict[str, Any]] = {}
+                    for k, ent in self._entries.items():
+                        if ent.get("month") != month:
+                            continue
+                        rws = ent.get("rows")
+                        if rws is None:
+                            rws = disk_rows_map.get(k)
+                            if rws is None:
+                                continue
+                        shard_files[k] = {"sig": ent["sig"], "r": rws, "quotas": ent["quotas"]}
+                        month_meta[k] = {
+                            "sig": ent["sig"],
+                            "month": month,
+                            "min_ts": _safe_int(ent.get("min_ts"), 0),
+                            "max_ts": _safe_int(ent.get("max_ts"), 0),
+                            "row_count": len(rws),
+                            "quotas": ent["quotas"],
+                        }
                     shard_failed = {
                         fk: fsig
                         for fk, fsig in self._failed_sigs.items()
@@ -4233,10 +6310,32 @@ class ZstRolloutCache:
                             "failed": shard_failed,
                         }
                         _atomic_write_json_gz(shard_path, payload, pre_sanitized=True)
+                        try:
+                            st_w = shard_path.stat()
+                            manifest_updates[shard_path.name] = {
+                                "sig": f"{st_w.st_size}:{st_w.st_mtime_ns}",
+                                "files": month_meta,
+                                "failed": dict(shard_failed),
+                            }
+                        except OSError:
+                            pass
+                        if retain_ms > 0:
+                            with self._lock:
+                                for k in month_meta.keys():
+                                    ent_live = self._entries.get(k)
+                                    if ent_live is not None and _safe_int(ent_live.get("max_ts"), 0) < retain_ms:
+                                        ent_live["rows"] = None
                     elif shard_path.is_file():
                         shard_path.unlink()
+                        manifest_removals.add(shard_path.name)
                 except (OSError, ValueError, TypeError):
                     pass
+            if manifest_updates or manifest_removals:
+                cur_manifest = self._read_manifest_disk()
+                for rm_name in manifest_removals:
+                    cur_manifest.pop(rm_name, None)
+                cur_manifest.update(manifest_updates)
+                self._write_manifest_disk(cur_manifest)
 
     def _discover_zst(
         self,
@@ -4601,6 +6700,7 @@ class ZstRolloutCache:
 
                 month = _zst_shard_month(rel_key)
                 rows = _pack_raw_records(recs)
+                min_ts = min((r[2] for r in rows), default=0)
                 max_ts = max((r[2] for r in rows), default=0)
                 with self._lock:
                     if is_zst and (self._enabled_epoch != run_epoch or (cooperative and not self._enabled)):
@@ -4608,7 +6708,9 @@ class ZstRolloutCache:
                     self._entries[rel_key] = {
                         "sig": sig,
                         "month": month,
+                        "min_ts": min_ts,
                         "max_ts": max_ts,
+                        "row_count": len(rows),
                         "rows": rows,
                         "quotas": qmap,
                     }
@@ -4656,6 +6758,7 @@ class ZstRolloutCache:
         sources: list[dict[str, Any]] | tuple[tuple[str, Path, Path], ...] | None = None,
         cold_jsonl_files: list[tuple[str, Path, str, str]] | None = None,
         cold_cutoff_sec: int | None = None,
+        retain_rows_since_ms: int | None = None,
     ) -> tuple[list[tuple[str, dict[str, Any]]], int, dict[str, Any]]:
         """Non-blocking snapshot of all currently cached archive entries (.zst + cold .jsonl) + status."""
         self._reset_if_home_changed(codex_home)
@@ -4681,7 +6784,7 @@ class ZstRolloutCache:
         else:
             self.set_enabled(True)
 
-        self._load_disk_shards(load_zst=enabled, load_jsonl=may_have_cold)
+        self._load_disk_shards(load_zst=enabled, load_jsonl=may_have_cold, retain_rows_since_ms=retain_rows_since_ms)
         with self._lock:
             snap_epoch = self._enabled_epoch
             eff_cold_cut = cold_cutoff_sec if may_have_cold else None
@@ -4873,16 +6976,14 @@ class CodexUsageStore:
         self._cache_gen = 0
         self._hist_key: tuple[Any, ...] | None = None
         self._hist_cutoff_ms: int = 0
-        self._hist_enriched: list[dict[str, Any]] = []
-        self._hist_ts_list: list[int] = []
-        self._hist_rid_set: set[str] = set()
-        self._hist_fp_set: set[tuple[int, str, int, int, int, int]] = set()
-        self._hist_agg: tuple[dict[str, _AggBucket], list[int], int] | None = None
+        self._hist_col: HistColumnStore | None = None
+        self._hist_agg: tuple[dict[str, _AggBucket], Any, int] | None = None
         self._hist_by_day: dict[str, list[Any]] | None = None
         self._hist_source_counts: dict[str, int] = {}
         self._hist_series_cache: dict[int, dict[tuple[int, str], list[Any]]] = {}
         self._hist_by_source_cache: dict[str, dict[str, Any]] = {}
-        self._hist_file_cache: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+        self._hist_summary_hash: str = ""
+        self._hist_summary_data: dict[str, Any] | None = None
         self._hist_file_tz: tuple[Any, ...] = ()
         self._recent_zst_unpacked: dict[str, tuple[str, list[dict[str, Any]]]] = {}
         self._recent_enrich_cache: dict[tuple[int, int, tuple[Any, ...]], tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]] = {}
@@ -4902,19 +7003,60 @@ class CodexUsageStore:
         self._extra_sqlite_stores: dict[str, SqliteTimingStore] = {}
         self._zst_cache = ZstRolloutCache(allow_background=allow_bg_zst)
 
+    def is_bg_indexing(self) -> bool:
+        return self._zst_cache.is_bg_indexing()
+
     def _clear_hist_state(self) -> None:
         self._hist_key = None
-        self._hist_enriched = []
-        self._hist_ts_list = []
-        self._hist_rid_set = set()
-        self._hist_fp_set = set()
+        self._hist_col = None
         self._hist_agg = None
         self._hist_by_day = None
         self._hist_source_counts.clear()
         self._hist_series_cache.clear()
         self._hist_by_source_cache.clear()
-        self._hist_file_cache.clear()
+        self._hist_summary_hash = ""
+        self._hist_summary_data = None
         self._recent_zst_unpacked.clear()
+
+    def _hist_summary_path(self) -> Path:
+        return self._zst_cache._shard_dir / f"hist-summary-v{CACHE_VERSION}.json"
+
+    def _try_load_hist_summary(self, summary_hash: str) -> dict[str, Any] | None:
+        if self._hist_summary_hash == summary_hash and self._hist_summary_data is not None:
+            return self._hist_summary_data
+        sp = self._hist_summary_path()
+        if not sp.is_file():
+            return None
+        try:
+            raw = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return None
+        if (
+            not isinstance(raw, dict)
+            or raw.get("version") != CACHE_VERSION
+            or _safe_int(raw.get("parser_rev"), 0) != PARSER_REV
+            or raw.get("key") != summary_hash
+            or not isinstance(raw.get("by_day"), dict)
+            or not isinstance(raw.get("source_counts"), dict)
+        ):
+            return None
+        self._hist_summary_hash = summary_hash
+        self._hist_summary_data = raw
+        return raw
+
+    def _save_hist_summary(self, summary_hash: str, data: dict[str, Any]) -> None:
+        payload = {
+            "version": CACHE_VERSION,
+            "parser_rev": PARSER_REV,
+            "key": summary_hash,
+            **data,
+        }
+        self._hist_summary_hash = summary_hash
+        self._hist_summary_data = payload
+        try:
+            _atomic_write_json(self._hist_summary_path(), payload, pre_sanitized=True)
+        except (OSError, TypeError, ValueError):
+            pass
 
     def invalidate_sources_cache(self) -> None:
         self._extra_scan_cache.clear()
@@ -5106,7 +7248,12 @@ class CodexUsageStore:
             self._primary_dir_cache = None
         return out
 
-    def load(self, settings: dict[str, Any]) -> tuple[list[dict[str, Any]], list[int], dict[str, Any] | None, dict[str, Any]]:
+    def load(
+        self,
+        settings: dict[str, Any],
+        *,
+        need_hist: bool = True,
+    ) -> tuple[list[dict[str, Any]], list[int], dict[str, Any] | None, dict[str, Any]]:
         all_sources = _configured_codex_sources(settings)
         enabled_sources = [s for s in all_sources if s["enabled"]]
         codex_home: Path = enabled_sources[0]["path"]
@@ -5224,7 +7371,10 @@ class CodexUsageStore:
                 self._plain_disk_dirty = False
                 self._last_plain_disk_save = now_mono
 
-        # Non-blocking snapshot of compressed *.jsonl.zst & cold historical *.jsonl sessions
+        # Quantize SQLite historical cutoff to UTC day boundary so entries never vanish across time drift!
+        sq_cutoff_ms = (int(time.time() // 86400) * 86400 - (SQLITE_SPAN_RETENTION_SEC + 86400)) * 1000
+
+        # Non-blocking snapshot of compressed *.jsonl.zst & cold historical *.jsonl sessions (evicts >15d raw tuples!)
         zst_entries, zst_gen, zst_status = self._zst_cache.get_snapshot(
             codex_home,
             include_archived,
@@ -5232,11 +7382,10 @@ class CodexUsageStore:
             sources=enabled_sources,
             cold_jsonl_files=archive_cold_plain,
             cold_cutoff_sec=cold_cutoff_sec if archive_cold_plain else None,
+            retain_rows_since_ms=sq_cutoff_ms,
         )
-        if not include_zst and not archive_cold_plain and (self._hist_file_cache or self._hist_enriched):
+        if not include_zst and not archive_cold_plain and (self._hist_col is not None or self._hist_summary_data is not None):
             self._clear_hist_state()
-        # Quantize SQLite historical cutoff to UTC day boundary so entries never vanish across time drift!
-        sq_cutoff_ms = (int(time.time() // 86400) * 86400 - (SQLITE_SPAN_RETENTION_SEC + 86400)) * 1000
 
         # Cache per-zst_gen sorted entries, pre-parsed source_ids, quotas, and recent extra-source set
         # so warm polls never re-sort 2,800+ entries or call _key_source_id() 8,000+ times!
@@ -5337,6 +7486,14 @@ class CodexUsageStore:
             )
 
         total_files_count = len(fg_plain_items) + zst_status["indexed_files"]
+        # Determine whether columnar history is already loaded or must be built now
+        if self._hist_file_tz != tz_sig:
+            self._clear_hist_state()
+            self._hist_file_tz = tz_sig
+        hist_key = (zst_gen, len(zst_entries_tagged), sources_sig, include_zst, include_archived, sq_cutoff_ms, tz_sig)
+        hist_col_ready = bool(self._hist_col is not None and self._hist_key == hist_key)
+        want_col_loaded = bool(need_hist or hist_col_ready)
+
         memo_key = (
             self._cache_gen,
             zst_gen,
@@ -5352,10 +7509,11 @@ class CodexUsageStore:
             sqlite_status.get("spans_cached"),
             extra_sq_sig,
             tz_sig,
+            want_col_loaded,
         )
-        if self._enriched_key == memo_key and self._enriched_cache is not None:
-            cached_recs, cached_ts, _cached_qmap, cached_meta = self._enriched_cache
-            return cached_recs, cached_ts, latest_quota, {
+        if self._enriched_key == memo_key and self._enriched_cache is not None and (not need_hist or hist_col_ready or not zst_entries_tagged):
+            cached_rec, cached_rts, _cached_qmap, cached_meta = self._enriched_cache
+            return cached_rec, cached_rts, latest_quota, {
                 **cached_meta,
                 "sqlite": sqlite_status,
                 "zst": zst_status,
@@ -5364,141 +7522,216 @@ class CodexUsageStore:
                 "memo_key": memo_key,
             }
 
-        # Split + per-file incremental enrichment: immutable historical files (>15d) are enriched ONCE per file!
-        if self._hist_file_tz != tz_sig:
-            self._clear_hist_state()
-            self._hist_file_tz = tz_sig
-        hist_key = (zst_gen, len(zst_entries_tagged), sources_sig, include_zst, include_archived, sq_cutoff_ms, tz_sig)
+        # Partition archive entries into immutable historical (< sq_cutoff_ms) vs recent (>= sq_cutoff_ms)
+        hist_tagged: list[tuple[str, dict[str, Any], str]] = []
+        recent_zst_tagged: list[tuple[str, dict[str, Any], str]] = []
+        for item in zst_entries_tagged:
+            if _safe_int(item[1].get("max_ts"), 0) < sq_cutoff_ms:
+                hist_tagged.append(item)
+            else:
+                recent_zst_tagged.append(item)
+
+        # Unpack ONLY recent (>= sq_cutoff_ms) archive files (typically 0-20 files!)
         recent_zst_raws: list[tuple[str, dict[str, Any]]] = []
         live_recent_zks: set[str] = set()
-        if self._hist_key != hist_key:
-            live_hist_keys: set[str] = set()
-            hist_rids: set[str] = set()
-            hist_fps: set[tuple[int, str, int, int, int, int]] = set()
-            hist_list: list[dict[str, Any]] = []
-            hist_append = hist_list.append
-            rids_add = hist_rids.add
-            fps_add = hist_fps.add
-            for zk, ent, z_sid in zst_entries_tagged:
-                rows = ent.get("rows") or ()
-                zsig = str(ent.get("sig") or "")
-                if _safe_int(ent.get("max_ts"), 0) < sq_cutoff_ms:
-                    live_hist_keys.add(zk)
-                    cached_hf = self._hist_file_cache.get(zk)
-                    if cached_hf is not None and cached_hf[0] == zsig:
-                        file_enriched = cached_hf[1]
-                    else:
-                        file_enriched = _enrich_packed_hist_rows(rows, tz_sig, source_id=z_sid, lazy_display=True)
-                        self._hist_file_cache[zk] = (zsig, file_enriched)
-                    for rec in file_enriched:
-                        rid = rec["response_id"]
-                        if rid:
-                            if rid in hist_rids:
-                                continue
-                            rids_add(rid)
-                        else:
-                            fp = (
-                                rec["ts_ms"],
-                                rec["model"],
-                                rec["input_total"],
-                                rec["cache_read"],
-                                rec["output"],
-                                rec["reasoning_tokens"],
-                            )
-                            if fp in hist_fps:
-                                continue
-                            fps_add(fp)
-                        hist_append(rec)
-                else:
-                    live_recent_zks.add(zk)
-                    cached_ru = self._recent_zst_unpacked.get(zk)
-                    if cached_ru is not None and cached_ru[0] == zsig:
-                        for ur in cached_ru[1]:
-                            recent_zst_raws.append((z_sid, ur))
-                    else:
-                        unpacked = [_unpack_raw_record_one(row) for row in rows]
-                        self._recent_zst_unpacked[zk] = (zsig, unpacked)
-                        for ur in unpacked:
-                            recent_zst_raws.append((z_sid, ur))
-            # Prune deleted/evicted historical files from _hist_file_cache
-            for dead_zk in list(self._hist_file_cache.keys()):
-                if dead_zk not in live_hist_keys:
-                    self._hist_file_cache.pop(dead_zk, None)
-            hist_list.sort(key=_SORT_TS_STEP)
-            self._hist_key = hist_key
-            self._hist_cutoff_ms = sq_cutoff_ms
-            self._hist_enriched = hist_list
-            self._hist_rid_set = hist_rids
-            self._hist_fp_set = hist_fps
-            self._hist_series_cache.clear()
-            self._hist_by_source_cache.clear()
-            # Fused single-pass index build: computes combined + per-source agg, day counts, ts lists,
-            # and warm series buckets in ONE pass (eliminates 3x cold passes & 3s first-click source switches!)
-            if hist_list:
-                now_ms_est = int(time.time() * 1000)
-                warm_slot = (
-                    _choose_series_slot_ms(max(60_000.0, float(max(0, now_ms_est - hist_list[0]["ts_ms"]))))
-                    if len(hist_list) > SERIES_BUCKET_THRESHOLD
-                    else 0
-                )
-                multi_src = len(enabled_sources) > 1
-                src_span_hints: dict[str, tuple[int, int]] = {}
-                if multi_src:
-                    for _zk, ent, z_sid in zst_entries_tagged:
-                        rws = ent.get("rows")
-                        if not rws:
-                            continue
-                        mn_t = rws[0][2]
-                        mx_t = _safe_int(ent.get("max_ts"), mn_t)
-                        prev_sp = src_span_hints.get(z_sid)
-                        if prev_sp is None:
-                            src_span_hints[z_sid] = (mn_t, mx_t)
-                        else:
-                            src_span_hints[z_sid] = (mn_t if mn_t < prev_sp[0] else prev_sp[0], mx_t if mx_t > prev_sp[1] else prev_sp[1])
-                    for sid_p, _raw_p in plain_raws:
-                        prev_sp = src_span_hints.get(sid_p)
-                        if prev_sp is not None and now_ms_est > prev_sp[1]:
-                            src_span_hints[sid_p] = (prev_sp[0], now_ms_est)
-                (
-                    self._hist_ts_list,
-                    self._hist_agg,
-                    self._hist_by_day,
-                    warm_buckets,
-                    self._hist_source_counts,
-                    self._hist_by_source_cache,
-                ) = _build_hist_indices_fused(
-                    hist_list,
-                    warm_slot,
-                    now_ms_est,
-                    build_by_source=multi_src,
-                    src_span_hints=src_span_hints,
-                )
-                if warm_slot and warm_buckets:
-                    self._hist_series_cache[warm_slot] = warm_buckets
+        missing_recent_rows: list[tuple[str, dict[str, Any], str]] = []
+        for zk, ent, z_sid in recent_zst_tagged:
+            live_recent_zks.add(zk)
+            zsig = str(ent.get("sig") or "")
+            cached_ru = self._recent_zst_unpacked.get(zk)
+            if cached_ru is not None and cached_ru[0] == zsig:
+                for ur in cached_ru[1]:
+                    recent_zst_raws.append((z_sid, ur))
             else:
-                self._hist_ts_list = []
-                self._hist_agg = None
-                self._hist_by_day = None
-                self._hist_source_counts = {}
-        else:
-            part_cutoff = self._hist_cutoff_ms
-            for zk, ent, z_sid in zst_entries_tagged:
-                if _safe_int(ent.get("max_ts"), 0) >= part_cutoff:
-                    live_recent_zks.add(zk)
-                    zsig = str(ent.get("sig") or "")
-                    cached_ru = self._recent_zst_unpacked.get(zk)
-                    if cached_ru is not None and cached_ru[0] == zsig:
-                        for ur in cached_ru[1]:
-                            recent_zst_raws.append((z_sid, ur))
-                    else:
-                        unpacked = [_unpack_raw_record_one(row) for row in (ent.get("rows") or ())]
-                        self._recent_zst_unpacked[zk] = (zsig, unpacked)
-                        for ur in unpacked:
-                            recent_zst_raws.append((z_sid, ur))
+                rws = ent.get("rows")
+                if rws is None:
+                    missing_recent_rows.append((zk, ent, z_sid))
+                else:
+                    unpacked = [_unpack_raw_record_one(row) for row in rws]
+                    self._recent_zst_unpacked[zk] = (zsig, unpacked)
+                    for ur in unpacked:
+                        recent_zst_raws.append((z_sid, ur))
+        if missing_recent_rows:
+            missing_sig_by_zk = {zk: str(ent.get("sig") or "") for zk, ent, _sid in missing_recent_rows}
+
+            def _on_recent_rows(zk: str, z_sid: str, rows: list[tuple[Any, ...]]) -> None:
+                unpacked = [_unpack_raw_record_one(row) for row in rows]
+                self._recent_zst_unpacked[zk] = (missing_sig_by_zk.get(zk, ""), unpacked)
+                for ur in unpacked:
+                    recent_zst_raws.append((z_sid, ur))
+
+            self._zst_cache.stream_entries_rows(missing_recent_rows, _on_recent_rows)
+
         if len(self._recent_zst_unpacked) > len(live_recent_zks):
             for dead_rzk in list(self._recent_zst_unpacked.keys()):
                 if dead_rzk not in live_recent_zks:
                     self._recent_zst_unpacked.pop(dead_rzk, None)
+
+        # Build or reuse compact HistColumnStore (or serve 1h/today/7d from 25KB hist-summary-v3.json at ~40MB RAM!)
+        hist_summary_data: dict[str, Any] | None = None
+        if not hist_tagged:
+            self._hist_key = hist_key
+            self._hist_cutoff_ms = sq_cutoff_ms
+            self._hist_col = None
+            self._hist_agg = None
+            self._hist_by_day = None
+            self._hist_source_counts = {}
+            self._hist_series_cache.clear()
+            self._hist_by_source_cache.clear()
+            self._hist_summary_data = None
+        elif self._hist_col is not None and self._hist_key == hist_key:
+            hist_summary_data = self._hist_summary_data
+        else:
+            # Compute deterministic privacy-safe summary hash covering shards, sources, flags, cutoff, and TZ
+            shard_sigs = self._zst_cache.get_shard_sigs()
+            key_blob = json.dumps(
+                [
+                    [[s_id, bool(s_en)] for s_id, _sp, _sl, s_en in sources_sig],
+                    bool(include_zst),
+                    bool(include_archived),
+                    sq_cutoff_ms,
+                    str(tz_sig),
+                    len(hist_tagged),
+                    shard_sigs,
+                ],
+                separators=(",", ":"),
+            ).encode("utf-8")
+            summary_hash = hashlib.sha256(key_blob).hexdigest()
+
+            loaded_summary = None if need_hist else self._try_load_hist_summary(summary_hash)
+            if loaded_summary is not None:
+                # Lazy fast-path: zero historical shards decompressed (~40 MB RAM, ~150 ms boot!)
+                self._hist_col = None
+                self._hist_agg = None
+                self._hist_series_cache.clear()
+                self._hist_by_source_cache.clear()
+                self._hist_by_day = loaded_summary.get("by_day") or {}
+                self._hist_source_counts = {
+                    str(k): int(v) for k, v in (loaded_summary.get("source_counts") or {}).items()
+                }
+                hist_summary_data = loaded_summary
+            else:
+                # Stream historical shards ONE at a time directly into pre-sized array-backed HistColumnStore!
+                est_hist_rows = sum(_safe_int(ent.get("row_count"), 0) for _zk, ent, _sid in hist_tagged)
+                hist_col = HistColumnStore(capacity=est_hist_rows)
+                seen_h_rids: set[str] = set()
+                seen_h_fps: dict[int, int | list[int]] = {}
+                tier_cache: dict[str, str] = {}
+                eff_cache: dict[str, str] = {}
+                price_cache: dict[tuple[str, str], tuple[float, float, float, float, float] | None] = {}
+
+                def _on_hist_entry(_zk: str, z_sid: str, rows: list[tuple[Any, ...]]) -> None:
+                    hist_col.append_packed_rows(
+                        rows,
+                        tz_sig,
+                        z_sid,
+                        seen_h_rids,
+                        seen_h_fps,
+                        tier_cache=tier_cache,
+                        eff_cache=eff_cache,
+                        price_cache=price_cache,
+                    )
+
+                self._zst_cache.stream_entries_rows(hist_tagged, _on_hist_entry)
+                hist_col.finalize(seen_h_rids, seen_h_fps)
+                del seen_h_rids, seen_h_fps
+
+                self._hist_key = hist_key
+                self._hist_cutoff_ms = sq_cutoff_ms
+                self._hist_col = hist_col
+                self._hist_series_cache.clear()
+                self._hist_by_source_cache.clear()
+
+                if len(hist_col) > 0:
+                    now_ms_est = int(time.time() * 1000)
+                    warm_slot = (
+                        _choose_series_slot_ms(max(60_000.0, float(max(0, now_ms_est - hist_col.ts_ms[0]))))
+                        if len(hist_col) > SERIES_BUCKET_THRESHOLD
+                        else 0
+                    )
+                    multi_src = len(enabled_sources) > 1
+                    src_span_hints: dict[str, tuple[int, int]] = {}
+                    if multi_src:
+                        for _zk, ent, z_sid in zst_entries_tagged:
+                            mn_t = _safe_int(ent.get("min_ts"), 0)
+                            mx_t = _safe_int(ent.get("max_ts"), mn_t)
+                            if mn_t <= 0 and mx_t <= 0:
+                                continue
+                            if mn_t <= 0:
+                                mn_t = mx_t
+                            prev_sp = src_span_hints.get(z_sid)
+                            if prev_sp is None:
+                                src_span_hints[z_sid] = (mn_t, mx_t)
+                            else:
+                                src_span_hints[z_sid] = (mn_t if mn_t < prev_sp[0] else prev_sp[0], mx_t if mx_t > prev_sp[1] else prev_sp[1])
+                        for sid_p, _raw_p in plain_raws:
+                            prev_sp = src_span_hints.get(sid_p)
+                            if prev_sp is not None and now_ms_est > prev_sp[1]:
+                                src_span_hints[sid_p] = (prev_sp[0], now_ms_est)
+                    (
+                        self._hist_agg,
+                        self._hist_by_day,
+                        warm_buckets,
+                        self._hist_source_counts,
+                        self._hist_by_source_cache,
+                    ) = hist_col.build_indices(
+                        warm_slot,
+                        build_by_source=multi_src,
+                        src_span_hints=src_span_hints,
+                    )
+                    if warm_slot and warm_buckets:
+                        self._hist_series_cache[warm_slot] = warm_buckets
+
+                    # Persist lightweight 25KB post-dedup summary so subsequent 1h/today/7d boots skip full scan!
+                    h_min_day = hist_col.days[hist_col.day_i[0]]
+                    h_max_day = hist_col.days[hist_col.day_i[-1]]
+                    by_day_by_src = (
+                        {sid: ent["by_day"] for sid, ent in self._hist_by_source_cache.items()}
+                        if self._hist_by_source_cache
+                        else {
+                            (hist_col.sources[0] if hist_col.sources else "primary"): (self._hist_by_day or {})
+                        }
+                    )
+                    bounds_by_src = (
+                        {
+                            sid: {"min_day": ent["min_day"], "max_day": ent["max_day"]}
+                            for sid, ent in self._hist_by_source_cache.items()
+                        }
+                        if self._hist_by_source_cache
+                        else {
+                            (hist_col.sources[0] if hist_col.sources else "primary"): {
+                                "min_day": h_min_day,
+                                "max_day": h_max_day,
+                            }
+                        }
+                    )
+                    summary_payload = {
+                        "by_day": self._hist_by_day or {},
+                        "by_day_by_source": by_day_by_src,
+                        "source_counts": dict(self._hist_source_counts),
+                        "min_day": h_min_day,
+                        "max_day": h_max_day,
+                        "bounds_by_source": bounds_by_src,
+                    }
+                    self._save_hist_summary(summary_hash, summary_payload)
+                    hist_summary_data = self._hist_summary_data
+
+                    # If caller only asked for 1h/today/7d and history is large, release column arrays immediately!
+                    if not need_hist and len(hist_col) > 50_000:
+                        self._hist_col = None
+                        self._hist_agg = None
+                        self._hist_series_cache.clear()
+                        self._hist_by_source_cache.clear()
+                        self._hist_key = None
+                        del hist_col
+                    # Reclaim temporary shard/sort buffers immediately so RSS stays low with zero deferred GC pause
+                    gc.collect()
+                    _release_freed_os_memory()
+                else:
+                    self._hist_col = None
+                    self._hist_agg = None
+                    self._hist_by_day = None
+                    self._hist_source_counts = {}
 
         # Deduplicate recent/active records (primary active .jsonl prioritized ahead of extra & archive)
         unique_recent: list[tuple[str, dict[str, Any]]] = []
@@ -5583,48 +7816,16 @@ class CodexUsageStore:
                 recent_enriched.append(enrich_record(raw, sp, tz_sig=tz_sig, source_id=src_id))
         self._recent_enrich_cache = next_rc
         recent_enriched.sort(key=_SORT_TS_STEP)
+        recent_ts = [r["ts_ms"] for r in recent_enriched]
 
-        hist_clean = False
-        if self._hist_enriched:
-            # O(len(recent)) overlap check avoids scanning 240k+ immutable history records on every active turn
-            has_overlap = bool(
-                (seen_rids and (seen_rids & self._hist_rid_set))
-                or (seen_fps and (seen_fps & self._hist_fp_set))
-            )
-            if has_overlap:
-                hist_part = [
-                    r for r in self._hist_enriched
-                    if not (
-                        (r["response_id"] and r["response_id"] in seen_rids)
-                        or (not r["response_id"] and _no_rid_fp_enriched(r) in seen_fps)
-                    )
-                ]
-                hist_ts = [r["ts_ms"] for r in hist_part]
-            else:
-                hist_part = self._hist_enriched
-                hist_ts = self._hist_ts_list
-                hist_clean = True
+        # O(len(recent) * log N) exact overlap detection without ever copying 900K rows!
+        excluded_hist: set[int] = set()
+        if self._hist_col is not None and len(self._hist_col) > 0:
+            excluded_hist = self._hist_col.find_overlap_indices(seen_rids, seen_fps)
+        hist_clean = not excluded_hist
 
-            if not recent_enriched:
-                deduped = hist_part
-                ts_list = hist_ts
-            elif not hist_part:
-                deduped = recent_enriched
-                ts_list = [r["ts_ms"] for r in recent_enriched]
-            elif recent_enriched[0]["ts_ms"] > hist_ts[-1]:
-                # Strictly newer than all historical records: O(N) C-level concat without 240k+ sort!
-                deduped = hist_part + recent_enriched
-                ts_list = hist_ts + [r["ts_ms"] for r in recent_enriched]
-            else:
-                split = bisect.bisect_left(hist_ts, recent_enriched[0]["ts_ms"])
-                tail = hist_part[split:] + recent_enriched
-                tail.sort(key=_SORT_TS_STEP)
-                deduped = hist_part[:split] + tail
-                ts_list = hist_ts[:split] + [r["ts_ms"] for r in tail]
-        else:
-            deduped = recent_enriched
-            ts_list = [r["ts_ms"] for r in deduped]
-
+        actual_col_loaded = self._hist_col is not None
+        final_memo_key = (*memo_key[:-1], actual_col_loaded)
         meta = {
             "files": total_files_count,
             "plain_files": len(fg_plain_items),
@@ -5633,18 +7834,20 @@ class CodexUsageStore:
             "zst": zst_status,
             "sources_meta": sources_meta,
             "quotas_by_source": dict(quotas_by_source),
-            "memo_key": memo_key,
+            "memo_key": final_memo_key,
             "hist_clean": hist_clean,
+            "excluded_hist": excluded_hist,
+            "hist_summary": hist_summary_data,
             "recent_enriched": recent_enriched,
         }
-        self._enriched_key = memo_key
-        self._enriched_cache = (deduped, ts_list, merged_quotas, meta)
+        self._enriched_key = final_memo_key
+        self._enriched_cache = (recent_enriched, recent_ts, merged_quotas, meta)
         self._report_cache.clear()
         self._heatmap_cache.clear()
         self._source_counts_key = None
         self._source_slice_key = None
         self._source_slice_cache.clear()
-        return deduped, ts_list, latest_quota, meta
+        return recent_enriched, recent_ts, latest_quota, meta
 
     def query_report(
         self,
@@ -5659,7 +7862,6 @@ class CodexUsageStore:
         offset: int = 0,
     ) -> dict[str, Any]:
         settings = load_ui_settings()
-        records, ts_list, latest_quota, meta = self.load(settings)
 
         now_local = datetime.now().astimezone()
         today_date = now_local.date()
@@ -5711,36 +7913,65 @@ class CodexUsageStore:
             end_next = datetime(parsed_end[0], parsed_end[1], parsed_end[2]).date() + timedelta(days=1)
             end_ms_excl = _local_midnight_ms(end_next.year, end_next.month, end_next.day)
 
+        sq_cutoff_ms = (int(time.time() // 86400) * 86400 - (SQLITE_SPAN_RETENTION_SEC + 86400)) * 1000
+        need_hist = (cutoff_ms is None) or (cutoff_ms < sq_cutoff_ms)
+        recent_all, recent_ts_all, latest_quota, meta = self.load(settings, need_hist=need_hist)
+
         # Resolve optional source filter ("" or "all" = all enabled sources combined)
         sources_meta: list[dict[str, Any]] = meta.get("sources_meta") or []
         enabled_src_ids = {s["id"] for s in sources_meta if s.get("enabled")}
         raw_src = source.strip()
         source_filter = raw_src if (raw_src and raw_src != "all" and raw_src in enabled_src_ids) else ""
 
-        # O(log N) binary-search window slicing on sorted ts_list
-        lo_idx = bisect.bisect_left(ts_list, cutoff_ms) if cutoff_ms is not None else 0
-        hi_idx = bisect.bisect_left(ts_list, end_ms_excl) if end_ms_excl is not None else len(records)
-        window_all = records[lo_idx:hi_idx]
-        is_full_slice = lo_idx == 0 and hi_idx == len(records)
-
-        data_memo = meta.get("memo_key")
+        hist_col = self._hist_col
+        excluded_hist: set[int] = meta.get("excluded_hist") or set()
         hist_clean = bool(meta.get("hist_clean"))
-        recent_enriched_all = meta.get("recent_enriched") if hist_clean else None
+        hist_summary: dict[str, Any] | None = meta.get("hist_summary")
+        data_memo = meta.get("memo_key")
+
+        # O(log N) binary-search window bounds on both hist_col and recent_all
+        r_lo_all = bisect.bisect_left(recent_ts_all, cutoff_ms) if cutoff_ms is not None else 0
+        r_hi_all = bisect.bisect_left(recent_ts_all, end_ms_excl) if end_ms_excl is not None else len(recent_all)
+        recent_win_all = recent_all[r_lo_all:r_hi_all]
+
+        if hist_col is not None and len(hist_col) > 0:
+            h_lo_all = bisect.bisect_left(hist_col.ts_ms, cutoff_ms) if cutoff_ms is not None else 0
+            h_hi_all = bisect.bisect_left(hist_col.ts_ms, end_ms_excl) if end_ms_excl is not None else len(hist_col)
+        else:
+            h_lo_all, h_hi_all = 0, 0
+
+        is_full_slice = (
+            cutoff_ms is None
+            and end_ms_excl is None
+        )
+
+        # Compute per-source request counts (all-time & current window) in O(log N) without scanning 900K rows!
         if len(enabled_src_ids) <= 1:
-            src_all_counts = {"primary": len(records)}
-            src_win_counts = {"primary": len(window_all)}
+            hist_cnt_all = (
+                (len(hist_col) - len(excluded_hist))
+                if hist_col is not None
+                else sum(self._hist_source_counts.values())
+            )
+            tot_all_cnt = hist_cnt_all + len(recent_all)
+            if h_hi_all > h_lo_all and hist_col is not None:
+                if not excluded_hist:
+                    h_win_cnt = h_hi_all - h_lo_all
+                else:
+                    h_win_cnt = sum(1 for i in range(h_lo_all, h_hi_all) if i not in excluded_hist)
+            else:
+                h_win_cnt = 0
+            src_all_counts = {"primary": tot_all_cnt}
+            src_win_counts = {"primary": h_win_cnt + len(recent_win_all)}
         else:
             if self._source_counts_key != data_memo:
-                if hist_clean and recent_enriched_all is not None:
-                    c_all = dict(self._hist_source_counts)
-                    for r in recent_enriched_all:
-                        rsid = r.get("source_id", "primary")
-                        c_all[rsid] = c_all.get(rsid, 0) + 1
-                else:
-                    c_all = {}
-                    for r in records:
-                        rsid = r.get("source_id", "primary")
-                        c_all[rsid] = c_all.get(rsid, 0) + 1
+                c_all = dict(self._hist_source_counts)
+                if excluded_hist and hist_col is not None:
+                    for ex_i in excluded_hist:
+                        ex_sid = hist_col.sources[hist_col.src_i[ex_i]]
+                        c_all[ex_sid] = max(0, c_all.get(ex_sid, 0) - 1)
+                for r in recent_all:
+                    rsid = r.get("source_id", "primary")
+                    c_all[rsid] = c_all.get(rsid, 0) + 1
                 self._source_counts_all = c_all
                 self._source_counts_key = data_memo
             src_all_counts = self._source_counts_all
@@ -5748,7 +7979,23 @@ class CodexUsageStore:
                 src_win_counts = src_all_counts
             else:
                 c_win: dict[str, int] = {}
-                for r in window_all:
+                if hist_col is not None and h_hi_all > h_lo_all:
+                    if hist_clean and self._hist_by_source_cache:
+                        for sid_k, s_ent in self._hist_by_source_cache.items():
+                            s_ts = s_ent["ts"]
+                            slo = bisect.bisect_left(s_ts, cutoff_ms) if cutoff_ms is not None else 0
+                            shi = bisect.bisect_left(s_ts, end_ms_excl) if end_ms_excl is not None else len(s_ts)
+                            if shi > slo:
+                                c_win[sid_k] = c_win.get(sid_k, 0) + (shi - slo)
+                    else:
+                        src_a = hist_col.src_i
+                        src_tbl = hist_col.sources
+                        for i in range(h_lo_all, h_hi_all):
+                            if excluded_hist and i in excluded_hist:
+                                continue
+                            sid_k = src_tbl[src_a[i]]
+                            c_win[sid_k] = c_win.get(sid_k, 0) + 1
+                for r in recent_win_all:
                     rsid = r.get("source_id", "primary")
                     c_win[rsid] = c_win.get(rsid, 0) + 1
                 src_win_counts = c_win
@@ -5763,155 +8010,244 @@ class CodexUsageStore:
         ]
         source_label_by_id = {s["id"]: (s["label"] or "").lower() for s in sources_meta}
 
+        def _combine_bounds(d1_min: str, d1_max: str, d2_min: str, d2_max: str) -> dict[str, str]:
+            mins = [d for d in (d1_min, d2_min) if d]
+            maxs = [d for d in (d1_max, d2_max) if d]
+            return {"min_day": min(mins) if mins else "", "max_day": max(maxs) if maxs else ""}
+
+        # Resolve active window (hist slice + recent slice + bounds) for combined or single source
         src_hist_entry: dict[str, Any] | None = None
-        src_recent_list: list[dict[str, Any]] | None = None
+        active_idx_arr: array | None = None
         if source_filter:
-            if hist_clean and recent_enriched_all is not None and self._hist_enriched:
+            if self._source_slice_key != data_memo:
+                self._source_slice_cache.clear()
+                self._source_slice_key = data_memo
+            cached_src_rec = self._source_slice_cache.get(source_filter)
+            if cached_src_rec is None:
+                src_recent_all = [r for r in recent_all if r.get("source_id", "primary") == source_filter]
+                src_recent_ts = [r["ts_ms"] for r in src_recent_all]
+                self._source_slice_cache[source_filter] = (src_recent_all, src_recent_ts)
+            else:
+                src_recent_all, src_recent_ts = cached_src_rec
+            r_lo = bisect.bisect_left(src_recent_ts, cutoff_ms) if cutoff_ms is not None else 0
+            r_hi = bisect.bisect_left(src_recent_ts, end_ms_excl) if end_ms_excl is not None else len(src_recent_all)
+            selected_recent = src_recent_all[r_lo:r_hi]
+
+            if hist_col is not None and len(hist_col) > 0:
                 src_hist_entry = self._hist_by_source_cache.get(source_filter)
                 if src_hist_entry is None:
-                    sh_recs = [r for r in self._hist_enriched if r.get("source_id", "primary") == source_filter]
-                    src_hist_entry = {
-                        "recs": sh_recs,
-                        "ts": [r["ts_ms"] for r in sh_recs],
-                        "agg": _build_agg_state(sh_recs, sort_ttfts=True) if sh_recs else None,
-                        "by_day": _build_day_counts(sh_recs) if sh_recs else None,
-                        "series": {},
-                    }
-                    self._hist_by_source_cache[source_filter] = src_hist_entry
-                src_recent_list = [r for r in recent_enriched_all if r.get("source_id", "primary") == source_filter]
-                if self._source_slice_key != data_memo:
-                    self._source_slice_cache.clear()
-                    self._source_slice_key = data_memo
-                cached_src = self._source_slice_cache.get(source_filter)
-                if cached_src is None:
-                    sh_recs = src_hist_entry["recs"]
+                    # Single-source repo or filtered source with 0 historical rows
+                    src_i_code = hist_col._src_map.get(source_filter)
+                    if src_i_code is not None and len(hist_col.sources) == 1:
+                        src_hist_entry = {
+                            "idx": None,
+                            "ts": hist_col.ts_ms,
+                            "agg": self._hist_agg,
+                            "by_day": self._hist_by_day or {},
+                            "series": self._hist_series_cache,
+                            "min_day": hist_col.days[hist_col.day_i[0]],
+                            "max_day": hist_col.days[hist_col.day_i[-1]],
+                        }
+                if src_hist_entry is not None:
+                    active_idx_arr = src_hist_entry["idx"]
                     sh_ts = src_hist_entry["ts"]
-                    if not src_recent_list:
-                        src_recs, src_ts = sh_recs, sh_ts
-                    elif not sh_recs:
-                        src_recs = src_recent_list
-                        src_ts = [r["ts_ms"] for r in src_recent_list]
-                    elif src_recent_list[0]["ts_ms"] > sh_ts[-1]:
-                        src_recs = sh_recs + src_recent_list
-                        src_ts = sh_ts + [r["ts_ms"] for r in src_recent_list]
-                    else:
-                        sp_i = bisect.bisect_left(sh_ts, src_recent_list[0]["ts_ms"])
-                        stail = sh_recs[sp_i:] + src_recent_list
-                        stail.sort(key=_SORT_TS_STEP)
-                        src_recs = sh_recs[:sp_i] + stail
-                        src_ts = sh_ts[:sp_i] + [r["ts_ms"] for r in stail]
-                    self._source_slice_cache[source_filter] = (src_recs, src_ts)
+                    h_lo = bisect.bisect_left(sh_ts, cutoff_ms) if cutoff_ms is not None else 0
+                    h_hi = bisect.bisect_left(sh_ts, end_ms_excl) if end_ms_excl is not None else len(sh_ts)
+                    h_min_d = src_hist_entry.get("min_day", "")
+                    h_max_d = src_hist_entry.get("max_day", "")
                 else:
-                    src_recs, src_ts = cached_src
+                    h_lo, h_hi = 0, 0
+                    h_min_d, h_max_d = "", ""
             else:
-                if self._source_slice_key != data_memo:
-                    self._source_slice_cache.clear()
-                    self._source_slice_key = data_memo
-                cached_src = self._source_slice_cache.get(source_filter)
-                if cached_src is None:
-                    src_recs = [r for r in records if r.get("source_id", "primary") == source_filter]
-                    src_ts = [r["ts_ms"] for r in src_recs]
-                    self._source_slice_cache[source_filter] = (src_recs, src_ts)
-                else:
-                    src_recs, src_ts = cached_src
-            s_lo = bisect.bisect_left(src_ts, cutoff_ms) if cutoff_ms is not None else 0
-            s_hi = bisect.bisect_left(src_ts, end_ms_excl) if end_ms_excl is not None else len(src_recs)
-            selected = src_recs[s_lo:s_hi]
-            rep_bounds_key = (s_lo, s_hi)
-            bounds = {
-                "min_day": src_recs[0]["day"] if src_recs else "",
-                "max_day": src_recs[-1]["day"] if src_recs else "",
-            }
-        else:
-            src_recs = records
-            src_ts = ts_list
-            selected = window_all
-            rep_bounds_key = (lo_idx, hi_idx)
-            bounds = {
-                "min_day": records[0]["day"] if records else "",
-                "max_day": records[-1]["day"] if records else "",
-            }
+                h_lo, h_hi = 0, 0
+                sb_sum = ((hist_summary or {}).get("bounds_by_source") or {}).get(source_filter) or {}
+                h_min_d = str(sb_sum.get("min_day") or "")
+                h_max_d = str(sb_sum.get("max_day") or "")
 
-        # Memoize (totals, models_out, series) & heatmap across pagination/filter/poll on identical data slice
-        rep_key = (data_memo, source_filter, eff_period, start_date, end_date, rep_bounds_key[0], rep_bounds_key[1])
+            bounds = _combine_bounds(
+                h_min_d,
+                h_max_d,
+                src_recent_all[0]["day"] if src_recent_all else "",
+                src_recent_all[-1]["day"] if src_recent_all else "",
+            )
+            rep_bounds_key = (h_lo, h_hi, r_lo, r_hi)
+            active_recent_all = src_recent_all
+        else:
+            selected_recent = recent_win_all
+            h_lo, h_hi = h_lo_all, h_hi_all
+            if hist_col is not None and len(hist_col) > 0:
+                h_min_d = hist_col.days[hist_col.day_i[0]]
+                h_max_d = hist_col.days[hist_col.day_i[-1]]
+            else:
+                h_min_d = str((hist_summary or {}).get("min_day") or "")
+                h_max_d = str((hist_summary or {}).get("max_day") or "")
+            bounds = _combine_bounds(
+                h_min_d,
+                h_max_d,
+                recent_all[0]["day"] if recent_all else "",
+                recent_all[-1]["day"] if recent_all else "",
+            )
+            rep_bounds_key = (h_lo, h_hi, r_lo_all, r_hi_all)
+            active_recent_all = recent_all
+
+        if hist_col is not None and h_hi > h_lo:
+            if not excluded_hist:
+                n_hist_sel = h_hi - h_lo
+            else:
+                n_hist_sel = sum(
+                    1
+                    for p in range(h_lo, h_hi)
+                    if (active_idx_arr[p] if active_idx_arr is not None else p) not in excluded_hist
+                )
+        else:
+            n_hist_sel = 0
+        n_sel = n_hist_sel + len(selected_recent)
+
+        # Memoize (totals, models_out, series) across pagination/filter/poll on identical data slice
+        rep_key = (data_memo, source_filter, eff_period, start_date, end_date, rep_bounds_key)
         cached_rep = self._report_cache.get(rep_key)
 
         if cached_rep is not None:
             totals, models_out, series = cached_rep
         else:
-            is_src_full = bool(source_filter and rep_bounds_key[0] == 0 and rep_bounds_key[1] == len(src_recs))
-            if not source_filter and is_full_slice and hist_clean and self._hist_agg is not None and recent_enriched_all is not None:
-                # Exact O(recent + log(hist)) merge for period="all": never re-iterates immutable history!
-                recent_agg = _build_agg_state(recent_enriched_all, sort_ttfts=True)
+            if n_hist_sel == 0:
+                # Pure recent window (1h / today / 7d / recent custom): zero historical touch!
+                if len(selected_recent) > SERIES_BUCKET_THRESHOLD:
+                    totals, models_out, series = _aggregate_and_bucket_series(selected_recent)
+                else:
+                    totals, models_out = _aggregate_records(selected_recent)
+                    series = _build_series(selected_recent, [m["model"] for m in models_out])
+            elif not source_filter and is_full_slice and hist_clean and self._hist_agg is not None and hist_col is not None:
+                # Exact O(recent + log(hist)) merge for combined period="all"!
+                recent_agg = _build_agg_state(selected_recent, sort_ttfts=True)
                 totals, models_out = _merge_finalize_agg(self._hist_agg, recent_agg)
                 model_order = [m["model"] for m in models_out]
-                if len(selected) > SERIES_BUCKET_THRESHOLD:
-                    span_ms = max(60_000.0, float(max(0, selected[-1]["ts_ms"] - selected[0]["ts_ms"])))
+                if n_sel > SERIES_BUCKET_THRESHOLD:
+                    first_t = hist_col.ts_ms[0]
+                    last_t = hist_col.ts_ms[-1]
+                    if selected_recent:
+                        if selected_recent[0]["ts_ms"] < first_t:
+                            first_t = selected_recent[0]["ts_ms"]
+                        if selected_recent[-1]["ts_ms"] > last_t:
+                            last_t = selected_recent[-1]["ts_ms"]
+                    span_ms = max(60_000.0, float(max(0, last_t - first_t)))
                     slot_ms = _choose_series_slot_ms(span_ms)
                     hist_ser_buckets = self._hist_series_cache.get(slot_ms)
                     if hist_ser_buckets is None:
                         hist_ser_buckets = {}
-                        _fold_series_buckets(self._hist_enriched, slot_ms, hist_ser_buckets)
+                        hist_col.fold_series_buckets_range(slot_ms, hist_ser_buckets)
                         if len(self._hist_series_cache) >= 4:
                             self._hist_series_cache.clear()
                         self._hist_series_cache[slot_ms] = hist_ser_buckets
                     merged_buckets = {k: v[:] for k, v in hist_ser_buckets.items()}
-                    _fold_series_buckets(recent_enriched_all, slot_ms, merged_buckets)
-                    series = _emit_bucketed_series(merged_buckets, model_order, len(selected))
+                    _fold_series_buckets(selected_recent, slot_ms, merged_buckets)
+                    series = _emit_bucketed_series(merged_buckets, model_order, n_sel)
                 else:
-                    series = _build_series(selected, model_order)
-            elif is_src_full and src_hist_entry is not None and src_hist_entry["agg"] is not None and src_recent_list is not None:
-                # Exact O(recent_for_src + log(hist_for_src)) merge for single-source period="all" (survives active turns!)
-                recent_agg = _build_agg_state(src_recent_list, sort_ttfts=True)
+                    _, _, series = hist_col.aggregate_and_series_window(h_lo, h_hi, selected_recent)
+            elif (
+                source_filter
+                and is_full_slice
+                and hist_clean
+                and src_hist_entry is not None
+                and src_hist_entry.get("agg") is not None
+                and hist_col is not None
+            ):
+                # Exact O(recent_for_src + log(hist_for_src)) merge for single-source period="all"!
+                recent_agg = _build_agg_state(selected_recent, sort_ttfts=True)
                 totals, models_out = _merge_finalize_agg(src_hist_entry["agg"], recent_agg)
                 model_order = [m["model"] for m in models_out]
-                if len(selected) > SERIES_BUCKET_THRESHOLD:
-                    span_ms = max(60_000.0, float(max(0, selected[-1]["ts_ms"] - selected[0]["ts_ms"])))
+                if n_sel > SERIES_BUCKET_THRESHOLD:
+                    sh_ts = src_hist_entry["ts"]
+                    first_t = sh_ts[0]
+                    last_t = sh_ts[-1]
+                    if selected_recent:
+                        if selected_recent[0]["ts_ms"] < first_t:
+                            first_t = selected_recent[0]["ts_ms"]
+                        if selected_recent[-1]["ts_ms"] > last_t:
+                            last_t = selected_recent[-1]["ts_ms"]
+                    span_ms = max(60_000.0, float(max(0, last_t - first_t)))
                     slot_ms = _choose_series_slot_ms(span_ms)
                     s_ser_cache: dict[int, dict[tuple[int, str], list[Any]]] = src_hist_entry["series"]
                     hist_ser_buckets = s_ser_cache.get(slot_ms)
                     if hist_ser_buckets is None:
                         hist_ser_buckets = {}
-                        _fold_series_buckets(src_hist_entry["recs"], slot_ms, hist_ser_buckets)
+                        hist_col.fold_series_buckets_range(slot_ms, hist_ser_buckets, idx_arr=active_idx_arr)
                         if len(s_ser_cache) >= 4:
                             s_ser_cache.clear()
                         s_ser_cache[slot_ms] = hist_ser_buckets
                     merged_buckets = {k: v[:] for k, v in hist_ser_buckets.items()}
-                    _fold_series_buckets(src_recent_list, slot_ms, merged_buckets)
-                    series = _emit_bucketed_series(merged_buckets, model_order, len(selected))
+                    _fold_series_buckets(selected_recent, slot_ms, merged_buckets)
+                    series = _emit_bucketed_series(merged_buckets, model_order, n_sel)
                 else:
-                    series = _build_series(selected, model_order)
-            elif len(selected) > SERIES_BUCKET_THRESHOLD:
-                totals, models_out, series = _aggregate_and_bucket_series(selected)
+                    _, _, series = hist_col.aggregate_and_series_window(h_lo, h_hi, selected_recent, idx_arr=active_idx_arr)
             else:
-                totals, models_out = _aggregate_records(selected)
-                model_order = [m["model"] for m in models_out]
-                series = _build_series(selected, model_order)
+                assert hist_col is not None
+                totals, models_out, series = hist_col.aggregate_and_series_window(
+                    h_lo,
+                    h_hi,
+                    selected_recent,
+                    idx_arr=active_idx_arr,
+                    excluded=excluded_hist if not hist_clean else None,
+                )
             if len(self._report_cache) >= 12:
                 self._report_cache.clear()
             self._report_cache[rep_key] = (totals, models_out, series)
 
+        # Build 32-week heatmap from pre-aggregated hist_by_day (or hist_summary) + active_recent_all!
         hm_key = (data_memo, today_str, source_filter)
         heatmap = self._heatmap_cache.get(hm_key)
         if heatmap is None:
-            if not source_filter and hist_clean and self._hist_by_day is not None and recent_enriched_all is not None:
-                heatmap = _build_heatmap_merged(self._hist_by_day, recent_enriched_all, now_local)
-            elif source_filter and src_hist_entry is not None and src_hist_entry["by_day"] is not None and src_recent_list is not None:
-                heatmap = _build_heatmap_merged(src_hist_entry["by_day"], src_recent_list, now_local)
+            if not source_filter:
+                h_bd = self._hist_by_day if self._hist_by_day is not None else ((hist_summary or {}).get("by_day") or {})
+            elif src_hist_entry is not None and src_hist_entry.get("by_day") is not None:
+                h_bd = src_hist_entry["by_day"]
             else:
-                heatmap = _build_heatmap(src_recs, now_local, ts_list=src_ts)
+                h_bd = ((hist_summary or {}).get("by_day_by_source") or {}).get(source_filter) or {}
+
+            if not hist_clean and excluded_hist and hist_col is not None:
+                # Subtract the rare overlapping historical rows from day counts without rescanning 900K rows!
+                adj_bd = {d: [v[0], v[1], v[2]] for d, v in h_bd.items()}
+                src_i_filter = hist_col._src_map.get(source_filter) if source_filter else None
+                for ex_i in excluded_hist:
+                    if src_i_filter is not None and hist_col.src_i[ex_i] != src_i_filter:
+                        continue
+                    d_ex = hist_col.days[hist_col.day_i[ex_i]]
+                    cell = adj_bd.get(d_ex)
+                    if cell is not None:
+                        cell[0] = max(0, cell[0] - 1)
+                        cell[1] = max(0, cell[1] - (hist_col.inp[ex_i] + hist_col.cw[ex_i] + hist_col.out[ex_i]))
+                        c_ex = hist_col.cost[ex_i]
+                        if not math.isnan(c_ex):
+                            cell[2] = max(0.0, cell[2] - c_ex)
+                h_bd = adj_bd
+            heatmap = _build_heatmap_merged(h_bd, active_recent_all, now_local)
             if len(self._heatmap_cache) >= 8:
                 self._heatmap_cache.clear()
             self._heatmap_cache[hm_key] = heatmap
 
-        # Filter/paginate requests table (newest first) in O(limit) when unfiltered or model-only filtered!
+        # Filter & paginate requests table (newest first) directly over columnar arrays + recent_slice!
         safe_limit = max(1, min(2000, _safe_int(limit, 250)))
         safe_offset = max(0, _safe_int(offset, 0))
         m_filter = model.strip().lower()
         q_filter = q.strip().lower()
-        n_sel = len(selected)
-        if m_filter and not q_filter:
-            # Exact total matched_cnt is already known in O(1) from models_out -> stop scan immediately once page fills!
+        tz_cur = _current_tz_sig()
+
+        if hist_col is not None and n_hist_sel > 0:
+            matched_cnt, page_slice = hist_col.paginate_window(
+                h_lo,
+                h_hi,
+                selected_recent,
+                idx_arr=active_idx_arr,
+                excluded=excluded_hist if not hist_clean else None,
+                m_filter=m_filter,
+                q_filter=q_filter,
+                source_label_by_id=source_label_by_id,
+                safe_offset=safe_offset,
+                safe_limit=safe_limit,
+                models_out=models_out,
+                tz_sig=tz_cur,
+            )
+        elif m_filter and not q_filter:
             matched_cnt = 0
             for mo in models_out:
                 if mo["model"].lower() == m_filter:
@@ -5920,7 +8256,7 @@ class CodexUsageStore:
             page_slice = []
             if matched_cnt > safe_offset:
                 seen_m = 0
-                for r in reversed(selected):
+                for r in reversed(selected_recent):
                     if r["model"].lower() != m_filter:
                         continue
                     if seen_m >= safe_offset:
@@ -5933,76 +8269,47 @@ class CodexUsageStore:
             page_slice = []
             slice_end = safe_offset + safe_limit
             multi_token = " " in q_filter
-            matched_sources = {
-                sid for sid, slbl in source_label_by_id.items()
-                if slbl and q_filter in slbl
-            }
+            matched_sources = {sid for sid, slbl in source_label_by_id.items() if slbl and q_filter in slbl}
             matched_models = {mo["model"] for mo in models_out if q_filter in mo["model"].lower()}
-            meta_hit: dict[tuple[str, str, str, str, str, str, str, str], bool] = {}
-            meta_get = meta_hit.get
-            sid_hit: dict[str, bool] = {}
-            sid_get = sid_hit.get
-
-            for r in reversed(selected):
+            for r in reversed(selected_recent):
                 rm = r["model"]
                 if m_filter and rm.lower() != m_filter:
                     continue
                 rsid = r.get("source_id", "primary")
                 is_match = (rm in matched_models) or (rsid in matched_sources)
                 if not is_match:
-                    mk = (
-                        rm,
-                        r["raw_model"],
-                        r["effort"],
-                        r["service_tier"],
-                        r["timing_source"],
-                        r["first_item_type"],
-                        r["call_kind"],
-                        rsid,
-                    )
-                    mh = meta_get(mk)
-                    if mh is None:
-                        if not multi_token:
-                            mh = (
-                                q_filter in mk[1].lower()
-                                or q_filter in mk[2].lower()
-                                or q_filter in mk[3].lower()
-                                or q_filter in mk[4].lower()
-                                or q_filter in mk[5].lower()
-                                or q_filter in mk[6].lower()
-                            )
-                        else:
-                            rs_lbl = source_label_by_id.get(rsid, "")
-                            mh = q_filter in (
-                                f"{mk[0]} {mk[1]} {mk[2]} {mk[3]} {mk[4]} {mk[5]} {mk[6]} {rs_lbl}"
-                            ).lower()
-                        meta_hit[mk] = mh
-                    if mh:
-                        is_match = True
+                    if not multi_token:
+                        is_match = (
+                            q_filter in r["raw_model"].lower()
+                            or q_filter in r["effort"].lower()
+                            or q_filter in r["service_tier"].lower()
+                            or q_filter in r["timing_source"].lower()
+                            or q_filter in r["first_item_type"].lower()
+                            or q_filter in r["call_kind"].lower()
+                            or q_filter in r["session_id"].lower()
+                        )
                     else:
-                        sid_v = r["session_id"]
-                        sh = sid_get(sid_v)
-                        if sh is None:
-                            sh = q_filter in sid_v.lower()
-                            sid_hit[sid_v] = sh
-                        is_match = sh
+                        rs_lbl = source_label_by_id.get(rsid, "")
+                        is_match = (
+                            q_filter
+                            in f"{rm} {r['raw_model']} {r['effort']} {r['service_tier']} {r['timing_source']} {r['first_item_type']} {r['call_kind']} {rs_lbl}".lower()
+                            or q_filter in r["session_id"].lower()
+                        )
                 if not is_match:
                     continue
                 if safe_offset <= matched_cnt < slice_end:
                     page_slice.append(r)
                 matched_cnt += 1
         else:
-            matched_cnt = n_sel
-            if safe_offset >= n_sel:
+            matched_cnt = len(selected_recent)
+            if safe_offset >= matched_cnt:
                 page_slice = []
             else:
-                hi_r = n_sel - safe_offset
+                hi_r = matched_cnt - safe_offset
                 lo_r = max(0, hi_r - safe_limit)
-                page_slice = selected[lo_r:hi_r][::-1]
+                page_slice = selected_recent[lo_r:hi_r][::-1]
 
-        # Hydrate display-only fields strictly on the returned page slice (at most 20-250 rows!)
         if page_slice:
-            tz_cur = _current_tz_sig()
             page_slice = [_materialize_display_record(r, tz_cur) for r in page_slice]
 
         eff_quota_raw = latest_quota
@@ -6120,7 +8427,7 @@ class _AggBucket:
         "sqlite_ttft_count", "rollout_ttft_count", "sessions", "days",
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, compact_ttft: bool = False) -> None:
         self.requests = 0
         self.tokens = 0
         self.input_total = 0
@@ -6133,7 +8440,7 @@ class _AggBucket:
         self.cost = 0.0
         self.cost_known = 0
         self.cost_unknown = 0
-        self.ttft_vals: list[int] = []
+        self.ttft_vals: Any = array("I") if compact_ttft else []
         self.ttft_sum = 0
         self.tt_ans_sum = 0
         self.tt_ans_cnt = 0
@@ -7412,6 +9719,8 @@ def run_worker() -> None:
                     out = {"id": req_id, "ok": True, "data": data}
                 elif cmd == "get_settings":
                     out = {"id": req_id, "ok": True, "data": load_ui_settings()}
+                elif cmd == "zst_status":
+                    out = {"id": req_id, "ok": True, "data": {"indexing": store.is_bg_indexing()}}
                 elif cmd == "save_settings":
                     raw_patch = req.get("settings")
                     if raw_patch is not None and not isinstance(raw_patch, dict):

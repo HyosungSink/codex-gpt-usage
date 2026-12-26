@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.5.0] - 2026-12-26
+
+### Performance & Memory
+- **彻底解决超大规模多设备历史记录常驻内存过高问题（`2.26 GB` → 活跃 `~206–241 MB`（默认 7 天）/ 实时堆 `~198 MB`（全量 89.5 万条），空闲 `0 MB`）**：
+  - **预分配紧凑列式历史存储引擎 `HistColumnStore`（[`scripts/codex_usage.py`](scripts/codex_usage.py)）**：彻底取消将 90 万+ 条历史记录全部常驻为 33 键 Python 字典与 23 元素原始元组的做法，改用按 `manifest.json` 预估容量一次性预分配的标准库 `array.array` 连续 C 数值列 + 9 张低基数字符串驻留字典 + 扁平字节缓冲区 `rid_buf` + 排序 `uint64` 哈希去重索引，排序阶段采用 16K 分块零扩容重排（macOS `Malloc Large` 区域从 `495` 降至 `~73`）；支持零物化单遍列式聚合分桶、双指针倒序归并分页（仅对当前页 `≤250` 条按需构造字典）与紧凑 `array('I')` TTFT 分位数组；
+  - **分片流式加载 + 轻量清单 `manifest.json` + 历史原始行自动驱逐（`ZstRolloutCache`）**：新增零路径隐私的 `manifest.json` 索引，历史分片按单月/半月 1 MiB 固定块解压并逐文件弹出解析入列、即时释放中间对象（不留双副本，仅保留近 15 天热文件原始行），并在同月新文件落盘时自动从磁盘回读已驱逐的同月兄弟条目防止数据丢失；仅对真实数据损坏异常执行分片自愈删除，杜绝误删健康分片；
+  - **默认近 7 天 / 今天惰性摘要快路径（`hist-summary-v3.json`）**：默认进入 `7d` / `today` / `1h` 视图时直接复用 ~18 KB 摘要文件补齐 32 周热力图与各源总请求数，完全不加载 89.5 万条历史分片——实盘冷启动从 **~19.1s / 2,262 MB** 骤降至 **~0.58s / ~206–241 MB（约 9–11× 省内存、最高 32× 提速）**；点击「全部」时再按需流式载入列存，Python 实时堆仅 **~198 MB**（`MALLOC ZONE ALLOCATED 177 MB`），macOS `phys_footprint` 降至 **~713–755 MB**（含可自动回收的 `xzone` 空池，较原 2.26 GB 直降约 1.5 GB）；
+  - **空闲自动休眠至 `0 MB` + 后台索引防打断保护（[`service.mjs`](service.mjs) / [`scripts/codex_usage.py`](scripts/codex_usage.py)）**：无请求满 3 分钟（可通过 `CODEX_WORKER_IDLE_MS` 调整，`0` 关闭）自动向 Python Worker 发送优雅 EOF 休眠，操作系统 100% 回收全部内存页；休眠前通过轻量 `zst_status` 探测确保绝不打断进行中的后台 `.zst` 索引任务，下次打开插件页面时毫秒级无感自动唤醒；`/api/health` 新增 `worker_alive` 状态字段。
+
 ## [1.4.2] - 2026-12-24
 
 ### Fixed

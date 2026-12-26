@@ -16,6 +16,15 @@ const MAX_WORKER_LINE_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_CHARS = 2048;
 const BODY_READ_TIMEOUT_MS = 5000;
 
+function parseIdleMs(raw, defaultMs) {
+  if (raw === undefined || raw === null || raw === "") return defaultMs;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return defaultMs;
+  if (n === 0) return 0;
+  return Math.max(100, Math.floor(n));
+}
+const WORKER_IDLE_MS = parseIdleMs(process.env.CODEX_WORKER_IDLE_MS, 3 * 60 * 1000);
+
 const VALID_IPV6_HOST_RE = /^\[([0-9a-f:.]+)\](?::([1-9]\d{0,4}))?$/i;
 const VALID_NAME_HOST_RE = /^([a-z0-9.-]+)(?::([1-9]\d{0,4}))?$/i;
 const VALID_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
@@ -216,6 +225,9 @@ function safeTailChars(str, maxLen) {
 // --- Persistent async Python worker (Node & Bun compatible) ---
 let workerProc = null;
 let workerSeq = 0;
+let workerIdleTimer = null;
+let lastZstIndexing = false;
+let idleCheckRunning = false;
 let shuttingDown = false;
 let cacheEpoch = 0;
 let settingsWritesInFlight = 0;
@@ -318,10 +330,61 @@ function rejectPendingFor(targetProc, err) {
   }
 }
 
+function clearWorkerIdleTimer() {
+  if (workerIdleTimer) {
+    clearTimeout(workerIdleTimer);
+    workerIdleTimer = null;
+  }
+}
+
+function scheduleWorkerIdleCheck(delayMs = WORKER_IDLE_MS) {
+  clearWorkerIdleTimer();
+  if (shuttingDown || WORKER_IDLE_MS <= 0 || !isWorkerAlive(workerProc)) return;
+  const waitMs = Math.max(100, Math.floor(delayMs));
+  workerIdleTimer = setTimeout(() => {
+    void onWorkerIdleTimeout();
+  }, waitMs);
+  if (typeof workerIdleTimer.unref === "function") workerIdleTimer.unref();
+}
+
+async function onWorkerIdleTimeout() {
+  workerIdleTimer = null;
+  if (shuttingDown || idleCheckRunning || WORKER_IDLE_MS <= 0 || !isWorkerAlive(workerProc)) return;
+  if (pending.size > 0 || inflight.size > 0 || settingsWritesInFlight > 0) {
+    scheduleWorkerIdleCheck(WORKER_IDLE_MS);
+    return;
+  }
+  const targetProc = workerProc;
+  if (lastZstIndexing) {
+    idleCheckRunning = true;
+    try {
+      const st = await sendWorkerRequest({ cmd: "zst_status" }, 5000, { touchIdle: false });
+      lastZstIndexing = Boolean(st?.indexing);
+    } catch {
+      lastZstIndexing = false;
+    } finally {
+      idleCheckRunning = false;
+    }
+    if (shuttingDown || workerProc !== targetProc || !isWorkerAlive(targetProc)) return;
+    if (pending.size > 0 || inflight.size > 0 || settingsWritesInFlight > 0) {
+      scheduleWorkerIdleCheck(WORKER_IDLE_MS);
+      return;
+    }
+    if (lastZstIndexing) {
+      scheduleWorkerIdleCheck(Math.min(Math.max(WORKER_IDLE_MS, 2000), 30_000));
+      return;
+    }
+  }
+  microCache.clear();
+  stopWorker(targetProc, { reason: "idle worker sleep" });
+}
+
 function stopWorker(targetProc = workerProc, { reason = "", immediate = false, fast = false, isFatalSpawnError = false } = {}) {
   if (!targetProc) return;
   try { targetProc._clearStdinFallback?.(); } catch {}
   if (workerProc === targetProc) {
+    clearWorkerIdleTimer();
+    lastZstIndexing = false;
     workerProc = null;
   }
   terminateProc(targetProc, { immediate, fast });
@@ -504,7 +567,11 @@ function ensureWorker() {
       }
       if (validTail) handleStdoutFrame(tailOut);
     }
-    if (workerProc === proc) workerProc = null;
+    if (workerProc === proc) {
+      clearWorkerIdleTimer();
+      lastZstIndexing = false;
+      workerProc = null;
+    }
     const statusDesc = signal ? `signal ${signal}` : `code ${code}`;
     const trimmedStderr = stderrBuf.trim();
     const errMsg = trimmedStderr
@@ -516,27 +583,36 @@ function ensureWorker() {
   return proc;
 }
 
-function sendWorkerRequest(payload, timeoutMs = 60000) {
+function sendWorkerRequest(payload, timeoutMs = 60000, { touchIdle = true } = {}) {
   return new Promise((resolve, reject) => {
     let proc;
     try { proc = ensureWorker(); } catch (err) { reject(err); return; }
+    if (touchIdle) clearWorkerIdleTimer();
     const id = ++workerSeq;
+    const settleResolve = (val) => {
+      if (touchIdle && pending.size === 0) scheduleWorkerIdleCheck();
+      resolve(val);
+    };
+    const settleReject = (err) => {
+      if (touchIdle && pending.size === 0) scheduleWorkerIdleCheck();
+      reject(err);
+    };
     const timer = setTimeout(() => {
       pending.delete(id);
       const err = new Error("codex telemetry query timed out");
       err.workerProc = proc;
       err.timedOut = true;
-      reject(err);
+      settleReject(err);
     }, timeoutMs);
     if (typeof timer.unref === "function") timer.unref();
-    pending.set(id, { resolve, reject, timer, proc });
+    pending.set(id, { resolve: settleResolve, reject: settleReject, timer, proc });
     try {
       proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
     } catch (err) {
       pending.delete(id);
       clearTimeout(timer);
       err.workerProc = proc;
-      reject(err);
+      settleReject(err);
     }
   });
 }
@@ -616,6 +692,7 @@ async function queryReport({ period = "default", start = "", end = "", model = "
     },
     { retryOnTimeout: false }
   ).then((data) => {
+    lastZstIndexing = Boolean(data?.zst?.indexing && Number(data?.zst?.pending_files || 0) > 0);
     if (cacheEpoch === reqEpoch && settingsWritesInFlight === 0) {
       setMicroCache(key, data);
     }
@@ -1182,7 +1259,7 @@ export async function startServer({ port = 3499 } = {}) {
       }
 
       if (url.pathname === "/api/health") {
-        sendJson(res, 200, { service: "codex-gpt-usage", ok: true }, reqOrigin, headOnly);
+        sendJson(res, 200, { service: "codex-gpt-usage", ok: true, worker_alive: isWorkerAlive(workerProc) }, reqOrigin, headOnly);
         return;
       }
       if (url.pathname === "/" || url.pathname === "/index.html") {
@@ -1237,6 +1314,8 @@ export async function startServer({ port = 3499 } = {}) {
     process.removeListener("exit", onProcessExit);
     if (myGen !== activeServerGen) return;
     shuttingDown = true;
+    clearWorkerIdleTimer();
+    lastZstIndexing = false;
     stopWorker(workerProc, { immediate });
     invalidateQueryCache();
   };
