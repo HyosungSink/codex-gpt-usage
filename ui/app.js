@@ -7,6 +7,7 @@
       navLabel: "主导航",
       tabOverview: "概览",
       tabRequests: "请求明细",
+      tabReconcile: "额度对账",
       tabSettings: "设置",
       modeExact: "WAL 安全精确",
       modePlain: "纯文本零 SQLite",
@@ -302,12 +303,110 @@
         }
         return `只读解析 ${srcPrefix}${Number(files) || 0} 个 Codex 会话文件${zstPart} · ${modeText} · 零对话内容存储 · 费用为本地参考估算`;
       },
+      reconcile: {
+        title: "额度对账",
+        badgeReadonly: "纯只读历史轨迹 · 零修改 .codex",
+        badgeIndexing: (done, tot) => `后台索引历史额度 ${done}/${tot}`,
+        loading: "正在只读回溯本地 Codex 额度变化记录…",
+        poolAria: "选择配额池与订阅档位",
+        winAria: "选择额度窗口或账本",
+        winLabel: (w) => w === "weekly" ? "周窗口" : w === "5h" ? "5h 窗口" : w === "credits" ? "Credits 扣费" : w,
+        subTabChart: "趋势曲线",
+        subTabTable: "扣费区间明细",
+        subnavNote: "拖动底部滑块可像拉窗帘一样精确缩放任意区间并实时重算",
+        kpiImpliedFull: (w) => w === "weekly" ? "反推等价周额度" : w === "5h" ? "反推等价 5h 额度" : "反推等价满额",
+        kpiImpliedSub: (med, p25, p75) => {
+          const parts = [];
+          if (med) parts.push(`中位数 ${med}`);
+          if (p25 && p75) parts.push(`P25–P75 ${p25}–${p75}`);
+          return parts.length ? parts.join(" · ") : "样本持续累积中";
+        },
+        kpiPerPct: "每 1% 等价 API 费用",
+        kpiPerPctSub: (tok, fastPct) => {
+          const parts = [];
+          if (tok) parts.push(`约 ${tok} Token/1%`);
+          if (fastPct > 0) parts.push(`Fast 费用占 ${fastPct}%`);
+          return parts.join(" · ") || "按标准挂牌价折算";
+        },
+        kpiDrop: "已追踪额度消耗",
+        kpiDropSub: (wins, resets, unacc) => {
+          const base = `${wins} 个窗口${resets > 0 ? ` · ${resets} 次重置` : ""}`;
+          return unacc > 0 ? `${base} · 含 ${unacc}% 未归因` : `${base} · 全部已归因`;
+        },
+        kpiUsage: "对账匹配用量",
+        kpiUsageSub: (reqs, toks) => `${reqs} 次请求 · ${toks} Token`,
+        kpiCredRate: "实测 Credits 单价",
+        kpiCredRateSub: (med) => med ? `中位数 ${med} / Credit（参考 $0.04）` : "按匹配请求费用反推",
+        kpiCredSpent: "区间 Credits 消耗",
+        kpiCredSpentSub: (cnt) => `${cnt} 次余额扣费记录`,
+        kpiCredBal: "最新 Credits 余额",
+        kpiCredBalSub: (usd) => usd ? `按实测单价估值约 ${usd}` : "本地会话快照余额",
+        chartTitleQuota: (w) => w === "weekly" ? "剩余周额度 (%) 与反推等价周额度趋势" : w === "5h" ? "剩余 5h 额度 (%) 与反推等价 5h 额度趋势" : "剩余额度 (%) 与反推总额度趋势",
+        chartTitleCredits: "Credits 余额与实测单价 ($/Credit) 趋势",
+        legOfficial: "官方剩余额度 %",
+        legEstRem: "费用折算剩余 %",
+        legImplied: (w) => w === "weekly" ? "累计反推周额度" : w === "5h" ? "累计反推 5h 额度" : "累计反推满额",
+        legSeg: "单段反推",
+        legUnacc: "未归因扣费",
+        legCredBal: "Credits 余额",
+        legCredRate: "累计实测 $/Credit",
+        zoomSelected: (s, e) => `已选 ${s} ~ ${e}`,
+        zoomReset: "重置范围",
+        brushHint: "左右拖动窗帘把手或中间选区以精确缩放时间区间（双击重置）",
+        panelTopQuota: "剩余额度 (%)",
+        panelBotQuota: (w) => w === "weekly" ? "反推等价周额度 ($)" : w === "5h" ? "反推等价 5h 额度 ($)" : "反推总额度 ($)",
+        panelTopCred: "Credits 余额",
+        panelBotCred: "实测单价 ($/Credit)",
+        resetLabel: "重置",
+        topupLabel: "充值",
+        refAvg: (v) => `均值 ${v}`,
+        refMed: (v) => `中位 ${v}`,
+        tableTitle: "扣费区间与窗口重置明细",
+        tableTitleCred: "Credits 扣费与充值明细",
+        tableMeta: (snaps, eps) => `基于 ${snaps} 条去重快照 · ${eps} 个区间`,
+        colTime: "时间区间",
+        colDelta: "额度变化",
+        colUsage: "匹配用量",
+        colCost: "等价 API 费用",
+        colImplied: "每 1% / 等价满额",
+        colStatus: "状态",
+        colCredDelta: "余额变化",
+        colCredUpc: "单次反推 ($/Credit)",
+        statusMatched: "已对账",
+        statusPartial: "部分定额",
+        statusUnacc: "未归因",
+        statusMinorUnacc: "微量变动",
+        statusReset: "窗口重置",
+        statusTopup: "余额充值",
+        resetDesc: (a, b) => `${a}% → ${b}% 窗口重置`,
+        detailModels: "模型构成",
+        detailSources: "来源设备",
+        detailSteps: (n) => `折叠了 ${n} 个 1% 步进明细`,
+        detailSubTime: "步进时间",
+        detailSubDelta: "额度变化",
+        detailSubUsage: "请求 / Token",
+        detailSubCost: "参考费用",
+        tipRem: "官方剩余额度",
+        tipWinCost: "本窗口累计费用",
+        tipWinDrop: "本窗口累计扣费",
+        tipImplied: (w) => w === "weekly" ? "窗口累计反推周额度" : w === "5h" ? "窗口累计反推 5h 额度" : "窗口累计反推满额",
+        tipStep: "本步新增",
+        tipFast: "Fast 费用占比",
+        tipBal: "Credits 余额",
+        tipCredDelta: "本次扣减",
+        tipCredUpc: "累计实测单价",
+        emptyTitle: "当前时间范围内暂无额度变化记录",
+        emptyDesc: "Codex 会话中暂未发现带有 rate_limits 的请求，或可切换至「近 30 天 / 全部」查看历史轨迹。",
+        emptyNoDropTitle: "已采集到基线快照，当前区间无扣费跳变",
+        emptyNoDropDesc: "该配额池在当前所选时段内剩余百分比保持不变；可切换至「近 30 天」或「全部」查看历史消耗窗口。",
+      },
     },
     en: {
       title: "Codex GPT Telemetry",
       navLabel: "Main navigation",
       tabOverview: "Overview",
       tabRequests: "Requests",
+      tabReconcile: "Quota Reconcile",
       tabSettings: "Settings",
       modeExact: "WAL-Safe Exact",
       modePlain: "Plaintext Only",
@@ -603,12 +702,110 @@
         }
         return `Read-only from ${srcPrefix}${Number(files) || 0} Codex sessions${zstPart} · ${modeText} · Zero prompt content stored · Cost is estimated`;
       },
+      reconcile: {
+        title: "Quota Reconcile",
+        badgeReadonly: "Read-Only History · Zero Writes to .codex",
+        badgeIndexing: (done, tot) => `Indexing quota history ${done}/${tot}`,
+        loading: "Scanning local Codex quota history (read-only)…",
+        poolAria: "Select quota pool and subscription plan",
+        winAria: "Select quota window or ledger",
+        winLabel: (w) => w === "weekly" ? "Weekly" : w === "5h" ? "5h Window" : w === "credits" ? "Credits" : w,
+        subTabChart: "Trend Curves",
+        subTabTable: "Intervals",
+        subnavNote: "Drag the bottom curtain handles to zoom any range and recompute live",
+        kpiImpliedFull: (w) => w === "weekly" ? "Implied Weekly Quota" : w === "5h" ? "Implied 5h Quota" : "Implied Full Quota",
+        kpiImpliedSub: (med, p25, p75) => {
+          const parts = [];
+          if (med) parts.push(`Med ${med}`);
+          if (p25 && p75) parts.push(`IQR ${p25}–${p75}`);
+          return parts.length ? parts.join(" · ") : "Collecting settled samples";
+        },
+        kpiPerPct: "Equiv. API Cost / 1%",
+        kpiPerPctSub: (tok, fastPct) => {
+          const parts = [];
+          if (tok) parts.push(`~${tok} tok/1%`);
+          if (fastPct > 0) parts.push(`Fast ${fastPct}%`);
+          return parts.join(" · ") || "Standard API list pricing";
+        },
+        kpiDrop: "Tracked Quota Used",
+        kpiDropSub: (wins, resets, unacc) => {
+          const base = `${wins} win${wins === 1 ? "" : "s"}${resets > 0 ? ` · ${resets} reset${resets === 1 ? "" : "s"}` : ""}`;
+          return unacc > 0 ? `${base} · ${unacc}% unaccounted` : `${base} · all attributed`;
+        },
+        kpiUsage: "Matched Usage",
+        kpiUsageSub: (reqs, toks) => `${reqs} reqs · ${toks} tok`,
+        kpiCredRate: "Observed $/Credit",
+        kpiCredRateSub: (med) => med ? `Median ${med}/credit (ref $0.04)` : "Derived from matched API cost",
+        kpiCredSpent: "Credits Spent",
+        kpiCredSpentSub: (cnt) => `${cnt} deduction events`,
+        kpiCredBal: "Latest Credits Balance",
+        kpiCredBalSub: (usd) => usd ? `Est. value ~${usd}` : "From latest local snapshot",
+        chartTitleQuota: (w) => w === "weekly" ? "Remaining Weekly Quota (%) & Implied Full Weekly Quota" : w === "5h" ? "Remaining 5h Quota (%) & Implied Full 5h Quota" : "Remaining Quota (%) & Implied Full Quota",
+        chartTitleCredits: "Credits Balance & Implied $/Credit Trend",
+        legOfficial: "Official Remaining %",
+        legEstRem: "Cost-Implied Remaining %",
+        legImplied: (w) => w === "weekly" ? "Cum. Implied Weekly" : w === "5h" ? "Cum. Implied 5h" : "Cum. Implied Full",
+        legSeg: "Segment Implied",
+        legUnacc: "Unaccounted Drop",
+        legCredBal: "Credits Balance",
+        legCredRate: "Cum. $/Credit",
+        zoomSelected: (s, e) => `Range ${s} ~ ${e}`,
+        zoomReset: "Reset zoom",
+        brushHint: "Drag curtain handles or selection band to zoom (double-click to reset)",
+        panelTopQuota: "Remaining (%)",
+        panelBotQuota: (w) => w === "weekly" ? "Implied Weekly ($)" : w === "5h" ? "Implied 5h ($)" : "Implied Full ($)",
+        panelTopCred: "Credits Balance",
+        panelBotCred: "Implied $/Credit",
+        resetLabel: "Reset",
+        topupLabel: "Top-up",
+        refAvg: (v) => `Avg ${v}`,
+        refMed: (v) => `Med ${v}`,
+        tableTitle: "Quota Deduction Intervals & Resets",
+        tableTitleCred: "Credits Deductions & Top-ups",
+        tableMeta: (snaps, eps) => `${snaps} deduplicated snapshots · ${eps} intervals`,
+        colTime: "Time Span",
+        colDelta: "Quota Change",
+        colUsage: "Matched Usage",
+        colCost: "Equiv. API Cost",
+        colImplied: "Per 1% / Full",
+        colStatus: "Status",
+        colCredDelta: "Balance Change",
+        colCredUpc: "Implied $/Credit",
+        statusMatched: "Matched",
+        statusPartial: "Partial",
+        statusUnacc: "Unaccounted",
+        statusMinorUnacc: "Minor",
+        statusReset: "Reset",
+        statusTopup: "Top-up",
+        resetDesc: (a, b) => `Window reset ${a}% → ${b}%`,
+        detailModels: "By Model",
+        detailSources: "By Source",
+        detailSteps: (n) => `Folded ${n} 1% step transitions`,
+        detailSubTime: "Step Time",
+        detailSubDelta: "Change",
+        detailSubUsage: "Reqs / Tokens",
+        detailSubCost: "API Cost",
+        tipRem: "Official Remaining",
+        tipWinCost: "Window Cum. Cost",
+        tipWinDrop: "Window Cum. Used",
+        tipImplied: (w) => w === "weekly" ? "Window Implied Weekly" : w === "5h" ? "Window Implied 5h" : "Window Implied Full",
+        tipStep: "Step Delta",
+        tipFast: "Fast Cost Share",
+        tipBal: "Credits Balance",
+        tipCredDelta: "Credits Deducted",
+        tipCredUpc: "Cum. $/Credit",
+        emptyTitle: "No quota history in this range",
+        emptyDesc: "No Codex rollout events with rate_limits were found in this range. Try switching to 30d or All.",
+        emptyNoDropTitle: "Baseline captured — no quota drops in this range",
+        emptyNoDropDesc: "Remaining percentage stayed flat during this period. Switch to 30d or All to inspect earlier windows.",
+      },
     },
   };
 
   const ICONS = {
     overview: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.75" y="1.75" width="5.25" height="5.25" rx="1.4" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="1.75" width="5.25" height="5.25" rx="1.4" stroke="currentColor" stroke-width="1.4"/><rect x="1.75" y="9" width="5.25" height="5.25" rx="1.4" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="9" width="5.25" height="5.25" rx="1.4" stroke="currentColor" stroke-width="1.4"/></svg>`,
     list: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5.5 4h8.25M5.5 8h8.25M5.5 12h8.25" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/><circle cx="2.75" cy="4" r="1" fill="currentColor"/><circle cx="2.75" cy="8" r="1" fill="currentColor"/><circle cx="2.75" cy="12" r="1" fill="currentColor"/></svg>`,
+    reconcile: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.2v11.6M4.8 13.8h6.4M2.8 5.2h10.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path d="M3.2 5.2 1.8 9.2a2.1 2.1 0 0 0 3.8 0L4.2 5.2M11.8 5.2l-1.4 4a2.1 2.1 0 0 0 3.8 0l-1.4-4" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>`,
     settings: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
     refresh: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.68" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M13.5 2.5v2.6h-2.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     sun: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
@@ -1045,7 +1242,7 @@
     const initialTheme = params.get("theme") === "dark" || params.get("theme") === "light" ? params.get("theme") : null;
     if (initialTheme) document.documentElement.setAttribute("data-theme", initialTheme);
     const initTabRaw = params.get("tab");
-    const initTab = initTabRaw === "overview" || initTabRaw === "requests" || initTabRaw === "settings" ? initTabRaw : "overview";
+    const initTab = initTabRaw === "overview" || initTabRaw === "requests" || initTabRaw === "reconcile" || initTabRaw === "settings" ? initTabRaw : "overview";
 
     const defaultSettings = {
       lang: "auto",
@@ -1096,10 +1293,24 @@
       loading: false,
       error: null,
       latencyMs: null,
+      reconcileData: null,
+      reconcileLoading: false,
+      reconcileError: null,
+      reconcileKey: "",
+      reconPoolKey: "",
+      reconWindow: "",
+      reconSubTab: "chart",
+      reconZoom: null,
+      reconExpandedEp: null,
     };
 
     let lastConfirmedSettings = { ...defaultSettings };
     let fetchSeq = 0;
+    let reconcileFetchSeq = 0;
+    let activeReconcileCtrl = null;
+    let reconcileSilentInFlight = false;
+    let reconBrushDragging = false;
+    let lastReconcileFp = "";
     let activeFetchCtrl = null;
     let inFlightKind = ""; // "period" | "settings" | "filter" | "silent" | ""
     let searchTimer = null;
@@ -1289,6 +1500,7 @@
       chartDrawRafId = requestAnimationFrame(() => {
         chartDrawRafId = 0;
         if (state.activeTab === "overview" && state.data) drawChart();
+        else if (state.activeTab === "reconcile" && state.reconcileData) drawReconcileChart();
       });
     }
 
@@ -1440,6 +1652,7 @@
         !state.rangeOpen &&
         !isEditableFocused() &&
         !isChartHovered &&
+        !reconBrushDragging &&
         !hasActiveSelection() &&
         !searchComposing &&
         !pointerDownInMount
@@ -1540,7 +1753,8 @@
         pointerDownInMount = false;
         pendingPointerResume = false;
         const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
-        if (!isZstIndexing) {
+        const isReconIndexing = Boolean(state.activeTab === "reconcile" && state.reconcileData?.timeline_status?.indexing && state.reconcileData.timeline_status.pending_files > 0);
+        if (!isZstIndexing && !isReconIndexing) {
           clearTimeout(autoRefreshTimer);
           autoRefreshTimer = null;
         }
@@ -1572,17 +1786,24 @@
         if (fromResume && wasPaused && !deferSilentRefresh && state.data) {
           const autoSec = Number(state.settings.auto_refresh_sec || 0);
           const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+          const isReconIndexing = Boolean(state.activeTab === "reconcile" && state.reconcileData?.timeline_status?.indexing && state.reconcileData.timeline_status.pending_files > 0);
           if (
-            (autoSec > 0 || isZstIndexing) &&
+            (autoSec > 0 || isZstIndexing || isReconIndexing) &&
             (state.activeTab !== "settings" || isZstIndexing) &&
             !state.loading &&
             !silentInFlight &&
+            !state.reconcileLoading &&
+            !reconcileSilentInFlight &&
             !settingsInFlight &&
             !state.rangeOpen &&
             !isEditableFocused() &&
             !searchTimer
           ) {
-            void refresh({ silent: true, keepScroll: true, kind: "silent" });
+            if (state.activeTab === "reconcile") {
+              void fetchReconcile({ silent: true, keepScroll: true });
+            } else {
+              void refresh({ silent: true, keepScroll: true, kind: "silent" });
+            }
           }
           scheduleAutoRefresh();
         } else if (fromResume && !autoRefreshTimer) {
@@ -1600,25 +1821,35 @@
       clearTimeout(autoRefreshTimer);
       autoRefreshTimer = null;
       const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
-      if ((document.hidden || bgPaused) && !isZstIndexing) return;
+      const isReconIndexing = Boolean(state.activeTab === "reconcile" && state.reconcileData?.timeline_status?.indexing && state.reconcileData.timeline_status.pending_files > 0);
+      const anyIndexing = isZstIndexing || isReconIndexing;
+      if ((document.hidden || bgPaused) && !anyIndexing) return;
       const sec = Number(state.settings.auto_refresh_sec || 0);
-      if (!isZstIndexing && sec <= 0) return;
-      const effectiveSec = isZstIndexing ? (sec > 0 ? Math.min(sec, 3) : 3) : sec;
+      if (!anyIndexing && sec <= 0) return;
+      const effectiveSec = anyIndexing ? (sec > 0 ? Math.min(sec, 3) : 3) : sec;
       autoRefreshTimer = setTimeout(() => {
         autoRefreshTimer = null;
-        const stillIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+        const stillZst = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+        const stillRecon = Boolean(state.activeTab === "reconcile" && state.reconcileData?.timeline_status?.indexing && state.reconcileData.timeline_status.pending_files > 0);
+        const stillIndexing = stillZst || stillRecon;
         if ((document.hidden || bgPaused) && !stillIndexing) return;
-        const allowSettingsPoll = state.activeTab !== "settings" || stillIndexing;
+        const allowSettingsPoll = state.activeTab !== "settings" || stillZst;
         if (
           allowSettingsPoll &&
           !state.loading &&
           !silentInFlight &&
+          !state.reconcileLoading &&
+          !reconcileSilentInFlight &&
           !settingsInFlight &&
           !state.rangeOpen &&
           !isEditableFocused() &&
           !searchTimer
         ) {
-          void refresh({ silent: true, keepScroll: true, kind: "silent" });
+          if (state.activeTab === "reconcile") {
+            void fetchReconcile({ silent: true, keepScroll: true });
+          } else {
+            void refresh({ silent: true, keepScroll: true, kind: "silent" });
+          }
         } else {
           scheduleAutoRefresh();
         }
@@ -1859,6 +2090,129 @@
       }
     }
 
+    function currentReconcileReqKey() {
+      return `${state.period}|${state.period === "custom" ? state.customStart : ""}|${state.period === "custom" ? state.customEnd : ""}`;
+    }
+
+    function computeReconcileFingerprint(p) {
+      if (!p || typeof p !== "object") return "";
+      const ts = p.timeline_status || {};
+      const sSig = (p.series || []).map((s) => `${s.key}:${s.last_ts_ms}:${s.total_drop_pct}:${s.reconciled_requests}:${s.reconciled_cost}`).join(";");
+      const cl = p.credits_ledger;
+      const cSig = cl ? `${cl.latest_ts_ms}:${cl.total_credits_spent}:${cl.matched_cost}` : "";
+      return `${p.period}|${p.start_date}|${p.end_date}|${ts.indexing ? 1 : 0}|${ts.indexed_files || 0}|${ts.total_files || 0}|${sSig}|${cSig}`;
+    }
+
+    async function fetchReconcile({ silent = false, keepScroll = true, fresh = false } = {}) {
+      const seq = ++reconcileFetchSeq;
+      const reqKey = currentReconcileReqKey();
+      let abortCtrl = null;
+      if (silent) {
+        reconcileSilentInFlight = true;
+      } else {
+        if (activeReconcileCtrl) {
+          try { activeReconcileCtrl.abort(); } catch {}
+          activeReconcileCtrl = null;
+        }
+        if (typeof AbortController === "function") {
+          abortCtrl = new AbortController();
+          activeReconcileCtrl = abortCtrl;
+        }
+        reconcileSilentInFlight = false;
+        state.reconcileLoading = true;
+        state.reconcileError = null;
+        const btn = mount.querySelector("[data-action='refresh']");
+        if (btn) btn.classList.add("spinning");
+        if (!state.reconcileData || state.reconcileKey !== reqKey) {
+          if (state.activeTab === "reconcile") renderPreservingFocusAndScroll({ keepScroll });
+        }
+      }
+
+      const qs = new URLSearchParams();
+      qs.set("period", state.period);
+      if (state.period === "custom" && state.customStart) qs.set("start", state.customStart);
+      if (state.period === "custom" && state.customEnd) qs.set("end", state.customEnd);
+      if (fresh) qs.set("fresh", "1");
+
+      try {
+        const reqUrl = `api/reconcile?${qs.toString()}`;
+        const reqInit = abortCtrl
+          ? { cache: "no-store", headers: authHeaders(), signal: abortCtrl.signal }
+          : { cache: "no-store", headers: authHeaders() };
+        let resp;
+        const retryDelays = [600, 1200];
+        for (let attempt = 0; ; attempt++) {
+          try {
+            resp = await fetch(reqUrl, reqInit);
+            break;
+          } catch (netErr) {
+            if (seq !== reconcileFetchSeq || netErr?.name === "AbortError") return;
+            const msg = String(netErr && netErr.message ? netErr.message : netErr);
+            if (attempt < retryDelays.length && /load failed|failed to fetch|networkerror|fetch failed/i.test(msg)) {
+              await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+              if (seq !== reconcileFetchSeq || abortCtrl?.signal?.aborted) return;
+              continue;
+            }
+            throw netErr;
+          }
+        }
+        if (activeReconcileCtrl === abortCtrl) activeReconcileCtrl = null;
+        const payload = await resp.json().catch(() => ({}));
+        if (resp.status === 401 && payload?.reload_required) {
+          if (seq !== reconcileFetchSeq) return;
+          if (silent && (isChartHovered || reconBrushDragging || pointerDownInMount)) {
+            reconcileSilentInFlight = false;
+            scheduleAutoRefresh();
+            return;
+          }
+          if (triggerStaleTokenReload()) return;
+          throw new Error(t().staleTokenError);
+        }
+        if (!resp.ok) throw new Error(payload.error || `HTTP ${resp.status}`);
+        if (seq !== reconcileFetchSeq) return;
+        const nextFp = computeReconcileFingerprint(payload);
+        const unchanged = silent && !deferredSilentRender && !state.reconcileError && Boolean(state.reconcileData) && nextFp === lastReconcileFp;
+        const keyChanged = state.reconcileKey !== reqKey;
+        state.reconcileData = payload;
+        state.reconcileKey = reqKey;
+        lastReconcileFp = nextFp;
+        state.reconcileLoading = false;
+        reconcileSilentInFlight = false;
+        state.reconcileError = null;
+        if (keyChanged) {
+          state.reconZoom = null;
+          state.reconExpandedEp = null;
+        }
+        if (unchanged) {
+          scheduleAutoRefresh();
+          return;
+        }
+        if (!document.hidden && mountVisible && !windowFocused) {
+          extendVisibleGrace();
+        }
+        if (silent && (state.rangeOpen || isEditableFocused() || isChartHovered || reconBrushDragging || hasActiveSelection() || pointerDownInMount)) {
+          deferredSilentRender = true;
+          scheduleAutoRefresh();
+          return;
+        }
+        if (state.activeTab === "reconcile") {
+          deferredSilentRender = false;
+          renderPreservingFocusAndScroll({ keepScroll });
+        }
+        scheduleAutoRefresh();
+      } catch (err) {
+        if (activeReconcileCtrl === abortCtrl) activeReconcileCtrl = null;
+        if (seq !== reconcileFetchSeq || err?.name === "AbortError") return;
+        state.reconcileLoading = false;
+        reconcileSilentInFlight = false;
+        if (!silent) {
+          state.reconcileError = err?.message || String(err);
+          if (state.activeTab === "reconcile") renderPreservingFocusAndScroll({ keepScroll });
+        }
+        scheduleAutoRefresh();
+      }
+    }
+
     function renderSaveBadgeInner() {
       const st = t().settings;
       if (state.saveState === "saving") return `<span class="saved-badge saving">${esc(st.saving)}</span>`;
@@ -2020,6 +2374,9 @@
         const canRenderNow = !isEditableFocused() && !searchComposing && !pointerDownInMount;
         let triggeredReload = false;
         if (batchNeedsReload) {
+          state.reconcileKey = "";
+          state.reconcileData = null;
+          lastReconcileFp = "";
           triggeredReload = true;
           if (state.activeTab === "settings") {
             if (canRenderNow) renderPreservingFocusAndScroll();
@@ -3828,13 +4185,1156 @@
         chartResizeObserver.disconnect();
         chartResizeObserver = null;
       }
-      if (state.activeTab !== "overview" || typeof ResizeObserver !== "function") return;
-      const stage = mount.querySelector("#chart-stage");
+      if ((state.activeTab !== "overview" && state.activeTab !== "reconcile") || typeof ResizeObserver !== "function") return;
+      const stage = state.activeTab === "reconcile"
+        ? mount.querySelector("#reconcile-chart-stage")
+        : mount.querySelector("#chart-stage");
       if (!stage) return;
       chartResizeObserver = new ResizeObserver(() => {
-        if (state.activeTab === "overview" && state.data) scheduleChartDraw();
+        if ((state.activeTab === "overview" && state.data) || (state.activeTab === "reconcile" && state.reconcileData)) {
+          scheduleChartDraw();
+        }
       });
       chartResizeObserver.observe(stage);
+    }
+
+    function fmtReconTime(ms, includeSec = false) {
+      const d = new Date(Number(ms) || 0);
+      if (Number.isNaN(d.getTime())) return "";
+      const p2 = (x) => String(x).padStart(2, "0");
+      const md = `${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+      const hm = `${p2(d.getHours())}:${p2(d.getMinutes())}${includeSec ? `:${p2(d.getSeconds())}` : ""}`;
+      return `${md} ${hm}`;
+    }
+
+    function fmtReconMoney(v) {
+      if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+      const n = Number(v);
+      if (n >= 1000) return `$${n.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
+      if (n >= 100) return `$${n.toFixed(1)}`;
+      if (n >= 1) return `$${n.toFixed(2)}`;
+      return `$${n.toFixed(3)}`;
+    }
+
+    function fmtReconUpc(v) {
+      if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+      return `$${Number(v).toFixed(4)}`;
+    }
+
+    function resolveActiveReconcileSelection(recon) {
+      const pools = Array.isArray(recon?.pools) ? recon.pools : [];
+      const series = Array.isArray(recon?.series) ? recon.series : [];
+      const credits = recon?.credits_ledger || null;
+      const hasCredits = Boolean(credits && (Number(credits.total_credits_spent) > 0 || (credits.episodes || []).length > 0));
+
+      let selPool = pools.find((p) => p.key === state.reconPoolKey) || pools[0] || null;
+      if (selPool) state.reconPoolKey = selPool.key;
+      else state.reconPoolKey = "";
+
+      const availWindows = selPool ? [...(selPool.windows || [])] : [];
+      if (hasCredits) availWindows.push("credits");
+
+      let selWin = availWindows.includes(state.reconWindow) ? state.reconWindow : (availWindows[0] || "");
+      state.reconWindow = selWin;
+
+      const activeSeries = selWin === "credits"
+        ? null
+        : (series.find((s) => s.pool_key === (selPool?.key || "") && s.window === selWin) || series[0] || null);
+      if (activeSeries && selWin !== "credits") {
+        state.reconPoolKey = activeSeries.pool_key;
+        state.reconWindow = activeSeries.window;
+        selPool = pools.find((p) => p.key === activeSeries.pool_key) || selPool;
+        selWin = activeSeries.window;
+      }
+      return { pools, selPool, availWindows, selWin, activeSeries, credits, hasCredits };
+    }
+
+    function computeReconRangeStats(activeSeries, credits, selWin, zoom) {
+      if (selWin === "credits" && credits) {
+        const pts = credits.points || [];
+        if (!zoom) {
+          return {
+            isCredits: true,
+            spent: Number(credits.total_credits_spent || 0),
+            reqs: Number(credits.matched_requests || 0),
+            toks: Number(credits.matched_tokens || 0),
+            cost: Number(credits.matched_cost || 0),
+            avgUpc: credits.avg_usd_per_credit,
+            medUpc: credits.median_usd_per_credit,
+            latestBal: credits.latest_balance,
+            estBalUsd: credits.est_balance_usd,
+            deductCnt: Number(credits.deduction_count || 0),
+          };
+        }
+        let spent = 0, cost = 0, pricedSpent = 0, reqs = 0, toks = 0, deductCnt = 0;
+        const upcs = [];
+        for (const p of pts) {
+          const ts = p[0];
+          if (ts < zoom.start || ts > zoom.end) continue;
+          const dc = Number(p[2] || 0);
+          if (dc > 0) {
+            spent += dc;
+            deductCnt += 1;
+            const c = Number(p[3] || 0);
+            cost += c;
+            reqs += Number(p[5] || 0);
+            toks += Number(p[6] || 0);
+            if (p[4] != null && c > 0) {
+              pricedSpent += dc;
+              if (dc >= 0.05) upcs.push(Number(p[4]));
+            }
+          }
+        }
+        upcs.sort((a, b) => a - b);
+        const avgUpc = pricedSpent > 1e-4 && cost > 0 ? cost / pricedSpent : null;
+        const medUpc = upcs.length ? upcs[Math.floor(upcs.length / 2)] : avgUpc;
+        const effUpc = medUpc || avgUpc;
+        return {
+          isCredits: true,
+          spent,
+          reqs,
+          toks,
+          cost,
+          avgUpc,
+          medUpc,
+          latestBal: credits.latest_balance,
+          estBalUsd: effUpc != null && credits.latest_balance != null ? credits.latest_balance * effUpc : null,
+          deductCnt,
+        };
+      }
+
+      if (!activeSeries) return null;
+      if (!zoom) {
+        return {
+          isCredits: false,
+          window: activeSeries.window,
+          dropPct: Number(activeSeries.total_drop_pct || 0),
+          unaccDropPct: Number(activeSeries.unaccounted_drop_pct || 0),
+          reqs: Number(activeSeries.reconciled_requests || 0),
+          toks: Number(activeSeries.reconciled_tokens || 0),
+          cost: Number(activeSeries.reconciled_cost || 0),
+          fastRatio: Number(activeSeries.fast_cost_ratio || 0),
+          avgCpp: activeSeries.avg_cost_per_pct,
+          estFull: activeSeries.est_full_window_cost,
+          medFull: activeSeries.median_est_full_window_cost,
+          p25Full: activeSeries.p25_est_full_window_cost,
+          p75Full: activeSeries.p75_est_full_window_cost,
+          avgTpp: activeSeries.avg_tokens_per_pct,
+          winCount: Number(activeSeries.window_count || 0),
+          resetCount: Number(activeSeries.reset_count || 0),
+        };
+      }
+      const pts = activeSeries.points || [];
+      let dropPct = 0, matchedDrop = 0, pricedDrop = 0, unaccDrop = 0;
+      let reqs = 0, toks = 0, cost = 0, pricedCost = 0, fastCost = 0, resetCount = 0;
+      const winIds = new Set();
+      for (const p of pts) {
+        const ts = p[0];
+        if (ts < zoom.start || ts > zoom.end) continue;
+        winIds.add(p[7]);
+        if (p[11]) resetCount += 1;
+        const dp = Number(p[2] || 0);
+        if (dp <= 0) continue;
+        const r = Number(p[4] || 0);
+        const c = Number(p[3] || 0);
+        const pr = Number(p[6] || 0);
+        dropPct += dp;
+        if (r > 0) {
+          matchedDrop += dp;
+          reqs += r;
+          toks += Number(p[5] || 0);
+          cost += c;
+          fastCost += Number(p[12] || 0);
+          if (pr === r && c > 0) {
+            pricedDrop += dp;
+            pricedCost += c;
+          }
+        } else {
+          unaccDrop += dp;
+        }
+      }
+      // Compute episode median/IQR inside zoomed window
+      const eps = (activeSeries.episodes || []).filter(
+        (e) => e.kind === "drop" && e.status === "matched" && e.cost_per_pct != null && e.t1 >= zoom.start && e.t0 <= zoom.end && e.drop_pct >= 2
+      );
+      const cpps = eps.map((e) => Number(e.cost_per_pct)).sort((a, b) => a - b);
+      const medCpp = cpps.length ? cpps[Math.floor(cpps.length / 2)] : null;
+      const p25Cpp = cpps.length >= 2 ? cpps[Math.floor(cpps.length * 0.25)] : null;
+      const p75Cpp = cpps.length >= 2 ? cpps[Math.floor(cpps.length * 0.75)] : null;
+      const avgCpp = pricedDrop > 0 && pricedCost > 0 ? pricedCost / pricedDrop : null;
+      return {
+        isCredits: false,
+        window: activeSeries.window,
+        dropPct,
+        unaccDropPct: unaccDrop,
+        reqs,
+        toks,
+        cost,
+        fastRatio: cost > 0 ? fastCost / cost : 0,
+        avgCpp,
+        estFull: avgCpp != null ? avgCpp * 100 : null,
+        medFull: medCpp != null ? medCpp * 100 : null,
+        p25Full: p25Cpp != null ? p25Cpp * 100 : null,
+        p75Full: p75Cpp != null ? p75Cpp * 100 : null,
+        avgTpp: matchedDrop > 0 && toks > 0 ? Math.round(toks / matchedDrop) : null,
+        winCount: winIds.size,
+        resetCount,
+      };
+    }
+
+    function renderReconKpiStripInner(stats, tr) {
+      const r = tr.reconcile;
+      if (!stats) return "";
+      if (stats.isCredits) {
+        const rateStr = stats.avgUpc != null ? fmtReconUpc(stats.avgUpc) : "—";
+        const medStr = stats.medUpc != null ? fmtReconUpc(stats.medUpc) : "";
+        return `
+          <div class="recon-kpi">
+            <span class="recon-kpi-label">${esc(r.kpiCredRate)}</span>
+            <strong class="recon-kpi-val num money">${esc(rateStr)}</strong>
+            <span class="recon-kpi-sub">${esc(r.kpiCredRateSub(medStr))}</span>
+          </div>
+          <div class="recon-kpi">
+            <span class="recon-kpi-label">${esc(r.kpiCredSpent)}</span>
+            <strong class="recon-kpi-val num">-${stats.spent.toFixed(2)}</strong>
+            <span class="recon-kpi-sub">${esc(r.kpiCredSpentSub(stats.deductCnt))}</span>
+          </div>
+          <div class="recon-kpi">
+            <span class="recon-kpi-label">${esc(r.kpiUsage)}</span>
+            <strong class="recon-kpi-val num">${esc(money(stats.cost))}</strong>
+            <span class="recon-kpi-sub">${esc(r.kpiUsageSub(stats.reqs, compact(stats.toks)))}</span>
+          </div>
+          <div class="recon-kpi">
+            <span class="recon-kpi-label">${esc(r.kpiCredBal)}</span>
+            <strong class="recon-kpi-val num">${stats.latestBal != null ? stats.latestBal.toFixed(2) : "—"}</strong>
+            <span class="recon-kpi-sub">${esc(r.kpiCredBalSub(stats.estBalUsd != null ? fmtReconMoney(stats.estBalUsd) : ""))}</span>
+          </div>`;
+      }
+      const fastPct = Math.round((stats.fastRatio || 0) * 100);
+      return `
+        <div class="recon-kpi">
+          <span class="recon-kpi-label">${esc(r.kpiImpliedFull(stats.window))}</span>
+          <strong class="recon-kpi-val num money">${esc(fmtReconMoney(stats.estFull))}</strong>
+          <span class="recon-kpi-sub">${esc(r.kpiImpliedSub(stats.medFull != null ? fmtReconMoney(stats.medFull) : "", stats.p25Full != null ? fmtReconMoney(stats.p25Full) : "", stats.p75Full != null ? fmtReconMoney(stats.p75Full) : ""))}</span>
+        </div>
+        <div class="recon-kpi">
+          <span class="recon-kpi-label">${esc(r.kpiPerPct)}</span>
+          <strong class="recon-kpi-val num">${stats.avgCpp != null ? esc(money(stats.avgCpp)) : "—"}</strong>
+          <span class="recon-kpi-sub">${esc(r.kpiPerPctSub(stats.avgTpp ? compact(stats.avgTpp) : "", fastPct))}</span>
+        </div>
+        <div class="recon-kpi">
+          <span class="recon-kpi-label">${esc(r.kpiDrop)}</span>
+          <strong class="recon-kpi-val num${stats.unaccDropPct >= 2 ? " warn" : ""}">-${Math.round(stats.dropPct)}%</strong>
+          <span class="recon-kpi-sub">${esc(r.kpiDropSub(stats.winCount, stats.resetCount, Math.round(stats.unaccDropPct)))}</span>
+        </div>
+        <div class="recon-kpi">
+          <span class="recon-kpi-label">${esc(r.kpiUsage)}</span>
+          <strong class="recon-kpi-val num">${esc(money(stats.cost))}</strong>
+          <span class="recon-kpi-sub">${esc(r.kpiUsageSub(stats.reqs, compact(stats.toks)))}</span>
+        </div>`;
+    }
+
+    function renderReconcile() {
+      const tr = t();
+      const r = tr.reconcile;
+      const recon = state.reconcileData;
+      if (state.reconcileError && !recon) {
+        return `<section class="reconcile-page"><div class="error-banner" role="alert"><span>${esc(state.reconcileError)}</span><button class="more-btn" data-action="refresh" type="button">${esc(tr.retry)}</button></div></section>`;
+      }
+      if (!recon || (state.reconcileLoading && state.reconcileKey !== currentReconcileReqKey())) {
+        return `<section class="reconcile-page" role="status" aria-live="polite"><div class="card recon-top-card"><div class="recon-empty"><div class="recon-empty-title">${esc(r.loading)}</div></div></div><div class="skel" style="height:360px"></div></section>`;
+      }
+
+      const ts = recon.timeline_status || {};
+      const isIndexing = Boolean(ts.indexing && Number(ts.pending_files || 0) > 0);
+      const pillHtml = isIndexing
+        ? `<span class="recon-pill warn">${esc(r.badgeIndexing(ts.indexed_files || 0, ts.total_files || 0))}</span>`
+        : `<span class="recon-pill">${esc(r.badgeReadonly)}</span>`;
+
+      const { pools, selPool, availWindows, selWin, activeSeries, credits, hasCredits } = resolveActiveReconcileSelection(recon);
+      const isCredits = selWin === "credits";
+
+      const poolBtns = pools.map((p) => {
+        const active = !isCredits && selPool && p.key === selPool.key;
+        const dot = p.has_unaccounted ? `<span class="recon-unacc-dot" aria-hidden="true"></span>` : "";
+        return `<button class="seg-btn${active ? " active" : ""}" data-recon-pool="${esc(p.key)}" aria-pressed="${active ? "true" : "false"}" type="button">${esc(p.label)}${dot}</button>`;
+      }).join("");
+
+      const winBtns = availWindows.map((w) => {
+        const active = w === selWin;
+        return `<button class="seg-btn${active ? " active" : ""}" data-recon-win="${esc(w)}" aria-pressed="${active ? "true" : "false"}" type="button">${esc(r.winLabel(w))}</button>`;
+      }).join("");
+
+      const srcChips = (recon.sources || []).map((s) => {
+        const lbl = s.is_primary ? tr.primarySource : (s.label || s.id);
+        return `<span class="recon-dev-chip${s.is_primary ? " is-primary" : ""}"><span class="recon-dev-name">${esc(lbl)}</span><span class="recon-dev-meta num">${Number(s.files || 0)}</span></span>`;
+      }).join("");
+
+      const stats = computeReconRangeStats(activeSeries, credits, selWin, state.reconZoom);
+      const kpiHtml = stats ? `<div class="recon-kpi-grid" id="recon-kpi-strip">${renderReconKpiStripInner(stats, tr)}</div>` : "";
+
+      const topCard = `
+        <div class="card recon-top-card">
+          <div class="recon-top-main">
+            <div class="recon-title-row">
+              <span class="recon-title">${esc(r.title)}</span>
+              ${pillHtml}
+              ${srcChips ? `<div class="recon-devices-row">${srcChips}</div>` : ""}
+            </div>
+            <div class="recon-selectors">
+              ${pools.length ? `<div class="seg" role="group" aria-label="${esc(r.poolAria)}">${poolBtns}</div>` : ""}
+              ${availWindows.length ? `<div class="seg" role="group" aria-label="${esc(r.winAria)}">${winBtns}</div>` : ""}
+            </div>
+          </div>
+          ${kpiHtml}
+        </div>`;
+
+      if (!recon.has_data || (!activeSeries && !isCredits)) {
+        return `<section class="reconcile-page">${topCard}<div class="card"><div class="recon-empty"><div class="recon-empty-title">${esc(r.emptyTitle)}</div><div>${esc(r.emptyDesc)}</div></div></div></section>`;
+      }
+
+      const episodes = isCredits ? (credits?.episodes || []) : (activeSeries?.episodes || []);
+      const zoom = state.reconZoom;
+      const visibleEps = zoom
+        ? episodes.filter((e) => (e.t1 || 0) >= zoom.start && (e.t0 || 0) <= zoom.end)
+        : episodes;
+      const pts = isCredits ? (credits?.points || []) : (activeSeries?.points || []);
+      const hasDrops = isCredits ? (Number(credits?.total_credits_spent || 0) > 0) : (Number(activeSeries?.total_drop_pct || 0) > 0 || episodes.length > 0);
+
+      let mainBody = "";
+      if (!hasDrops && pts.length <= 2) {
+        mainBody = `<div class="card"><div class="recon-empty"><div class="recon-empty-title">${esc(r.emptyNoDropTitle)}</div><div>${esc(r.emptyNoDropDesc)}</div></div></div>`;
+      } else {
+        const subTab = state.reconSubTab === "table" ? "table" : "chart";
+        const zoomPillHidden = zoom ? "" : " hidden";
+        const zoomTxt = zoom ? r.zoomSelected(fmtReconTime(zoom.start), fmtReconTime(zoom.end)) : "";
+        const chartTitle = isCredits ? r.chartTitleCredits : r.chartTitleQuota(selWin);
+        const legendHtml = isCredits
+          ? `<div class="recon-chart-legend">
+               <span class="recon-leg-item"><span class="recon-leg-line"></span>${esc(r.legCredBal)}</span>
+               <span class="recon-leg-item"><span class="recon-leg-line implied"></span>${esc(r.legCredRate)}</span>
+             </div>`
+          : `<div class="recon-chart-legend">
+               <span class="recon-leg-item"><span class="recon-leg-line"></span>${esc(r.legOfficial)}</span>
+               <span class="recon-leg-item"><span class="recon-leg-line est"></span>${esc(r.legEstRem)}</span>
+               <span class="recon-leg-item"><span class="recon-leg-line implied"></span>${esc(r.legImplied(selWin))}</span>
+               ${(activeSeries?.unaccounted_episodes || 0) > 0 ? `<span class="recon-leg-item"><span class="recon-leg-bar unacc"></span>${esc(r.legUnacc)}</span>` : ""}
+             </div>`;
+
+        const chartCard = `
+          <div class="card recon-chart-card">
+            <div class="recon-card-head">
+              <div class="recon-head-left">
+                <span class="recon-card-title">${esc(chartTitle)}</span>
+                <span class="recon-zoom-pill" id="recon-zoom-pill"${zoomPillHidden}>
+                  <span id="recon-zoom-text">${esc(zoomTxt)}</span>
+                  <button class="recon-zoom-reset" type="button" data-action="recon-zoom-reset">${esc(r.zoomReset)}</button>
+                </span>
+              </div>
+              ${legendHtml}
+            </div>
+            <div class="recon-chart-stage" id="reconcile-chart-stage"></div>
+            <div class="recon-brush-stage" id="reconcile-brush-stage" title="${esc(r.brushHint)}"></div>
+          </div>`;
+
+        let tableRowsHtml = "";
+        visibleEps.forEach((ep, idx) => {
+          const epKey = `${selWin}:${ep.t0}:${ep.t1}:${idx}`;
+          const expanded = state.reconExpandedEp === epKey;
+          const timeSpan = ep.t0 && ep.t0 !== ep.t1 ? `${fmtReconTime(ep.t0)} → ${fmtReconTime(ep.t1)}` : fmtReconTime(ep.t1 || ep.t0);
+          if (isCredits) {
+            const isTop = ep.kind === "topup";
+            const deltaHtml = isTop
+              ? `<span class="recon-delta-reset">+${Math.abs(ep.delta_credits).toFixed(2)}</span>`
+              : `<span class="recon-delta-drop">${ep.from_balance.toFixed(2)} → ${ep.to_balance.toFixed(2)} <strong>(-${ep.delta_credits.toFixed(3)})</strong></span>`;
+            const stCls = isTop ? "" : (ep.status === "unaccounted" ? " warn" : "");
+            const stTxt = isTop ? r.statusTopup : (ep.status === "unaccounted" ? r.statusUnacc : r.statusMatched);
+            tableRowsHtml += `
+              <tr class="recon-row${isTop ? " is-reset" : (ep.status === "unaccounted" ? " is-unacc" : "")}" data-recon-ep="${esc(epKey)}">
+                <td class="num">${esc(timeSpan)}</td>
+                <td class="num">${deltaHtml}</td>
+                <td class="num">${ep.requests ? `${ep.requests} · ${compact(ep.tokens)}` : "—"}</td>
+                <td class="right num">${ep.cost > 0 ? esc(money(ep.cost)) : "—"}</td>
+                <td class="right num">${ep.usd_per_credit != null ? esc(fmtReconUpc(ep.usd_per_credit)) : "—"}</td>
+                <td><span class="recon-status-pill${stCls}">${esc(stTxt)}</span></td>
+              </tr>`;
+          } else {
+            const isRst = ep.kind === "reset";
+            const isUn = ep.status === "unaccounted";
+            const deltaHtml = isRst
+              ? `<span class="recon-delta-reset">${esc(r.resetDesc(ep.from_rem, ep.to_rem))}</span>`
+              : `<span class="recon-delta-drop">${ep.from_rem}% → ${ep.to_rem}% <strong>(-${ep.drop_pct}%)</strong></span>`;
+            const fastNote = ep.fast_ratio >= 0.05 ? ` · Fast ${Math.round(ep.fast_ratio * 100)}%` : "";
+            const usageTxt = ep.requests ? `${ep.requests} · ${compact(ep.tokens)}${fastNote}` : "—";
+            const impTxt = ep.cost_per_pct != null ? `${money(ep.cost_per_pct)} / ${fmtReconMoney(ep.implied_full)}` : "—";
+            let stCls = "";
+            let stTxt = r.statusMatched;
+            if (isRst) { stTxt = r.statusReset; }
+            else if (isUn) { stCls = " warn"; stTxt = r.statusUnacc; }
+            else if (ep.status === "minor_unaccounted") { stCls = " muted"; stTxt = r.statusMinorUnacc; }
+            else if (ep.status === "partial_priced") { stCls = " muted"; stTxt = r.statusPartial; }
+            tableRowsHtml += `
+              <tr class="recon-row${isRst ? " is-reset" : (isUn ? " is-unacc" : "")}" data-recon-ep="${esc(epKey)}">
+                <td class="num">${esc(timeSpan)}</td>
+                <td class="num">${deltaHtml}</td>
+                <td class="num">${esc(usageTxt)}</td>
+                <td class="right num">${ep.cost > 0 ? esc(money(ep.cost)) : "—"}</td>
+                <td class="right num">${esc(impTxt)}</td>
+                <td><span class="recon-status-pill${stCls}">${esc(stTxt)}</span></td>
+              </tr>`;
+          }
+          if (expanded) {
+            const modChips = (ep.models || []).map((m) => `<span class="recon-mini-chip"><span>${esc(m.model)}</span><strong class="num">${m.requests} · ${esc(money(m.cost))}</strong></span>`).join("") || `<span class="recon-card-meta">—</span>`;
+            const sChips = (ep.sources || []).map((s) => `<span class="recon-mini-chip"><span>${esc(s.id === "primary" ? tr.primarySource : s.label)}</span><strong class="num">${s.requests} · ${esc(money(s.cost))}</strong></span>`).join("") || `<span class="recon-card-meta">—</span>`;
+            const subs = Array.isArray(ep.sub_intervals) && ep.sub_intervals.length > 1
+              ? `<div style="grid-column:1/-1">
+                   <div class="recon-detail-title">${esc(r.detailSteps(ep.sub_intervals.length))}</div>
+                   <table class="recon-sub-table">
+                     <thead><tr><th>${esc(r.detailSubTime)}</th><th>${esc(r.detailSubDelta)}</th><th>${esc(r.detailSubUsage)}</th><th class="right">${esc(r.detailSubCost)}</th></tr></thead>
+                     <tbody>${ep.sub_intervals.map((sub) => `<tr><td class="num">${esc(fmtReconTime(sub[0], true))} → ${esc(fmtReconTime(sub[1], true))}</td><td class="num">${sub[2]}% → ${sub[3]}% (-${sub[4]}%)</td><td class="num">${sub[5]} · ${compact(sub[6])}</td><td class="right num">${esc(money(sub[7]))}</td></tr>`).join("")}</tbody>
+                   </table>
+                 </div>`
+              : "";
+            tableRowsHtml += `
+              <tr class="detail-row"><td colspan="6">
+                <div class="recon-detail-grid">
+                  <div><div class="recon-detail-title">${esc(r.detailModels)}</div><div class="recon-chip-row">${modChips}</div></div>
+                  <div><div class="recon-detail-title">${esc(r.detailSources)}</div><div class="recon-chip-row">${sChips}</div></div>
+                  ${subs}
+                </div>
+              </td></tr>`;
+          }
+        });
+
+        const tableCard = `
+          <div class="card recon-table-card">
+            <div class="recon-card-head">
+              <div class="recon-head-left">
+                <span class="recon-card-title">${esc(isCredits ? r.tableTitleCred : r.tableTitle)}</span>
+                <span class="recon-zoom-pill" id="recon-zoom-pill"${zoomPillHidden}>
+                  <span id="recon-zoom-text">${esc(zoomTxt)}</span>
+                  <button class="recon-zoom-reset" type="button" data-action="recon-zoom-reset">${esc(r.zoomReset)}</button>
+                </span>
+              </div>
+              <span class="recon-card-meta num">${esc(r.tableMeta(isCredits ? pts.length : (activeSeries?.snapshot_count || pts.length), visibleEps.length))}</span>
+            </div>
+            <div class="table-wrap">
+              <table class="req-table recon-table">
+                <thead>
+                  <tr>
+                    <th>${esc(r.colTime)}</th>
+                    <th>${esc(isCredits ? r.colCredDelta : r.colDelta)}</th>
+                    <th>${esc(r.colUsage)}</th>
+                    <th class="right">${esc(r.colCost)}</th>
+                    <th class="right">${esc(isCredits ? r.colCredUpc : r.colImplied)}</th>
+                    <th>${esc(r.colStatus)}</th>
+                  </tr>
+                </thead>
+                <tbody>${tableRowsHtml || `<tr><td colspan="6" class="recon-empty">${esc(r.emptyNoDropTitle)}</td></tr>`}</tbody>
+              </table>
+            </div>
+          </div>`;
+
+        mainBody = `
+          <div class="recon-subnav-row">
+            <div class="recon-subnav" role="tablist" aria-label="${esc(r.title)}">
+              <button class="recon-subtab${subTab === "chart" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "chart"}" data-recon-subtab="chart">${esc(r.subTabChart)}</button>
+              <button class="recon-subtab${subTab === "table" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "table"}" data-recon-subtab="table">${esc(r.subTabTable)}<span class="recon-subtab-cnt num">${visibleEps.length}</span></button>
+            </div>
+            ${subTab === "chart" ? `<span class="recon-subnav-note">${esc(r.subnavNote)}</span>` : ""}
+          </div>
+          ${subTab === "table" ? tableCard : chartCard}`;
+      }
+
+      return `<section class="reconcile-page">${topCard}${mainBody}</section>`;
+    }
+
+    function drawReconcileChart() {
+      const recon = state.reconcileData;
+      const stage = mount.querySelector("#reconcile-chart-stage");
+      const brushStage = mount.querySelector("#reconcile-brush-stage");
+      if (!recon || !stage) return;
+      const { selWin, activeSeries, credits } = resolveActiveReconcileSelection(recon);
+      const isCredits = selWin === "credits";
+      const pts = isCredits ? (credits?.points || []) : (activeSeries?.points || []);
+      if (pts.length < 2) {
+        stage.innerHTML = "";
+        if (brushStage) { brushStage.innerHTML = ""; brushStage.hidden = true; }
+        return;
+      }
+
+      const tr = t();
+      const r = tr.reconcile;
+      const dark = isDark();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const W = Math.max(320, Math.floor(stage.clientWidth || 720));
+      const H = Math.max(260, Math.floor(stage.clientHeight || 316));
+
+      stage.innerHTML = `<canvas class="recon-canvas" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas><canvas class="recon-overlay" id="recon-over" width="${Math.round(W * dpr)}" height="${Math.round(H * dpr)}" style="width:${W}px;height:${H}px"></canvas>`;
+      const mainCanvas = stage.querySelector(".recon-canvas");
+      const overCanvas = stage.querySelector(".recon-overlay");
+      if (!mainCanvas || !overCanvas) return;
+      const ctx = mainCanvas.getContext("2d");
+      const octx = overCanvas.getContext("2d");
+      if (!ctx || !octx) return;
+      ctx.scale(dpr, dpr);
+      octx.scale(dpr, dpr);
+
+      const fullStart = pts[0][0];
+      const fullEnd = pts[pts.length - 1][0];
+      const fullSpan = Math.max(1000, fullEnd - fullStart);
+      const padL = 56, padR = 16;
+      const plotW = Math.max(80, W - padL - padR);
+      const topY0 = 20, topY1 = Math.floor(H * 0.45);
+      const botY0 = topY1 + 34, botY1 = H - 26;
+
+      // Setup bottom curtain brush canvas
+      let bctx = null;
+      const BH = 40;
+      if (brushStage && fullSpan > 60_000) {
+        brushStage.hidden = false;
+        brushStage.innerHTML = `<canvas class="recon-brush-canvas" width="${Math.round(W * dpr)}" height="${Math.round(BH * dpr)}" style="width:${W}px;height:${BH}px"></canvas>`;
+        const bCan = brushStage.querySelector(".recon-brush-canvas");
+        bctx = bCan ? bCan.getContext("2d") : null;
+        if (bctx) bctx.scale(dpr, dpr);
+      } else if (brushStage) {
+        brushStage.innerHTML = "";
+        brushStage.hidden = true;
+      }
+
+      const colSurface = dark ? "#141922" : "#ffffff";
+      const colGrid = dark ? "rgba(148,163,184,0.14)" : "rgba(100,116,139,0.15)";
+      const colAxis = dark ? "#94a3b8" : "#64748b";
+      const colPrimary = dark ? "#34d399" : "#059669";
+      const colEst = dark ? "#818cf8" : "#4f46e5";
+      const colImplied = dark ? "#fbbf24" : "#d97706";
+      const colUnaccBg = dark ? "rgba(251,191,36,0.16)" : "rgba(245,158,11,0.14)";
+      const colUnaccBorder = dark ? "#fbbf24" : "#d97706";
+
+      const xFull = (ts) => padL + ((ts - fullStart) / fullSpan) * plotW;
+      const tsFromBrushX = (x) => {
+        const frac = Math.max(0, Math.min(1, (x - padL) / plotW));
+        return Math.round(fullStart + frac * fullSpan);
+      };
+
+      const viewState = {
+        domStart: state.reconZoom ? Math.max(fullStart, state.reconZoom.start) : fullStart,
+        domEnd: state.reconZoom ? Math.min(fullEnd, state.reconZoom.end) : fullEnd,
+        visPts: [],
+        cumUpcByTs: new Map(),
+        xOf: (ts) => padL,
+        yTop: () => topY1,
+        yBot: () => botY1,
+        selX0: padL,
+        selX1: padL + plotW,
+      };
+      if (viewState.domEnd <= viewState.domStart + 1000) {
+        viewState.domStart = fullStart;
+        viewState.domEnd = fullEnd;
+      }
+
+      const drawBrush = () => {
+        if (!bctx) return;
+        bctx.clearRect(0, 0, W, BH);
+        const bx = padL, bw = plotW, by = 5, bh = BH - 10;
+        const sx0 = Math.max(bx, Math.min(bx + bw, xFull(viewState.domStart)));
+        const sx1 = Math.max(sx0 + 6, Math.min(bx + bw, xFull(viewState.domEnd)));
+        viewState.selX0 = sx0;
+        viewState.selX1 = sx1;
+
+        // Track background
+        bctx.fillStyle = dark ? "rgba(30,41,59,0.55)" : "rgba(241,245,249,0.85)";
+        bctx.beginPath();
+        bctx.roundRect ? bctx.roundRect(bx, by, bw, bh, 6) : bctx.rect(bx, by, bw, bh);
+        bctx.fill();
+        bctx.strokeStyle = dark ? "rgba(148,163,184,0.22)" : "rgba(148,163,184,0.35)";
+        bctx.lineWidth = 1;
+        bctx.stroke();
+
+        // Mini sparkline inside brush track
+        let bMin = 0, bMax = 100;
+        if (isCredits) {
+          const vals = pts.map((p) => Number(p[1] || 0));
+          bMin = Math.min(...vals);
+          bMax = Math.max(...vals);
+          if (bMax <= bMin) { bMin = Math.max(0, bMin - 1); bMax = bMin + 2; }
+        }
+        bctx.beginPath();
+        pts.forEach((p, idx) => {
+          const px = xFull(p[0]);
+          const py = by + bh - 3 - ((Number(p[1] || 0) - bMin) / Math.max(1e-6, bMax - bMin)) * (bh - 6);
+          if (idx === 0) bctx.moveTo(px, py);
+          else {
+            const prevY = by + bh - 3 - ((Number(pts[idx - 1][1] || 0) - bMin) / Math.max(1e-6, bMax - bMin)) * (bh - 6);
+            bctx.lineTo(px, prevY);
+            bctx.lineTo(px, py);
+          }
+        });
+        bctx.strokeStyle = colorToRgba(colPrimary, 0.72);
+        bctx.lineWidth = 1.4;
+        bctx.stroke();
+
+        // Curtain masks outside [sx0, sx1]
+        bctx.fillStyle = dark ? "rgba(12,15,20,0.62)" : "rgba(15,23,42,0.16)";
+        if (sx0 > bx) bctx.fillRect(bx, by, sx0 - bx, bh);
+        if (sx1 < bx + bw) bctx.fillRect(sx1, by, bx + bw - sx1, bh);
+
+        // Selected window highlight + border + handles
+        bctx.fillStyle = colorToRgba(colPrimary, dark ? 0.14 : 0.1);
+        bctx.fillRect(sx0, by, sx1 - sx0, bh);
+        bctx.strokeStyle = colPrimary;
+        bctx.lineWidth = 1.6;
+        bctx.strokeRect(sx0, by + 0.5, sx1 - sx0, bh - 1);
+
+        // Left & right curtain grip handles
+        for (const hx of [sx0, sx1]) {
+          bctx.fillStyle = colPrimary;
+          bctx.beginPath();
+          if (bctx.roundRect) bctx.roundRect(hx - 4, by + 4, 8, bh - 8, 3);
+          else bctx.rect(hx - 4, by + 4, 8, bh - 8);
+          bctx.fill();
+          bctx.strokeStyle = colSurface;
+          bctx.lineWidth = 1.2;
+          bctx.beginPath();
+          bctx.moveTo(hx - 1.2, by + 9);
+          bctx.lineTo(hx - 1.2, by + bh - 9);
+          bctx.moveTo(hx + 1.2, by + 9);
+          bctx.lineTo(hx + 1.2, by + bh - 9);
+          bctx.stroke();
+        }
+      };
+
+      const renderMain = () => {
+        ctx.clearRect(0, 0, W, H);
+        octx.clearRect(0, 0, W, H);
+        const domStart = viewState.domStart;
+        const domEnd = viewState.domEnd;
+        const span = Math.max(1000, domEnd - domStart);
+        const xOf = (ts) => padL + ((ts - domStart) / span) * plotW;
+        viewState.xOf = xOf;
+
+        // Visible slice including 1 anchor point before domStart for clean step entry
+        let startIdx = 0;
+        for (let i = 0; i < pts.length; i++) {
+          if (pts[i][0] <= domStart) startIdx = i;
+          else break;
+        }
+        const vis = [];
+        for (let i = startIdx; i < pts.length; i++) {
+          vis.push(pts[i]);
+          if (pts[i][0] > domEnd) break;
+        }
+        viewState.visPts = vis;
+        if (!vis.length) return;
+
+        // Panel headers
+        ctx.font = "600 10.5px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.fillStyle = colAxis;
+        ctx.textAlign = "left";
+        ctx.fillText(isCredits ? r.panelTopCred : r.panelTopQuota, padL, topY0 - 6);
+        ctx.fillText(isCredits ? r.panelBotCred : r.panelBotQuota(selWin), padL, botY0 - 8);
+
+        // --- TOP PANEL ---
+        let topMin = 0, topMax = 100;
+        if (isCredits) {
+          const bVals = vis.map((p) => Number(p[1] || 0));
+          const bLo = Math.min(...bVals), bHi = Math.max(...bVals);
+          const pad = Math.max(0.5, (bHi - bLo) * 0.14);
+          topMin = Math.max(0, bLo - pad);
+          topMax = bHi + pad;
+        }
+        const yTop = (val) => topY1 - ((val - topMin) / Math.max(1e-6, topMax - topMin)) * (topY1 - topY0);
+        viewState.yTop = yTop;
+
+        // Top horizontal grid + Y ticks
+        ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "right";
+        for (let ti = 0; ti <= 4; ti++) {
+          const frac = ti / 4;
+          const v = topMin + (topMax - topMin) * frac;
+          const y = topY1 - frac * (topY1 - topY0);
+          ctx.strokeStyle = colGrid;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(padL + plotW, y);
+          ctx.stroke();
+          ctx.fillStyle = colAxis;
+          ctx.fillText(isCredits ? (v >= 1000 ? v.toFixed(0) : v.toFixed(1)) : `${Math.round(v)}%`, padL - 7, y + 3.5);
+        }
+
+        // Clip drawing to plot horizontal bounds
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, topY0 - 2, plotW, topY1 - topY0 + 4);
+        ctx.clip();
+
+        // Highlight unaccounted intervals in top panel (Quota mode)
+        if (!isCredits && activeSeries) {
+          for (const ep of (activeSeries.episodes || [])) {
+            if (ep.status !== "unaccounted") continue;
+            if (ep.t1 < domStart || ep.t0 > domEnd) continue;
+            const ux0 = Math.max(padL, xOf(ep.t0));
+            const ux1 = Math.min(padL + plotW, Math.max(ux0 + 3, xOf(ep.t1)));
+            ctx.fillStyle = colUnaccBg;
+            ctx.fillRect(ux0, topY0, ux1 - ux0, topY1 - topY0);
+            ctx.strokeStyle = colUnaccBorder;
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(ux0, topY0 + 1);
+            ctx.lineTo(ux1, topY0 + 1);
+            ctx.stroke();
+          }
+        }
+
+        // Reset / top-up vertical dividers + primary step curve
+        ctx.beginPath();
+        for (let i = 0; i < vis.length; i++) {
+          const px = xOf(vis[i][0]);
+          const py = yTop(Number(vis[i][1] || 0));
+          if (i === 0) {
+            ctx.moveTo(px, py);
+          } else {
+            const isBoundary = isCredits ? Boolean(vis[i][7]) : Boolean(vis[i][11]);
+            if (isBoundary) {
+              ctx.lineTo(px, yTop(Number(vis[i - 1][1] || 0)));
+              ctx.lineTo(px, py);
+            } else {
+              ctx.lineTo(px, yTop(Number(vis[i - 1][1] || 0)));
+              ctx.lineTo(px, py);
+            }
+          }
+        }
+        ctx.strokeStyle = colPrimary;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Soft fill under primary curve
+        const lastX = xOf(vis[vis.length - 1][0]);
+        const firstX = xOf(vis[0][0]);
+        ctx.lineTo(lastX, topY1);
+        ctx.lineTo(firstX, topY1);
+        ctx.closePath();
+        const grad = ctx.createLinearGradient(0, topY0, 0, topY1);
+        grad.addColorStop(0, colorToRgba(colPrimary, dark ? 0.24 : 0.16));
+        grad.addColorStop(1, colorToRgba(colPrimary, 0.01));
+        ctx.fillStyle = grad;
+        ctx.fill();
+
+        // Cost-implied remaining % dashed curve (Quota mode)
+        const activeStats = computeReconRangeStats(activeSeries, credits, selWin, state.reconZoom);
+        const effCpp = !isCredits && activeStats ? (activeStats.avgCpp || (activeStats.medFull ? activeStats.medFull / 100 : null)) : null;
+        if (!isCredits && effCpp && effCpp > 0) {
+          ctx.save();
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = colEst;
+          ctx.lineWidth = 1.6;
+          let curWinId = null;
+          let winStartRem = 100;
+          let winStartCost = 0;
+          ctx.beginPath();
+          let started = false;
+          for (let i = 0; i < vis.length; i++) {
+            const p = vis[i];
+            const px = xOf(p[0]);
+            if (curWinId !== p[7] || p[11]) {
+              curWinId = p[7];
+              winStartRem = Number(p[1] || 0);
+              winStartCost = Number(p[8] || 0);
+              if (started) {
+                ctx.stroke();
+                ctx.beginPath();
+              }
+              ctx.moveTo(px, yTop(winStartRem));
+              started = true;
+            } else {
+              const deltaC = Math.max(0, Number(p[8] || 0) - winStartCost);
+              const estRem = Math.max(0, Math.min(100, winStartRem - deltaC / effCpp));
+              ctx.lineTo(px, yTop(estRem));
+            }
+          }
+          if (started) ctx.stroke();
+          ctx.restore();
+        }
+
+        // Draw reset / top-up vertical lines on top panel
+        for (const p of vis) {
+          const isEvt = isCredits ? Boolean(p[7]) : Boolean(p[11]);
+          if (!isEvt || p[0] < domStart || p[0] > domEnd) continue;
+          const rx = xOf(p[0]);
+          ctx.save();
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = colorToRgba(colPrimary, 0.75);
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(rx, topY0);
+          ctx.lineTo(rx, topY1);
+          ctx.stroke();
+          ctx.fillStyle = colPrimary;
+          ctx.font = "600 9.5px -apple-system, BlinkMacSystemFont, sans-serif";
+          ctx.textAlign = "left";
+          ctx.fillText(isCredits ? r.topupLabel : r.resetLabel, Math.min(rx + 4, padL + plotW - 34), topY0 + 10);
+          ctx.restore();
+        }
+        ctx.restore();
+
+        // --- BOTTOM PANEL: Implied Full Quota ($) or Implied $/Credit ---
+        const botSeriesPts = [];
+        const diamondPts = [];
+        viewState.cumUpcByTs = new Map();
+        if (isCredits) {
+          let cumC = 0, cumCr = 0;
+          for (const p of vis) {
+            if (p[0] < domStart) continue;
+            if (p[2] > 0) {
+              cumCr += Number(p[2]);
+              cumC += Number(p[3] || 0);
+              if (cumCr >= 0.2 && cumC > 0) {
+                const cumRate = cumC / cumCr;
+                botSeriesPts.push({ ts: p[0], val: cumRate, winId: 0 });
+                viewState.cumUpcByTs.set(p[0], cumRate);
+              }
+              if (p[4] != null && p[2] >= 0.05) {
+                diamondPts.push({ ts: p[0], val: Number(p[4]) });
+              }
+            }
+          }
+        } else {
+          for (const p of vis) {
+            if (p[10] != null && Number.isFinite(Number(p[10]))) {
+              botSeriesPts.push({ ts: p[0], val: Number(p[10]), winId: p[7], isReset: Boolean(p[11]) });
+            }
+          }
+          for (const ep of (activeSeries?.episodes || [])) {
+            if (ep.kind === "drop" && ep.status === "matched" && ep.implied_full != null && ep.drop_pct >= 2.0) {
+              const midTs = Math.round((ep.t0 + ep.t1) / 2);
+              if (midTs >= domStart && midTs <= domEnd) {
+                diamondPts.push({ ts: midTs, val: Number(ep.implied_full) });
+              }
+            }
+          }
+        }
+
+        const allBotVals = [...botSeriesPts.map((x) => x.val), ...diamondPts.map((x) => x.val)];
+        if (!isCredits && activeStats?.estFull) allBotVals.push(activeStats.estFull);
+        if (isCredits && activeStats?.avgUpc) allBotVals.push(activeStats.avgUpc);
+        if (isCredits) allBotVals.push(0.04);
+
+        let botMin = 0, botMax = isCredits ? 0.08 : 100;
+        if (allBotVals.length) {
+          const sortedV = [...allBotVals].sort((a, b) => a - b);
+          // Clamp display max against extreme single-point spikes while keeping P95 + all cumulative curve points visible
+          const p95 = sortedV[Math.min(sortedV.length - 1, Math.floor(sortedV.length * 0.95))];
+          const curveMax = botSeriesPts.length ? Math.max(...botSeriesPts.map((x) => x.val)) : p95;
+          const rawMax = Math.max(p95 * 1.15, curveMax * 1.12, isCredits ? 0.05 : 10);
+          const nice = computeNiceYAxis(rawMax, { fixedTicks: 4 });
+          botMin = 0;
+          botMax = nice.yMax;
+        }
+        const yBot = (val) => {
+          const clamped = Math.max(botMin, Math.min(botMax, val));
+          return botY1 - ((clamped - botMin) / Math.max(1e-6, botMax - botMin)) * (botY1 - botY0);
+        };
+        viewState.yBot = yBot;
+
+        // Bottom grid + Y labels
+        ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.textAlign = "right";
+        for (let ti = 0; ti <= 4; ti++) {
+          const frac = ti / 4;
+          const v = botMin + (botMax - botMin) * frac;
+          const y = botY1 - frac * (botY1 - botY0);
+          ctx.strokeStyle = colGrid;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(padL + plotW, y);
+          ctx.stroke();
+          ctx.fillStyle = colAxis;
+          ctx.fillText(isCredits ? `$${v.toFixed(3)}` : fmtReconMoney(v), padL - 7, y + 3.5);
+        }
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, botY0 - 4, plotW, botY1 - botY0 + 8);
+        ctx.clip();
+
+        // Reference horizontal line (mean / median or $0.04)
+        const refVal = isCredits ? (activeStats?.avgUpc || 0.04) : (activeStats?.estFull || activeStats?.medFull || null);
+        if (refVal != null && refVal > 0 && refVal <= botMax) {
+          const ry = yBot(refVal);
+          ctx.save();
+          ctx.setLineDash([4, 4]);
+          ctx.strokeStyle = colorToRgba(colImplied, 0.55);
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(padL, ry);
+          ctx.lineTo(padL + plotW, ry);
+          ctx.stroke();
+          ctx.fillStyle = colImplied;
+          ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
+          ctx.textAlign = "right";
+          const refLbl = isCredits ? r.refAvg(fmtReconUpc(refVal)) : r.refAvg(fmtReconMoney(refVal));
+          ctx.fillText(refLbl, padL + plotW - 4, Math.max(botY0 + 10, ry - 4));
+          ctx.restore();
+        }
+
+        // Cumulative implied curve (segmented cleanly per window!)
+        if (botSeriesPts.length >= 1) {
+          ctx.strokeStyle = colImplied;
+          ctx.lineWidth = 2;
+          let prevWin = null;
+          ctx.beginPath();
+          let openPath = false;
+          for (let i = 0; i < botSeriesPts.length; i++) {
+            const bp = botSeriesPts[i];
+            const bx = xOf(bp.ts);
+            const by = yBot(bp.val);
+            if (prevWin !== bp.winId || bp.isReset) {
+              if (openPath) { ctx.stroke(); ctx.beginPath(); }
+              ctx.moveTo(bx, by);
+              openPath = true;
+              prevWin = bp.winId;
+            } else {
+              ctx.lineTo(bx, by);
+            }
+          }
+          if (openPath) ctx.stroke();
+        }
+
+        // Settled segment diamond markers
+        for (const dp of diamondPts) {
+          const dx = xOf(dp.ts);
+          const dy = yBot(dp.val);
+          ctx.save();
+          ctx.translate(dx, dy);
+          ctx.rotate(Math.PI / 4);
+          ctx.fillStyle = colImplied;
+          ctx.fillRect(-3.2, -3.2, 6.4, 6.4);
+          ctx.strokeStyle = colSurface;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(-3.2, -3.2, 6.4, 6.4);
+          ctx.restore();
+        }
+        ctx.restore();
+
+        // Shared X-axis time ticks at bottom
+        const xTicks = Math.max(3, Math.min(7, Math.floor(plotW / 110)));
+        ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.fillStyle = colAxis;
+        ctx.textAlign = "center";
+        for (let xi = 0; xi <= xTicks; xi++) {
+          const frac = xi / xTicks;
+          const ts = domStart + span * frac;
+          const x = padL + plotW * frac;
+          const lbl = fmtReconTime(ts);
+          const clampedX = Math.max(padL + 30, Math.min(padL + plotW - 30, x));
+          ctx.fillText(lbl, clampedX, H - 7);
+        }
+      };
+
+      const syncZoomUi = () => {
+        const isZoomed = viewState.domStart > fullStart + 1000 || viewState.domEnd < fullEnd - 1000;
+        state.reconZoom = isZoomed ? { start: viewState.domStart, end: viewState.domEnd } : null;
+        const pill = mount.querySelector("#recon-zoom-pill");
+        const pillTxt = mount.querySelector("#recon-zoom-text");
+        if (pill && pillTxt) {
+          pill.hidden = !isZoomed;
+          if (isZoomed) pillTxt.textContent = r.zoomSelected(fmtReconTime(viewState.domStart), fmtReconTime(viewState.domEnd));
+        }
+        const kpiEl = mount.querySelector("#recon-kpi-strip");
+        if (kpiEl) {
+          const st = computeReconRangeStats(activeSeries, credits, selWin, state.reconZoom);
+          if (st) kpiEl.innerHTML = renderReconKpiStripInner(st, tr);
+        }
+      };
+
+      renderMain();
+      drawBrush();
+
+      // Interactive Curtain Brush dragging
+      const bCanvas = brushStage ? brushStage.querySelector(".recon-brush-canvas") : null;
+      if (bCanvas) {
+        let dragMode = ""; // "left" | "right" | "move" | "new"
+        let dragOriginX = 0;
+        let dragInitStart = fullStart;
+        let dragInitEnd = fullEnd;
+
+        const hitBrush = (x) => {
+          if (Math.abs(x - viewState.selX0) <= 10) return "left";
+          if (Math.abs(x - viewState.selX1) <= 10) return "right";
+          if (x > viewState.selX0 + 8 && x < viewState.selX1 - 8) return "move";
+          return "new";
+        };
+
+        bCanvas.onpointermove = (ev) => {
+          const rect = bCanvas.getBoundingClientRect();
+          const x = ev.clientX - rect.left;
+          if (!dragMode) {
+            const mode = hitBrush(x);
+            bCanvas.style.cursor = mode === "left" || mode === "right" ? "ew-resize" : mode === "move" ? "grab" : "crosshair";
+            return;
+          }
+          const minSpan = Math.max(60_000, Math.round(fullSpan * 0.015));
+          if (dragMode === "left") {
+            viewState.domStart = Math.max(fullStart, Math.min(viewState.domEnd - minSpan, tsFromBrushX(x)));
+          } else if (dragMode === "right") {
+            viewState.domEnd = Math.min(fullEnd, Math.max(viewState.domStart + minSpan, tsFromBrushX(x)));
+          } else if (dragMode === "move") {
+            const dxMs = Math.round(((x - dragOriginX) / plotW) * fullSpan);
+            const curSpan = dragInitEnd - dragInitStart;
+            let ns = dragInitStart + dxMs;
+            let ne = ns + curSpan;
+            if (ns < fullStart) { ns = fullStart; ne = fullStart + curSpan; }
+            if (ne > fullEnd) { ne = fullEnd; ns = fullEnd - curSpan; }
+            viewState.domStart = ns;
+            viewState.domEnd = ne;
+          } else if (dragMode === "new") {
+            const tA = tsFromBrushX(dragOriginX);
+            const tB = tsFromBrushX(x);
+            if (Math.abs(tB - tA) >= minSpan) {
+              viewState.domStart = Math.min(tA, tB);
+              viewState.domEnd = Math.max(tA, tB);
+            }
+          }
+          renderMain();
+          drawBrush();
+          syncZoomUi();
+        };
+
+        bCanvas.onpointerdown = (ev) => {
+          if (ev.pointerType === "mouse" && ev.button !== 0) return;
+          const rect = bCanvas.getBoundingClientRect();
+          const x = ev.clientX - rect.left;
+          dragMode = hitBrush(x);
+          dragOriginX = x;
+          dragInitStart = viewState.domStart;
+          dragInitEnd = viewState.domEnd;
+          reconBrushDragging = true;
+          hideTooltip();
+          if (typeof bCanvas.setPointerCapture === "function") {
+            try { bCanvas.setPointerCapture(ev.pointerId); } catch {}
+          }
+          if (dragMode === "move") bCanvas.style.cursor = "grabbing";
+        };
+
+        const endDrag = (ev) => {
+          if (!dragMode) return;
+          dragMode = "";
+          reconBrushDragging = false;
+          bCanvas.style.cursor = "default";
+          if (ev && typeof bCanvas.releasePointerCapture === "function") {
+            try { bCanvas.releasePointerCapture(ev.pointerId); } catch {}
+          }
+          setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
+        };
+        bCanvas.onpointerup = endDrag;
+        bCanvas.onpointercancel = endDrag;
+        bCanvas.ondblclick = () => {
+          viewState.domStart = fullStart;
+          viewState.domEnd = fullEnd;
+          renderMain();
+          drawBrush();
+          syncZoomUi();
+        };
+      }
+
+      // Crosshair hover tooltip on stacked chart overlay
+      clearChartOverlay = () => { octx.clearRect(0, 0, W, H); };
+      const drawHover = (mx, my, clientX, clientY) => {
+        octx.clearRect(0, 0, W, H);
+        if (mx < padL || mx > padL + plotW || my < topY0 - 6 || my > botY1 + 6 || !viewState.visPts.length) {
+          hideTooltip();
+          return;
+        }
+        // Snap to nearest point in viewState.visPts
+        let best = null, bestDist = Infinity;
+        for (const p of viewState.visPts) {
+          const px = viewState.xOf(p[0]);
+          const d = Math.abs(px - mx);
+          if (d < bestDist) { bestDist = d; best = p; }
+        }
+        if (!best) return;
+        const bx = viewState.xOf(best[0]);
+        if (bx < padL - 2 || bx > padL + plotW + 2) {
+          hideTooltip();
+          return;
+        }
+        isChartHovered = true;
+
+        // Vertical crosshair across both panels
+        octx.save();
+        octx.setLineDash([3, 3]);
+        octx.strokeStyle = dark ? "rgba(226,232,240,0.45)" : "rgba(15,23,42,0.35)";
+        octx.lineWidth = 1;
+        octx.beginPath();
+        octx.moveTo(bx, topY0);
+        octx.lineTo(bx, topY1);
+        octx.moveTo(bx, botY0);
+        octx.lineTo(bx, botY1);
+        octx.stroke();
+        octx.restore();
+
+        // Top point dot
+        const ty = viewState.yTop(Number(best[1] || 0));
+        octx.fillStyle = colPrimary;
+        octx.beginPath();
+        octx.arc(bx, ty, 4, 0, Math.PI * 2);
+        octx.fill();
+        octx.strokeStyle = colSurface;
+        octx.lineWidth = 1.5;
+        octx.stroke();
+
+        // Bottom point dot aligned to exact plotted cumulative curve value
+        const cumUpcVal = isCredits ? viewState.cumUpcByTs.get(best[0]) : null;
+        const botVal = isCredits
+          ? (cumUpcVal != null ? cumUpcVal : (best[4] != null ? Number(best[4]) : null))
+          : (best[10] != null ? Number(best[10]) : null);
+        if (botVal != null && Number.isFinite(botVal)) {
+          const by = viewState.yBot(botVal);
+          octx.fillStyle = colImplied;
+          octx.beginPath();
+          octx.arc(bx, by, 4, 0, Math.PI * 2);
+          octx.fill();
+          octx.strokeStyle = colSurface;
+          octx.lineWidth = 1.5;
+          octx.stroke();
+        }
+
+        let rowsHtml = "";
+        if (isCredits) {
+          rowsHtml += `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${colPrimary}"></span>${esc(r.tipBal)}</span><span class="tip-val num">${Number(best[1] || 0).toFixed(3)}</span></div>`;
+          if (best[2] > 0) {
+            rowsHtml += `<div class="tip-row"><span class="tip-name">${esc(r.tipCredDelta)}</span><span class="tip-val num">-${Number(best[2]).toFixed(3)} · ${best[5]} req · ${esc(money(best[3]))}</span></div>`;
+          }
+          if (cumUpcVal != null) {
+            rowsHtml += `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${colImplied}"></span>${esc(r.tipCredUpc)}</span><span class="tip-val num">${esc(fmtReconUpc(cumUpcVal))}</span></div>`;
+          } else if (best[4] != null) {
+            rowsHtml += `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${colImplied}"></span>${esc(r.tipCredUpc)}</span><span class="tip-val num">${esc(fmtReconUpc(best[4]))}</span></div>`;
+          }
+        } else {
+          rowsHtml += `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${colPrimary}"></span>${esc(r.tipRem)}</span><span class="tip-val num">${Number(best[1] || 0).toFixed(0)}%</span></div>`;
+          if (best[9] > 0 || best[8] > 0) {
+            rowsHtml += `<div class="tip-row"><span class="tip-name">${esc(r.tipWinDrop)}</span><span class="tip-val num">-${Number(best[9] || 0).toFixed(0)}% · ${esc(money(best[8]))}</span></div>`;
+          }
+          if (best[10] != null) {
+            rowsHtml += `<div class="tip-row"><span class="tip-name"><span class="swatch" style="background:${colImplied}"></span>${esc(r.tipImplied(selWin))}</span><span class="tip-val num">${esc(fmtReconMoney(best[10]))}</span></div>`;
+          }
+          if (best[2] > 0) {
+            rowsHtml += `<div class="tip-row"><span class="tip-name">${esc(r.tipStep)}</span><span class="tip-val num">-${best[2]}% · ${best[4]} req · ${esc(money(best[3]))}</span></div>`;
+          }
+        }
+        showTooltip(`<div class="tip-title"><span>${esc(fmtReconTime(best[0], true))}</span></div>${rowsHtml}`, clientX, clientY);
+      };
+
+      overCanvas.onpointermove = (ev) => {
+        const rect = overCanvas.getBoundingClientRect();
+        drawHover(ev.clientX - rect.left, ev.clientY - rect.top, ev.clientX, ev.clientY);
+      };
+      overCanvas.onpointerleave = () => {
+        if (hideTooltip()) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
+      };
+      overCanvas.onpointercancel = overCanvas.onpointerleave;
     }
 
     function renderRequests(data) {
@@ -4240,8 +5740,14 @@
       const zst = data.zst || {};
       const badge = getSqliteBadgeInfo(sq, tr);
       const zstBadgeHtml = renderZstBadgeInner(zst, tr);
-      const customLbl = state.period === "custom" && data.start_date
-        ? (data.start_date === data.end_date ? data.start_date.slice(5) : `${data.start_date.slice(5)}~${data.end_date.slice(5)}`)
+      const effStartDate = state.activeTab === "reconcile"
+        ? (state.reconcileData?.start_date || state.customStart || data.start_date)
+        : (data.start_date || state.customStart);
+      const effEndDate = state.activeTab === "reconcile"
+        ? (state.reconcileData?.end_date || state.customEnd || data.end_date)
+        : (data.end_date || state.customEnd);
+      const customLbl = state.period === "custom" && effStartDate
+        ? (effStartDate === effEndDate ? effStartDate.slice(5) : `${effStartDate.slice(5)}~${effEndDate.slice(5)}`)
         : tr.periods.custom;
 
       const enabledSources = (data.sources || []).filter((s) => s && s.enabled);
@@ -4250,7 +5756,7 @@
         state.selectedSource = "";
       }
       let sourceControlHtml = "";
-      if (state.activeTab !== "settings" && enabledSources.length > 1) {
+      if (state.activeTab !== "settings" && state.activeTab !== "reconcile" && enabledSources.length > 1) {
         if (enabledSources.length <= 4) {
           sourceControlHtml = `<div class="seg source-seg" role="group" aria-label="${esc(tr.sourceFilterAria)}">` +
             `<button class="seg-btn${!effSource ? " active" : ""}" data-source="" aria-pressed="${!effSource ? "true" : "false"}" type="button">${esc(tr.allSources(enabledSources.length))}</button>` +
@@ -4294,13 +5800,19 @@
 
       const bodyHtml = state.activeTab === "settings"
         ? renderSettings(data)
-        : state.activeTab === "requests"
-          ? renderRequests(data)
-          : renderOverview(data);
+        : state.activeTab === "reconcile"
+          ? renderReconcile()
+          : state.activeTab === "requests"
+            ? renderRequests(data)
+            : renderOverview(data);
 
       const searchFocused = document.activeElement && document.activeElement.id === "usage-search";
       const selS = searchFocused ? document.activeElement.selectionStart : null;
       const selE = searchFocused ? document.activeElement.selectionEnd : null;
+
+      const reconUnacc = Number(state.reconcileData?.total_unaccounted_episodes || 0);
+      const reconBadgeHtml = reconUnacc > 0 ? `<span class="tab-count num">${reconUnacc}</span>` : "";
+      const isRefreshSpinning = state.activeTab === "reconcile" ? state.reconcileLoading : state.loading;
 
       mount.innerHTML = `
         <div class="shell">
@@ -4309,6 +5821,7 @@
               <nav class="page-tabs" role="tablist" aria-label="${esc(tr.navLabel)}">
                 <button class="page-tab${state.activeTab === "overview" ? " active" : ""}" id="tab-overview" role="tab" aria-selected="${state.activeTab === "overview" ? "true" : "false"}" aria-controls="panel-overview" tabindex="${state.activeTab === "overview" ? "0" : "-1"}" data-tab="overview" type="button">${ICONS.overview}<span>${esc(tr.tabOverview)}</span></button>
                 <button class="page-tab${state.activeTab === "requests" ? " active" : ""}" id="tab-requests" role="tab" aria-selected="${state.activeTab === "requests" ? "true" : "false"}" aria-controls="panel-requests" tabindex="${state.activeTab === "requests" ? "0" : "-1"}" data-tab="requests" type="button">${ICONS.list}<span>${esc(tr.tabRequests)}</span><span class="tab-count num">${Number(data.requests_total) || 0}</span></button>
+                <button class="page-tab${state.activeTab === "reconcile" ? " active" : ""}" id="tab-reconcile" role="tab" aria-selected="${state.activeTab === "reconcile" ? "true" : "false"}" aria-controls="panel-reconcile" tabindex="${state.activeTab === "reconcile" ? "0" : "-1"}" data-tab="reconcile" type="button">${ICONS.reconcile}<span>${esc(tr.tabReconcile)}</span>${reconBadgeHtml}</button>
                 <button class="page-tab${state.activeTab === "settings" ? " active" : ""}" id="tab-settings" role="tab" aria-selected="${state.activeTab === "settings" ? "true" : "false"}" aria-controls="panel-settings" tabindex="${state.activeTab === "settings" ? "0" : "-1"}" data-tab="settings" type="button">${ICONS.settings}<span>${esc(tr.tabSettings)}</span></button>
               </nav>
               <div class="brand-inline">
@@ -4321,7 +5834,7 @@
               ${sourceControlHtml}
               ${state.activeTab !== "settings" ? `<div class="seg">${periodSeg}</div>` : ""}
               <button class="icon-btn square" data-action="theme" title="${esc(tr.themeToggle)}" aria-label="${esc(tr.themeToggle)}" type="button">${isDark() ? ICONS.sun : ICONS.moon}</button>
-              ${state.activeTab !== "settings" ? `<button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>` : ""}
+              ${state.activeTab !== "settings" ? `<button class="icon-btn${isRefreshSpinning ? " spinning" : ""}" data-action="refresh" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>` : ""}
             </div>
           </header>
           ${state.error ? `<div class="error-banner" role="alert"><span>${esc(state.error)}</span><button class="more-btn" data-action="refresh" type="button">${esc(tr.retry)}</button></div>` : ""}
@@ -4345,6 +5858,16 @@
       if (state.activeTab === "overview") {
         observeChartStage();
         scheduleChartDraw();
+      } else if (state.activeTab === "reconcile") {
+        if (!state.reconcileLoading && (!state.reconcileData || state.reconcileKey !== currentReconcileReqKey()) && !state.reconcileError) {
+          void fetchReconcile({ keepScroll: false });
+        } else if (state.reconcileData && state.reconSubTab !== "table") {
+          observeChartStage();
+          scheduleChartDraw();
+        } else if (chartResizeObserver) {
+          chartResizeObserver.disconnect();
+          chartResizeObserver = null;
+        }
       } else if (chartResizeObserver) {
         chartResizeObserver.disconnect();
         chartResizeObserver = null;
@@ -4409,6 +5932,27 @@
             }
             state.activeTab = next;
             if (typeof btn.focus === "function") btn.focus({ preventScroll: true });
+            if (next === "reconcile") {
+              deferredSilentRender = false;
+              deferredSettingsRender = false;
+              renderPreservingFocusAndScroll({ keepScroll: false });
+              if (!state.reconcileData || state.reconcileKey !== currentReconcileReqKey()) {
+                void fetchReconcile({ keepScroll: false });
+              }
+              return;
+            }
+            if ((next === "overview" || next === "requests") && state.data) {
+              const periodDrift = (
+                state.data.period !== state.period ||
+                (state.period === "custom" && (state.data.start_date !== state.customStart || state.data.end_date !== state.customEnd))
+              );
+              if (periodDrift) {
+                state.page = 1;
+                state.fetchOffset = 0;
+                void refresh({ keepScroll: false, kind: "period" });
+                return;
+              }
+            }
             if (next === "requests" && needsServerRefetch(state.data)) {
               state.page = 1;
               state.fetchOffset = 0;
@@ -4424,7 +5968,7 @@
 
       const tablistEl = mount.querySelector("[role='tablist']");
       if (tablistEl) {
-        const tabOrder = ["overview", "requests", "settings"];
+        const tabOrder = ["overview", "requests", "reconcile", "settings"];
         tablistEl.addEventListener("keydown", (ev) => {
           const idx = tabOrder.indexOf(state.activeTab);
           if (idx < 0) return;
@@ -4459,7 +6003,12 @@
             custBtn.classList.remove("active");
             custBtn.setAttribute("aria-pressed", "false");
           }
-          void refresh({ keepScroll: false, fresh: false, kind: "period" });
+          if (state.activeTab === "reconcile") {
+            state.reconZoom = null;
+            void fetchReconcile({ keepScroll: false, fresh: false });
+          } else {
+            void refresh({ keepScroll: false, fresh: false, kind: "period" });
+          }
         });
       });
 
@@ -4484,7 +6033,12 @@
         state.rangeOpen = false;
         state.page = 1;
         state.fetchOffset = 0;
-        void refresh({ keepScroll: false, fresh: false, kind: "period" });
+        if (state.activeTab === "reconcile") {
+          state.reconZoom = null;
+          void fetchReconcile({ keepScroll: false, fresh: false });
+        } else {
+          void refresh({ keepScroll: false, fresh: false, kind: "period" });
+        }
       };
 
       const applyBtn = mount.querySelector("[data-action='range-apply']");
@@ -4510,7 +6064,61 @@
       });
 
       const refreshBtn = mount.querySelector("[data-action='refresh']");
-      if (refreshBtn) refreshBtn.addEventListener("click", () => { void refresh({ keepScroll: true, fresh: true, kind: "period" }); });
+      if (refreshBtn) {
+        refreshBtn.addEventListener("click", () => {
+          if (state.activeTab === "reconcile") {
+            void fetchReconcile({ keepScroll: true, fresh: true });
+          } else {
+            void refresh({ keepScroll: true, fresh: true, kind: "period" });
+          }
+        });
+      }
+
+      // Reconcile tab interactions (pool/plan selector, window/ledger selector, sub-tabs, zoom reset, row expand)
+      mount.querySelectorAll("[data-recon-pool]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const pk = btn.getAttribute("data-recon-pool") || "";
+          if (!pk) return;
+          state.reconPoolKey = pk;
+          if (state.reconWindow === "credits") state.reconWindow = "";
+          state.reconZoom = null;
+          state.reconExpandedEp = null;
+          renderPreservingFocusAndScroll({ keepScroll: true });
+        });
+      });
+      mount.querySelectorAll("[data-recon-win]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const w = btn.getAttribute("data-recon-win") || "";
+          if (!w || w === state.reconWindow) return;
+          state.reconWindow = w;
+          state.reconZoom = null;
+          state.reconExpandedEp = null;
+          renderPreservingFocusAndScroll({ keepScroll: true });
+        });
+      });
+      mount.querySelectorAll("[data-recon-subtab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const st = btn.getAttribute("data-recon-subtab") || "chart";
+          if (st === state.reconSubTab) return;
+          state.reconSubTab = st;
+          renderPreservingFocusAndScroll({ keepScroll: true });
+        });
+      });
+      const reconResetBtn = mount.querySelector("[data-action='recon-zoom-reset']");
+      if (reconResetBtn) {
+        reconResetBtn.addEventListener("click", () => {
+          state.reconZoom = null;
+          renderPreservingFocusAndScroll({ keepScroll: true });
+        });
+      }
+      mount.querySelectorAll("[data-recon-ep]").forEach((row) => {
+        row.addEventListener("click", () => {
+          const k = row.getAttribute("data-recon-ep");
+          if (!k) return;
+          state.reconExpandedEp = state.reconExpandedEp === k ? null : k;
+          renderPreservingFocusAndScroll({ keepScroll: true });
+        });
+      });
 
       const dismissSaveErrBtn = mount.querySelector("[data-action='dismiss-save-err']");
       if (dismissSaveErrBtn) {
@@ -4882,7 +6490,9 @@
     });
     if (typeof ResizeObserver !== "function") {
       window.addEventListener("resize", () => {
-        if (state.activeTab === "overview" && state.data) scheduleChartDraw();
+        if ((state.activeTab === "overview" && state.data) || (state.activeTab === "reconcile" && state.reconcileData)) {
+          scheduleChartDraw();
+        }
       });
     }
     mount.addEventListener("pointerdown", (ev) => {
@@ -4914,7 +6524,7 @@
     mount.addEventListener("pointermove", bumpPassiveActivity, { passive: true });
     // Dismiss pinned touch chart tooltip when tapping anywhere outside the overlay canvas, then flush deferred silent render
     window.addEventListener("pointerdown", (ev) => {
-      if (tooltipEl && tooltipEl.style.display === "block" && ev.target?.id !== "c-over") {
+      if (tooltipEl && tooltipEl.style.display === "block" && ev.target?.id !== "c-over" && ev.target?.id !== "recon-over") {
         if (hideTooltip()) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
       }
     }, true);
@@ -4937,8 +6547,13 @@
         ) {
           const autoSec = Number(state.settings.auto_refresh_sec || 0);
           const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
-          if (autoSec > 0 || isZstIndexing) {
-            void refresh({ silent: true, keepScroll: true, kind: "silent" });
+          const isReconIndexing = Boolean(state.activeTab === "reconcile" && state.reconcileData?.timeline_status?.indexing && state.reconcileData.timeline_status.pending_files > 0);
+          if (autoSec > 0 || isZstIndexing || isReconIndexing) {
+            if (state.activeTab === "reconcile") {
+              void fetchReconcile({ silent: true, keepScroll: true });
+            } else {
+              void refresh({ silent: true, keepScroll: true, kind: "silent" });
+            }
           }
         }
       }, 0);

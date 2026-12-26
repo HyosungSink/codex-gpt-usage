@@ -875,6 +875,55 @@ async function queryReport({ period = "default", start = "", end = "", model = "
   return req;
 }
 
+async function queryReconcile({ period = "default", start = "", end = "", source = "", bypassCache = false } = {}) {
+  const selectedStart = cleanDate(start);
+  const selectedEnd = cleanDate(end);
+  const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
+  const selectedSource = typeof source === "string" ? source.trim().slice(0, 48) : "";
+
+  const key = JSON.stringify([
+    "reconcile",
+    selectedPeriod,
+    selectedStart,
+    selectedEnd,
+    selectedSource,
+  ]);
+  const reqEpoch = cacheEpoch;
+  const skipCache = Boolean(bypassCache) || settingsWritesInFlight > 0;
+  if (!skipCache) {
+    const cached = getMicroCache(key);
+    if (cached) return cached;
+    if (inflight.has(key)) return inflight.get(key);
+  }
+
+  const req = sendWorkerWithRetry(
+    {
+      cmd: "reconcile",
+      period: selectedPeriod,
+      start: selectedStart,
+      end: selectedEnd,
+      source: selectedSource,
+    },
+    { retryOnTimeout: false }
+  ).then((data) => {
+    if (data?.timeline_status?.indexing && Number(data?.timeline_status?.pending_files || 0) > 0) {
+      lastZstIndexing = true;
+    }
+    if (cacheEpoch === reqEpoch && settingsWritesInFlight === 0) {
+      setMicroCache(key, data);
+    }
+    return data;
+  });
+
+  if (!skipCache) {
+    inflight.set(key, req);
+    req.finally(() => {
+      if (inflight.get(key) === req) inflight.delete(key);
+    }).catch(() => {});
+  }
+  return req;
+}
+
 // --- Static & SSR asset cache with (mtimeMs, size, ino) invalidation + safe HTML escaping ---
 const staticCache = new Map();
 
@@ -1336,7 +1385,7 @@ export async function startServer({ port = 3499 } = {}) {
         fetchSite === "same-origin"
       );
       if (
-        (url.pathname === "/api/data" || url.pathname === "/api/settings") &&
+        (url.pathname === "/api/data" || url.pathname === "/api/reconcile" || url.pathname === "/api/settings") &&
         !tokenOk &&
         STALE_TOKEN_RE.test(rawPageToken) &&
         (isNullOrigin || isPlainLanOrigin || isSameOriginProxyStale || (!disallowedFetchSite && (!rawOrigin || isLoopbackOrigin || isForwardedOrigin)))
@@ -1433,6 +1482,23 @@ export async function startServer({ port = 3499 } = {}) {
             source: url.searchParams.get("source") || "",
             limit: url.searchParams.get("limit") || 250,
             offset: url.searchParams.get("offset") || 0,
+            bypassCache: freshParam === "1" || freshParam === "true",
+          });
+          sendJson(res, 200, data, reqOrigin, headOnly);
+        } catch (error) {
+          sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin, headOnly);
+        }
+        return;
+      }
+
+      if (url.pathname === "/api/reconcile") {
+        try {
+          const freshParam = url.searchParams.get("fresh") || url.searchParams.get("bypass_cache") || "";
+          const data = await queryReconcile({
+            period: url.searchParams.get("period") || "default",
+            start: url.searchParams.get("start") || "",
+            end: url.searchParams.get("end") || "",
+            source: url.searchParams.get("source") || "",
             bypassCache: freshParam === "1" || freshParam === "true",
           });
           sendJson(res, 200, data, reqOrigin, headOnly);

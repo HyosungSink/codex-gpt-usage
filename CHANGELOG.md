@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.6.0] - 2026-12-27
+
+### Added
+- **只读历史「额度对账」与 Credits 账本（[`scripts/codex_usage.py`](scripts/codex_usage.py) / [`service.mjs`](service.mjs) / [`ui/app.js`](ui/app.js) / [`ui/style.css`](ui/style.css)）**：
+  - **严格零损伤、零写盘、零干扰缓存命中**：新增按需只读历史额度提取引擎 `QuotaTimelineCache`（缓存于 `~/.cache/codex-gpt-usage/quota-timeline-v1.json.gz`，`0600` 权限、零路径与零对话内容隐私），仅通过纯只读流式读取 `.jsonl` / `.jsonl.zst` 会话内嵌的 `rate_limits` 变化跃迁，绝不写入、锁定或触碰 `~/.codex/` 及额外目录任何文件，也绝不打开 SQLite；
+  - **零前台负担设计**：概览 / 明细 / 设置页及 10 秒常规轮询完全不加载或计算额度对账；仅当切换到「额度对账」标签页时才按需请求 `GET /api/reconcile`（复用同等级 `Host` / `Origin` / `X-Page-Token` 401 自动自愈安全防护），支持 `7d`/`30d` 同步即刻出图与 `all` 超长历史后台低负载渐进补齐；
+  - **多维度精准对账算法（`build_codex_reconciliation`）**：按 `(limit_id, plan_type, window)` 拆分 `Codex · prolite`、`Codex · plus`、`Codex · pro`、`Codex Spark` 等配额池与周/5h 窗口，自动吸收 OpenAI 服务端 `resets_at` ±1–35 秒时钟漂移、用窗口内单调高水位线过滤多会话并发乱序回跳、自动剥离 100% 满额后的 Credits 超额计费回合，并独立构建 **Credits 扣费账本**（反推实测 `$/Credit` 单价与余额估值）；
+  - **双联曲线 + 拉窗帘精确缩放 + 二级导航**：顶部单卡集成「配额池/档位」与「窗口/账本」两组精简选择器与 4 项关键指标（反推等价周/5h 额度含中位数与 P25–P75、每 1% 费用与 Fast 占比、已追踪扣费与未归因提示、匹配用量）；页内采用「趋势曲线 / 扣费区间明细」二级导航，趋势页提供上下独立双联画布（上：官方剩余 % + 费用折算参考虚线 + 重置竖线；下：窗口累计反推等价周/5h 总额度曲线 + 稳态单段反推菱形标记）与底部可拖拽「拉窗帘」区间缩放滑块（实时重算任意子区间指标），明细页支持点击展开模型/设备来源与折叠的 `1%` 步进子明细。
+
 ## [1.5.3] - 2026-12-27
 
 ### Fixed

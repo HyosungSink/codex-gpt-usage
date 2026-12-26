@@ -73,6 +73,14 @@ EXTRA_COLD_SCAN_TTL_SEC = 60.0
 MAX_DECODE_SPEED_TPS = 2000.0
 MIN_VALID_TS_SEC = 946_684_800  # 2000-01-01T00:00:00Z
 MAX_VALID_TS_SEC = 4_102_444_800  # 2100-01-01T00:00:00Z
+QUOTA_TIMELINE_CACHE_VERSION = 1
+QUOTA_TIMELINE_SYNC_BUDGET_SEC = 3.0
+QUOTA_TIMELINE_FLUSH_SEC = 4.0
+QUOTA_TIMELINE_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+QUOTA_RESET_JITTER_SEC = 600
+QUOTA_EPISODE_STEP_PCT = 5.0
+QUOTA_EPISODE_IDLE_MS = 15 * 60 * 1000
+QUOTA_HEARTBEAT_MS = 30 * 60 * 1000
 
 DEFAULT_UI_SETTINGS: dict[str, Any] = {
     "lang": "auto",  # "auto" | "zh" | "en"
@@ -7173,6 +7181,1321 @@ def _scan_files_by_suffix(root: Path, suffix: str) -> list[tuple[Path, os.stat_r
     return out
 
 
+# --- Strictly read-only historical quota & credits timeline cache + reconciliation engine ---
+
+def _norm_reset_sec(val: Any) -> int:
+    n = max(0, _safe_int(val, 0))
+    if n > 100_000_000_000:
+        n = n // 1000
+    return n if MIN_VALID_TS_SEC <= n <= MAX_VALID_TS_SEC else 0
+
+
+def _extract_quota_transitions_from_file(
+    path: Path,
+    *,
+    is_zst: bool,
+    cancel_event: threading.Event | None = None,
+) -> list[list[Any]]:
+    """Strictly read-only streaming extractor for compact rate_limits transitions in one rollout file.
+
+    Returns compact privacy-safe lists (zero paths, zero prompts, zero secrets):
+      [ts_ms, lid, plan, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal]
+    """
+    events: list[list[Any]] = []
+    last_emitted_by_lid: dict[str, list[Any]] = {}
+    last_seen_by_lid: dict[str, list[Any]] = {}
+
+    def _consume_line(raw: bytes) -> None:
+        if b'"rate_limits"' not in raw:
+            return
+        if len(raw) > MAX_ROLLOUT_LINE_BYTES:
+            return
+        try:
+            obj = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(obj, dict):
+            return
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            return
+        rl = payload.get("rate_limits")
+        if not isinstance(rl, dict):
+            return
+        ts_ms = parse_iso_ms(obj.get("timestamp"))
+        if ts_ms is None or ts_ms <= 0:
+            return
+        prim_raw = rl.get("primary")
+        sec_raw = rl.get("secondary")
+        cred_raw = rl.get("credits")
+        p_used: float | None = None
+        p_win = 0
+        p_rst = 0
+        if isinstance(prim_raw, dict):
+            pu = _safe_float(prim_raw.get("used_percent"), -1.0)
+            if pu >= 0.0:
+                p_used = round(max(0.0, min(100.0, pu)), 2)
+                p_win = max(0, _safe_int(prim_raw.get("window_minutes"), 0))
+                p_rst = _norm_reset_sec(prim_raw.get("resets_at"))
+        s_used: float | None = None
+        s_win = 0
+        s_rst = 0
+        if isinstance(sec_raw, dict):
+            su = _safe_float(sec_raw.get("used_percent"), -1.0)
+            if su >= 0.0:
+                s_used = round(max(0.0, min(100.0, su)), 2)
+                s_win = max(0, _safe_int(sec_raw.get("window_minutes"), 0))
+                s_rst = _norm_reset_sec(sec_raw.get("resets_at"))
+        cred_bal: float | None = None
+        if isinstance(cred_raw, dict) and cred_raw.get("has_credits"):
+            cb = _safe_float(cred_raw.get("balance"), -1.0)
+            if cb >= 0.0:
+                cred_bal = round(cb, 6)
+        if p_used is None and s_used is None and cred_bal is None:
+            return
+
+        lid = _clean_str(rl.get("limit_id") or "codex", 48).strip() or "codex"
+        plan = _clean_str(rl.get("plan_type") or "", 32).strip().lower()
+        rec = [ts_ms, lid, plan, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal]
+        prev_em = last_emitted_by_lid.get(lid)
+        prev_seen = last_seen_by_lid.get(lid)
+        if prev_em is None:
+            events.append(rec)
+            last_emitted_by_lid[lid] = rec
+            last_seen_by_lid[lid] = rec
+            return
+
+        cred_changed = prev_em[9] != cred_bal
+        changed = (
+            prev_em[2] != plan
+            or prev_em[3] != p_used
+            or prev_em[4] != p_win
+            or (p_rst > 0 and prev_em[5] > 0 and abs(p_rst - prev_em[5]) > 300)
+            or (bool(p_rst) != bool(prev_em[5]))
+            or prev_em[6] != s_used
+            or prev_em[7] != s_win
+            or (s_rst > 0 and prev_em[8] > 0 and abs(s_rst - prev_em[8]) > 300)
+            or (bool(s_rst) != bool(prev_em[8]))
+            or cred_changed
+            or (ts_ms - prev_em[0]) >= QUOTA_HEARTBEAT_MS
+        )
+        if changed:
+            # When credits balance drops after a quiet stretch, emit the immediately preceding flat anchor
+            # so (anchor_ts, drop_ts] brackets only the turn(s) that actually consumed credits.
+            if cred_changed and prev_seen is not None and prev_seen[0] > prev_em[0] and prev_seen[0] < ts_ms:
+                events.append(prev_seen)
+            events.append(rec)
+            last_emitted_by_lid[lid] = rec
+        last_seen_by_lid[lid] = rec
+
+    if is_zst:
+        for raw in _iter_zst_lines(path, cancel_event=cancel_event):
+            if cancel_event is not None and cancel_event.is_set():
+                return []
+            _consume_line(raw)
+    else:
+        with path.open("rb") as fh:
+            for raw in fh:
+                if cancel_event is not None and cancel_event.is_set():
+                    return []
+                _consume_line(raw)
+
+    # Always keep the final observation per limit_id so flat tails extend to end-of-session
+    for lid, tail_rec in last_seen_by_lid.items():
+        em = last_emitted_by_lid.get(lid)
+        if em is not None and tail_rec[0] > em[0]:
+            events.append(tail_rec)
+    return events
+
+
+def _file_could_overlap_quota_range(
+    rel_key: str,
+    mtime_sec: float,
+    cutoff_ms: int | None,
+    end_ms_excl: int | None,
+) -> bool:
+    if cutoff_ms is not None and mtime_sec > 0:
+        # 8-day lead-in captures the start of any active weekly quota window spanning cutoff_ms
+        if int(mtime_sec * 1000) < cutoff_ms - 8 * 86400_000:
+            return False
+    if end_ms_excl is not None:
+        m = _RE_ROLLOUT_MONTH.search(rel_key)
+        if m and m.group(3):
+            try:
+                y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                # Rollout filename date is session creation date; skip files created >=2 days after end_ms_excl
+                f_ms = _local_midnight_ms(y, mo, d)
+                if f_ms >= end_ms_excl + 2 * 86400_000:
+                    return False
+            except (ValueError, OSError):
+                pass
+    return True
+
+
+def _validate_quota_cache_events(raw_ev: Any) -> list[list[Any]] | None:
+    if not isinstance(raw_ev, list):
+        return None
+    out: list[list[Any]] = []
+    for item in raw_ev:
+        if not isinstance(item, list) or len(item) != 10:
+            return None
+        ts_ms = _safe_finite_int(item[0])
+        if ts_ms is None or ts_ms <= 0:
+            return None
+        lid = _clean_str(item[1] or "codex", 48).strip() or "codex"
+        plan = _clean_str(item[2] or "", 32).strip().lower()
+        pu = None if item[3] is None else round(max(0.0, min(100.0, _safe_float(item[3], 0.0))), 2)
+        pw = max(0, _safe_int(item[4], 0))
+        pr = _norm_reset_sec(item[5])
+        su = None if item[6] is None else round(max(0.0, min(100.0, _safe_float(item[6], 0.0))), 2)
+        sw = max(0, _safe_int(item[7], 0))
+        sr = _norm_reset_sec(item[8])
+        cb = None if item[9] is None else round(max(0.0, _safe_float(item[9], 0.0)), 6)
+        out.append([ts_ms, lid, plan, pu, pw, pr, su, sw, sr, cb])
+    return out
+
+
+class QuotaTimelineCache:
+    """Strictly on-demand, privacy-safe, read-only cache of Codex rate_limits transitions.
+
+    Never loaded, scanned, or threaded during Overview/Requests/Settings queries.
+    """
+
+    def __init__(self, *, allow_background: bool = False) -> None:
+        self._allow_background = allow_background
+        self._lock = threading.Lock()
+        self._loaded_disk = False
+        self._home_sig = ""
+        # rel_key -> {"sig": str, "sid": str, "min_ts": int, "max_ts": int, "ev": list[list[Any]]}
+        self._entries: dict[str, dict[str, Any]] = {}
+        self._failed_sigs: dict[str, str] = {}
+        self._unreadable_sigs: dict[str, str] = {}
+        self._dirty = False
+        self._gen = 0
+        self._stop_event = threading.Event()
+        self._cancel_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._bg_thread: threading.Thread | None = None
+        self._bg_running = False
+        self._bg_queue: list[tuple[str, Path, str, str, bool]] = []
+        self._bg_total = 0
+
+    @property
+    def _cache_path(self) -> Path:
+        return _cache_dir() / f"quota-timeline-v{QUOTA_TIMELINE_CACHE_VERSION}.json.gz"
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            self._cancel_event.set()
+        self._wake_event.set()
+
+    def stop(self) -> None:
+        self.request_stop()
+        t = self._bg_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=1.2)
+        with self._lock:
+            need_flush = self._dirty
+        if need_flush:
+            self._save_disk()
+
+    def is_bg_indexing(self) -> bool:
+        with self._lock:
+            return bool(self._bg_running and self._bg_thread is not None and self._bg_thread.is_alive())
+
+    def _reset_if_home_changed(self, codex_home: Path) -> None:
+        hsig = f"{codex_home}|{_cache_dir()}"
+        with self._lock:
+            if self._home_sig and self._home_sig != hsig:
+                self._cancel_event.set()
+                if not self._stop_event.is_set():
+                    self._cancel_event = threading.Event()
+                self._entries.clear()
+                self._failed_sigs.clear()
+                self._unreadable_sigs.clear()
+                self._bg_queue.clear()
+                self._bg_total = 0
+                self._loaded_disk = False
+                self._dirty = False
+                self._gen += 1
+            self._home_sig = hsig
+
+    def _load_disk_locked(self) -> None:
+        if self._loaded_disk:
+            return
+        self._loaded_disk = True
+        cp = self._cache_path
+        if not cp.is_file():
+            return
+        try:
+            raw = json.loads(_read_bounded_gzip(cp, max_bytes=QUOTA_TIMELINE_MAX_DECOMPRESSED_BYTES).decode("utf-8"))
+        except (OSError, ValueError, zlib.error, EOFError):
+            return
+        if (
+            not isinstance(raw, dict)
+            or _safe_int(raw.get("version"), 0) != QUOTA_TIMELINE_CACHE_VERSION
+            or not isinstance(raw.get("files"), dict)
+        ):
+            return
+        for k, ent in raw["files"].items():
+            if not isinstance(k, str) or not isinstance(ent, dict):
+                continue
+            sig = ent.get("sig")
+            if not isinstance(sig, str):
+                continue
+            ev = _validate_quota_cache_events(ent.get("ev"))
+            if ev is None:
+                continue
+            sid = _clean_str(ent.get("sid") or _key_source_id(k), 32) or "primary"
+            min_ts = _safe_int(ent.get("min_ts"), ev[0][0] if ev else 0)
+            max_ts = _safe_int(ent.get("max_ts"), ev[-1][0] if ev else 0)
+            self._entries[k] = {"sig": sig, "sid": sid, "min_ts": min_ts, "max_ts": max_ts, "ev": ev}
+        fmap = raw.get("failed")
+        if isinstance(fmap, dict):
+            for fk, fsig in fmap.items():
+                if isinstance(fk, str) and isinstance(fsig, str):
+                    self._failed_sigs[fk] = fsig
+
+    def _save_disk(self) -> None:
+        with self._lock:
+            if not self._dirty:
+                return
+            payload = {
+                "version": QUOTA_TIMELINE_CACHE_VERSION,
+                "files": {
+                    k: {
+                        "sig": v["sig"],
+                        "sid": v["sid"],
+                        "min_ts": v["min_ts"],
+                        "max_ts": v["max_ts"],
+                        "ev": v["ev"],
+                    }
+                    for k, v in self._entries.items()
+                },
+                "failed": dict(self._failed_sigs),
+            }
+            self._dirty = False
+        try:
+            _atomic_write_json_gz(self._cache_path, payload, pre_sanitized=True)
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def _index_one_file(
+        self,
+        rel_key: str,
+        path: Path,
+        sig: str,
+        sid: str,
+        is_zst: bool,
+        cancel_event: threading.Event | None = None,
+    ) -> bool:
+        try:
+            ev = _extract_quota_transitions_from_file(path, is_zst=is_zst, cancel_event=cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+        except PermissionError:
+            with self._lock:
+                self._unreadable_sigs[rel_key] = sig
+            return False
+        except (ValueError, RuntimeError, zlib.error, EOFError):
+            with self._lock:
+                self._failed_sigs[rel_key] = sig
+                self._dirty = True
+            return False
+        except OSError:
+            return False
+        min_ts = ev[0][0] if ev else 0
+        max_ts = ev[-1][0] if ev else 0
+        with self._lock:
+            self._entries[rel_key] = {"sig": sig, "sid": sid, "min_ts": min_ts, "max_ts": max_ts, "ev": ev}
+            self._failed_sigs.pop(rel_key, None)
+            self._unreadable_sigs.pop(rel_key, None)
+            self._dirty = True
+            self._gen += 1
+        return True
+
+    def _ensure_bg_thread_locked(self) -> None:
+        if not self._allow_background or self._stop_event.is_set():
+            return
+        if self._bg_thread is not None and self._bg_thread.is_alive():
+            self._wake_event.set()
+            return
+        self._bg_running = True
+        self._bg_thread = threading.Thread(
+            target=self._bg_loop,
+            name="codex-quota-timeline-bg",
+            daemon=True,
+        )
+        self._bg_thread.start()
+
+    def _bg_loop(self) -> None:
+        last_flush = time.monotonic()
+        try:
+            while not self._stop_event.is_set():
+                with self._lock:
+                    cancel_ev = self._cancel_event
+                    item = self._bg_queue.pop(0) if self._bg_queue else None
+                if item is None:
+                    if self._dirty:
+                        self._save_disk()
+                    with self._lock:
+                        if not self._bg_queue:
+                            self._bg_running = False
+                            return
+                    continue
+                if cancel_ev.is_set():
+                    with self._lock:
+                        self._bg_running = False
+                        return
+                rel_key, path, sig, sid, is_zst = item
+                with self._lock:
+                    cur = self._entries.get(rel_key)
+                    skip = (
+                        (cur is not None and cur.get("sig") == sig)
+                        or self._failed_sigs.get(rel_key) == sig
+                        or self._unreadable_sigs.get(rel_key) == sig
+                    )
+                if not skip:
+                    self._index_one_file(rel_key, path, sig, sid, is_zst, cancel_event=cancel_ev)
+                    now_m = time.monotonic()
+                    if (now_m - last_flush) >= QUOTA_TIMELINE_FLUSH_SEC:
+                        self._save_disk()
+                        last_flush = now_m
+                    # Yield gently so foreground queries and Codex stay smooth
+                    time.sleep(0.002)
+        finally:
+            if self._dirty:
+                self._save_disk()
+            with self._lock:
+                self._bg_running = False
+
+    def collect_events(
+        self,
+        codex_home: Path,
+        files: list[tuple[str, Path, str, str, bool, float]],
+        *,
+        cutoff_ms: int | None,
+        end_ms_excl: int | None,
+        sync_budget_sec: float = QUOTA_TIMELINE_SYNC_BUDGET_SEC,
+    ) -> tuple[list[tuple[Any, ...]], dict[str, Any], int]:
+        """Collect quota transition events overlapping [cutoff_ms, end_ms_excl] without blocking on huge archives."""
+        self._reset_if_home_changed(codex_home)
+        with self._lock:
+            self._load_disk_locked()
+            cancel_ev = self._cancel_event
+
+        relevant: list[tuple[str, Path, str, str, bool, float]] = []
+        for item in files:
+            rel_key, _fp, _sig, _sid, _is_zst, mt = item
+            if _file_could_overlap_quota_range(rel_key, mt, cutoff_ms, end_ms_excl):
+                relevant.append(item)
+
+        uncached: list[tuple[str, Path, str, str, bool, float]] = []
+        with self._lock:
+            for item in relevant:
+                rel_key, _fp, sig, _sid, _is_zst, _mt = item
+                ent = self._entries.get(rel_key)
+                if ent is not None and ent.get("sig") == sig:
+                    continue
+                if self._failed_sigs.get(rel_key) == sig or self._unreadable_sigs.get(rel_key) == sig:
+                    continue
+                uncached.append(item)
+
+        # Index newest files first so recent windows are complete immediately
+        uncached.sort(key=lambda x: x[5], reverse=True)
+        deadline = time.monotonic() + max(0.1, sync_budget_sec)
+        synced = 0
+        remaining: list[tuple[str, Path, str, str, bool]] = []
+        for idx, (rel_key, fp, sig, sid, is_zst, _mt) in enumerate(uncached):
+            if synced > 0 and time.monotonic() >= deadline:
+                remaining = [(x[0], x[1], x[2], x[3], x[4]) for x in uncached[idx:]]
+                break
+            self._index_one_file(rel_key, fp, sig, sid, is_zst, cancel_event=cancel_ev)
+            synced += 1
+
+        if synced > 0:
+            self._save_disk()
+
+        if remaining and self._allow_background:
+            with self._lock:
+                self._bg_queue = remaining
+                self._bg_total = len(relevant)
+                self._ensure_bg_thread_locked()
+
+        # Gather all cached transitions from relevant files
+        all_events: list[tuple[Any, ...]] = []
+        indexed_cnt = 0
+        failed_cnt = 0
+        unread_cnt = 0
+        with self._lock:
+            cur_gen = self._gen
+            bg_active = bool(self._bg_running and self._bg_thread is not None and self._bg_thread.is_alive())
+            ev_extend = all_events.append
+            for rel_key, _fp, sig, sid, _is_zst, _mt in relevant:
+                ent = self._entries.get(rel_key)
+                if ent is not None and ent.get("sig") == sig:
+                    indexed_cnt += 1
+                    evs = ent.get("ev") or []
+                    if evs:
+                        e_sid = ent.get("sid") or sid
+                        for e in evs:
+                            ev_extend((e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9], e_sid))
+                elif self._failed_sigs.get(rel_key) == sig:
+                    failed_cnt += 1
+                elif self._unreadable_sigs.get(rel_key) == sig:
+                    unread_cnt += 1
+
+        pending_cnt = max(0, len(relevant) - indexed_cnt - failed_cnt - unread_cnt)
+        status = {
+            "indexing": bool(bg_active and pending_cnt > 0),
+            "total_files": len(relevant),
+            "indexed_files": indexed_cnt,
+            "pending_files": pending_cnt,
+            "failed_files": failed_cnt,
+            "unreadable_files": unread_cnt,
+        }
+        return all_events, status, cur_gen
+
+
+def _model_matches_codex_limit_id(model: str, limit_id: str) -> bool:
+    ml = (model or "").lower()
+    lid = (limit_id or "codex").lower()
+    if "bengalfox" in lid or "spark" in lid:
+        return "spark" in ml
+    if lid == "codex":
+        return "spark" not in ml
+    return True
+
+
+def _codex_pool_label(limit_id: str, plan_type: str) -> str:
+    lid = (limit_id or "codex").strip()
+    lid_low = lid.lower()
+    if lid_low == "codex":
+        base = "Codex"
+    elif "bengalfox" in lid_low or "spark" in lid_low:
+        base = "Codex Spark"
+    else:
+        base = lid
+    plan = (plan_type or "").strip()
+    return f"{base} · {plan}" if plan else base
+
+
+def _downsample_recon_points(pts: list[list[Any]], max_points: int = 400) -> list[list[Any]]:
+    """Preserve exact curtain-brush sums when downsampling >max_points step points."""
+    n = len(pts)
+    if n <= max_points:
+        return pts
+    # Never merge across reset boundaries or different windows; fold interior non-reset steps within the same window
+    out: list[list[Any]] = []
+    stride = max(2, math.ceil(n / (max_points - 40)))
+    i = 0
+    while i < n:
+        p = pts[i]
+        is_boundary = (i == 0 or i == n - 1 or bool(p[11]))
+        if is_boundary:
+            out.append(p)
+            i += 1
+            continue
+        # Accumulate up to `stride` consecutive non-reset steps inside the same window
+        win_id = p[7]
+        acc_drop = float(p[2])
+        acc_cost = float(p[3])
+        acc_reqs = int(p[4])
+        acc_toks = int(p[5])
+        acc_priced = int(p[6])
+        acc_fast = float(p[12])
+        last_p = p
+        j = i + 1
+        while j < n - 1 and (j - i) < stride and not bool(pts[j][11]) and pts[j][7] == win_id:
+            q = pts[j]
+            acc_drop += float(q[2])
+            acc_cost += float(q[3])
+            acc_reqs += int(q[4])
+            acc_toks += int(q[5])
+            acc_priced += int(q[6])
+            acc_fast += float(q[12])
+            last_p = q
+            j += 1
+        out.append([
+            last_p[0],
+            last_p[1],
+            round(acc_drop, 2),
+            round(acc_cost, 6),
+            acc_reqs,
+            acc_toks,
+            acc_priced,
+            win_id,
+            last_p[8],
+            last_p[9],
+            last_p[10],
+            False,
+            round(acc_fast, 6),
+        ])
+        i = j
+    return out
+
+
+def build_codex_reconciliation(
+    *,
+    quota_events: list[tuple[Any, ...]],
+    records_compact: list[tuple[int, float | None, int, int, str, str, bool]],
+    source_labels: dict[str, str],
+    cutoff_ms: int | None,
+    end_ms_excl: int | None,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Reconcile read-only Codex historical rate_limits & credits transitions against local usage records."""
+    # Ensure records_compact is sorted by ts_ms
+    rec_ts_all = [r[0] for r in records_compact]
+
+    # Pre-build O(log N) prefix-sum index per limit_id
+    pool_index_cache: dict[str, tuple[list[tuple[Any, ...]], list[int], list[float], list[int], list[int], list[int], list[float]]] = {}
+
+    def _get_pool_index(lid: str) -> tuple[list[tuple[Any, ...]], list[int], list[float], list[int], list[int], list[int], list[float]]:
+        cached = pool_index_cache.get(lid)
+        if cached is not None:
+            return cached
+        if lid == "__all__":
+            recs = records_compact
+        else:
+            recs = [r for r in records_compact if _model_matches_codex_limit_id(r[4], lid)]
+        n = len(recs)
+        ts_arr = [r[0] for r in recs]
+        p_cost = [0.0] * (n + 1)
+        p_priced = [0] * (n + 1)
+        p_toks = [0] * (n + 1)
+        p_out = [0] * (n + 1)
+        p_fast_cost = [0.0] * (n + 1)
+        ac = 0.0
+        ap = 0
+        at = 0
+        ao = 0
+        af = 0.0
+        for i, r in enumerate(recs):
+            c = r[1]
+            if c is not None:
+                ac += c
+                ap += 1
+                if r[6]:
+                    af += c
+            at += r[2]
+            ao += r[3]
+            nxt = i + 1
+            p_cost[nxt] = ac
+            p_priced[nxt] = ap
+            p_toks[nxt] = at
+            p_out[nxt] = ao
+            p_fast_cost[nxt] = af
+        res = (recs, ts_arr, p_cost, p_priced, p_toks, p_out, p_fast_cost)
+        pool_index_cache[lid] = res
+        return res
+
+    def _summarize_slice(
+        recs: list[tuple[Any, ...]],
+        lo: int,
+        hi: int,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if hi <= lo:
+            return [], []
+        by_m: dict[str, list[Any]] = {}
+        by_s: dict[str, list[Any]] = {}
+        for i in range(lo, hi):
+            r = recs[i]
+            m_name = r[4]
+            s_id = r[5]
+            c = r[1] or 0.0
+            tok = r[2]
+            bm = by_m.get(m_name)
+            if bm is None:
+                by_m[m_name] = [1, tok, c]
+            else:
+                bm[0] += 1
+                bm[1] += tok
+                bm[2] += c
+            bs = by_s.get(s_id)
+            if bs is None:
+                by_s[s_id] = [1, tok, c]
+            else:
+                bs[0] += 1
+                bs[1] += tok
+                bs[2] += c
+        models_out = [
+            {"model": mk, "requests": mv[0], "tokens": mv[1], "cost": round(mv[2], 4)}
+            for mk, mv in sorted(by_m.items(), key=lambda kv: (-kv[1][2], -kv[1][0]))[:8]
+        ]
+        sources_out = [
+            {
+                "id": sk,
+                "label": source_labels.get(sk, sk),
+                "requests": sv[0],
+                "tokens": sv[1],
+                "cost": round(sv[2], 4),
+            }
+            for sk, sv in sorted(by_s.items(), key=lambda kv: (-kv[1][2], -kv[1][0]))
+        ]
+        return models_out, sources_out
+
+    # 1. Partition raw quota transitions into window series and credits timeline
+    # Event tuple: (ts_ms, lid, plan, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal, sid)
+    by_series_raw: dict[tuple[str, str, str], list[tuple[int, float, int, int, float | None, str]]] = defaultdict(list)
+    credit_raw: list[tuple[int, float, str, str, str]] = []
+
+    for ev in quota_events:
+        ts_ms, lid, plan, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal, sid = ev
+        if end_ms_excl is not None and ts_ms >= end_ms_excl:
+            continue
+        plan_eff = plan or "unknown"
+        for used_v, win_m, rst_s in ((p_used, p_win, p_rst), (s_used, s_win, s_rst)):
+            if used_v is not None and 0.0 <= used_v <= 100.0 and win_m > 0:
+                w_key = "weekly" if win_m >= 10000 else ("5h" if 240 <= win_m <= 360 else f"{win_m}m")
+                by_series_raw[(lid, plan_eff, w_key)].append((ts_ms, float(used_v), int(rst_s), int(win_m), cred_bal, sid))
+        if cred_bal is not None:
+            credit_raw.append((ts_ms, float(cred_bal), plan_eff, lid, sid))
+
+    # 2. Build Credits Ledger & detect confirmed credit-overage intervals
+    credit_raw.sort(key=operator.itemgetter(0))
+    credit_deduct_spans: list[tuple[int, int]] = []
+    credits_ledger: dict[str, Any] | None = None
+
+    if credit_raw:
+        all_recs, all_ts, all_pc, all_pp, all_pt, all_po, _all_pf = _get_pool_index("__all__")
+        c_pts: list[list[Any]] = []
+        c_eps: list[dict[str, Any]] = []
+        # Deduplicate concurrent multi-session balance jitter using monotonic low-water mark
+        # (re-anchor upward ONLY on genuine credit top-ups >= +1.0 credit).
+        lwm_bal: float | None = None
+        last_anchor_ts: int = 0
+        last_anchor_bal: float | None = None
+        latest_bal: float = credit_raw[-1][1]
+        latest_bal_ts: int = credit_raw[-1][0]
+        total_cred_spent = 0.0
+        total_cred_cost = 0.0
+        total_cred_priced_spent = 0.0
+        total_cred_reqs = 0
+        total_cred_toks = 0
+        upc_samples: list[float] = []
+
+        # Include one pre-cutoff baseline point if period is clipped
+        pre_cut_pt: tuple[int, float, str, str, str] | None = None
+        c_filtered: list[tuple[int, float, str, str, str]] = []
+        for pt in credit_raw:
+            if cutoff_ms is not None and pt[0] < cutoff_ms:
+                pre_cut_pt = pt
+            else:
+                c_filtered.append(pt)
+        if pre_cut_pt is not None and c_filtered:
+            c_seq = [pre_cut_pt] + c_filtered
+        else:
+            c_seq = c_filtered
+
+        for ts_ms, bal, plan_eff, _lid, _sid in c_seq:
+            if lwm_bal is None:
+                lwm_bal = bal
+                last_anchor_ts = ts_ms
+                last_anchor_bal = bal
+                c_pts.append([ts_ms, round(bal, 4), 0.0, 0.0, None, 0, 0, False])
+                continue
+            if bal > lwm_bal + 1.0:
+                # Top-up detected
+                delta_up = round(bal - lwm_bal, 4)
+                c_pts.append([ts_ms, round(bal, 4), round(-delta_up, 4), 0.0, None, 0, 0, True])
+                if cutoff_ms is None or ts_ms >= cutoff_ms:
+                    c_eps.append({
+                        "kind": "topup",
+                        "t0": last_anchor_ts,
+                        "t1": ts_ms,
+                        "from_balance": round(lwm_bal, 4),
+                        "to_balance": round(bal, 4),
+                        "delta_credits": round(-delta_up, 4),
+                        "requests": 0,
+                        "tokens": 0,
+                        "cost": 0.0,
+                        "usd_per_credit": None,
+                        "plan": plan_eff,
+                        "models": [],
+                        "sources": [],
+                    })
+                lwm_bal = bal
+                last_anchor_ts = ts_ms
+                last_anchor_bal = bal
+                continue
+            if bal >= lwm_bal - 1e-6:
+                # Flat or tiny concurrent out-of-order bounce (< +1.0): advance flat anchor timestamp
+                if abs(bal - lwm_bal) <= 1e-6 and ts_ms > last_anchor_ts:
+                    last_anchor_ts = ts_ms
+                continue
+
+            # Genuine credit deduction
+            delta_c = lwm_bal - bal
+            t0 = last_anchor_ts
+            t1 = ts_ms
+            credit_deduct_spans.append((t0, t1))
+            in_range = (cutoff_ms is None or t1 >= cutoff_ms)
+            lo = bisect.bisect_right(all_ts, t0)
+            hi = bisect.bisect_right(all_ts, t1)
+            reqs_n = max(0, hi - lo)
+            cost_s = (all_pc[hi] - all_pc[lo]) if hi > lo else 0.0
+            priced_n = (all_pp[hi] - all_pp[lo]) if hi > lo else 0
+            toks_n = (all_pt[hi] - all_pt[lo]) if hi > lo else 0
+            fully_priced = reqs_n > 0 and priced_n == reqs_n
+            upc = round(cost_s / delta_c, 5) if (fully_priced and delta_c > 1e-4 and cost_s > 0) else None
+
+            if in_range:
+                total_cred_spent += delta_c
+                total_cred_reqs += reqs_n
+                total_cred_toks += toks_n
+                total_cred_cost += cost_s
+                if fully_priced and cost_s > 0:
+                    total_cred_priced_spent += delta_c
+                    if delta_c >= 0.05 and upc is not None:
+                        upc_samples.append(upc)
+                c_pts.append([ts_ms, round(bal, 4), round(delta_c, 4), round(cost_s, 5), upc, reqs_n, toks_n, False])
+                mods, srcs = _summarize_slice(all_recs, lo, hi)
+                c_eps.append({
+                    "kind": "deduct",
+                    "t0": t0,
+                    "t1": t1,
+                    "from_balance": round(lwm_bal, 4),
+                    "to_balance": round(bal, 4),
+                    "delta_credits": round(delta_c, 4),
+                    "requests": reqs_n,
+                    "tokens": toks_n,
+                    "cost": round(cost_s, 4),
+                    "priced_requests": priced_n,
+                    "usd_per_credit": upc,
+                    "status": "matched" if reqs_n > 0 else "unaccounted",
+                    "plan": plan_eff,
+                    "models": mods,
+                    "sources": srcs,
+                })
+            lwm_bal = bal
+            last_anchor_ts = ts_ms
+            last_anchor_bal = bal
+
+        # Always include final point if flat tail extended after last deduction
+        if c_seq and c_pts and c_seq[-1][0] > c_pts[-1][0]:
+            c_pts.append([c_seq[-1][0], round(lwm_bal if lwm_bal is not None else latest_bal, 4), 0.0, 0.0, None, 0, 0, False])
+
+        if total_cred_spent > 1e-6 or c_eps:
+            avg_upc = round(total_cred_cost / total_cred_priced_spent, 5) if (total_cred_priced_spent > 1e-4 and total_cred_cost > 0) else None
+            med_upc = round(_percentile(sorted(upc_samples), 0.5), 5) if upc_samples else avg_upc
+            eff_upc = med_upc or avg_upc
+            if len(c_pts) > 400:
+                step_c = max(1, len(c_pts) // 360)
+                c_pts = [p for idx, p in enumerate(c_pts) if idx == 0 or idx == len(c_pts) - 1 or p[2] != 0 or idx % step_c == 0][-400:]
+            credits_ledger = {
+                "key": "credits",
+                "total_credits_spent": round(total_cred_spent, 4),
+                "matched_requests": total_cred_reqs,
+                "matched_tokens": total_cred_toks,
+                "matched_cost": round(total_cred_cost, 4),
+                "avg_usd_per_credit": avg_upc,
+                "median_usd_per_credit": med_upc,
+                "latest_balance": round(latest_bal, 4),
+                "latest_ts_ms": latest_bal_ts,
+                "est_balance_usd": round(latest_bal * eff_upc, 2) if (eff_upc is not None and latest_bal >= 0) else None,
+                "deduction_count": sum(1 for e in c_eps if e["kind"] == "deduct"),
+                "points": c_pts,
+                "episodes": list(reversed(c_eps[-200:])),
+            }
+
+    # Pre-sort credit deduction spans for fast O(log K) overage filtering
+    credit_deduct_spans.sort()
+    credit_span_starts = [s[0] for s in credit_deduct_spans]
+
+    def _overlaps_credit_overage(t0: int, t1: int) -> bool:
+        if not credit_deduct_spans:
+            return False
+        idx = bisect.bisect_right(credit_span_starts, t1) - 1
+        while idx >= 0:
+            s0, s1 = credit_deduct_spans[idx]
+            if s1 < t0:
+                break
+            if s0 <= t1 and s1 >= t0:
+                return True
+            idx -= 1
+        return False
+
+    # 3. Build per-(limit_id, plan_type, window) reconciliation series
+    series_out: list[dict[str, Any]] = []
+    total_unaccounted_episodes = 0
+
+    for (lid, plan_eff, w_key), raw_pts in by_series_raw.items():
+        if not raw_pts:
+            continue
+        raw_pts.sort(key=operator.itemgetter(0))
+        recs, ts_arr, p_cost, p_priced, p_toks, p_out, p_fast_cost = _get_pool_index(lid)
+
+        win_dur_ms = (raw_pts[-1][3] or (10080 if w_key == "weekly" else 300)) * 60_000
+        # Partition into logical windows using resets_at cluster tolerance (absorbs +-1..35s server drift!)
+        windows: list[dict[str, Any]] = []
+        for ts_ms, used_v, rst_s, win_m, c_bal, sid in raw_pts:
+            if not windows:
+                windows.append({"rst": rst_s, "win_m": win_m, "pts": [(ts_ms, used_v, rst_s, c_bal, sid)]})
+                continue
+            cur_w = windows[-1]
+            prev_ts, prev_used, prev_rst, _pb, _ps = cur_w["pts"][-1]
+            w_rst = cur_w["rst"]
+            new_win = False
+            if rst_s > 0 and w_rst > 0:
+                if abs(rst_s - w_rst) > QUOTA_RESET_JITTER_SEC:
+                    new_win = True
+            elif (prev_used - used_v) >= 20.0:
+                new_win = True
+            elif (ts_ms - prev_ts) > int(win_dur_ms * 1.1):
+                new_win = True
+            if new_win:
+                windows.append({"rst": rst_s, "win_m": win_m, "pts": [(ts_ms, used_v, rst_s, c_bal, sid)]})
+            else:
+                if cur_w["rst"] == 0 and rst_s > 0:
+                    cur_w["rst"] = rst_s
+                cur_w["pts"].append((ts_ms, used_v, rst_s, c_bal, sid))
+
+        # Reconcile each logical window using monotonic high-water mark (eliminates concurrent-session stale dips)
+        step_points: list[list[Any]] = []
+        episodes: list[dict[str, Any]] = []
+        active_windows = 0
+        reset_count = 0
+        tot_drop_pct = 0.0
+        matched_drop_pct = 0.0
+        priced_drop_pct = 0.0
+        unacc_drop_pct = 0.0
+        tot_reqs = 0
+        tot_toks = 0
+        tot_out = 0
+        tot_cost = 0.0
+        tot_priced_cost = 0.0
+        tot_fast_cost = 0.0
+        last_rem_pct = 100.0
+        last_resets_at = 0
+        last_ts_ms = 0
+        in_range_snap_count = 0
+        prev_win_end_rem: float | None = None
+        prev_win_end_ts: int = 0
+
+        for win_id, win in enumerate(windows):
+            w_pts = win["pts"]
+            if not w_pts:
+                continue
+            # Check if this window intersects [cutoff_ms, end_ms_excl]
+            if cutoff_ms is not None and w_pts[-1][0] < cutoff_ms:
+                prev_win_end_rem = round(max(0.0, 100.0 - max(p[1] for p in w_pts)), 2)
+                prev_win_end_ts = w_pts[-1][0]
+                continue
+
+            # Monotonic high-water mark steps inside this logical window
+            hwm = -1.0
+            mono_steps: list[tuple[int, float]] = []
+            for p_ts, p_used, _p_rst, _p_cb, _p_sid in w_pts:
+                if p_used > hwm:
+                    mono_steps.append((p_ts, p_used))
+                    hwm = p_used
+            win_tail_ts = w_pts[-1][0]
+            win_tail_rem = round(max(0.0, 100.0 - hwm), 2)
+            in_range_snap_count += sum(1 for p in w_pts if cutoff_ms is None or p[0] >= cutoff_ms)
+            last_rem_pct = win_tail_rem
+            last_resets_at = win["rst"]
+            last_ts_ms = win_tail_ts
+
+            if not mono_steps:
+                continue
+            active_windows += 1
+
+            # Emit window reset marker if preceded by an earlier window inside or just before the range
+            win_first_ts, win_first_used = mono_steps[0]
+            win_first_rem = round(max(0.0, 100.0 - win_first_used), 2)
+            is_win_reset = (
+                prev_win_end_rem is not None
+                and prev_win_end_ts > 0
+                and (cutoff_ms is None or win_first_ts >= cutoff_ms)
+            )
+            if is_win_reset:
+                reset_count += 1
+                episodes.append({
+                    "kind": "reset",
+                    "win_id": win_id,
+                    "t0": prev_win_end_ts,
+                    "t1": win_first_ts,
+                    "from_rem": prev_win_end_rem,
+                    "to_rem": win_first_rem,
+                    "drop_pct": 0.0,
+                    "requests": 0,
+                    "tokens": 0,
+                    "output": 0,
+                    "cost": 0.0,
+                    "priced_requests": 0,
+                    "fast_ratio": 0.0,
+                    "cost_per_pct": None,
+                    "implied_full": None,
+                    "status": "reset",
+                    "models": [],
+                    "sources": [],
+                    "sub_intervals": [],
+                })
+
+            # Total drop inside this window (used to pick clean threshold for implied_full curve)
+            win_total_drop = mono_steps[-1][1] - mono_steps[0][1]
+            min_cum_for_curve = 3.0 if win_total_drop >= 5.0 else 2.0
+
+            # Compute per-step usage match & running window cumulative totals
+            cum_win_cost = 0.0
+            cum_win_drop = 0.0
+            cum_win_priced_drop = 0.0
+            cum_win_priced_cost = 0.0
+
+            # Clip starting baseline when window began before cutoff_ms
+            start_idx = 0
+            if cutoff_ms is not None:
+                for si, (s_ts, _s_u) in enumerate(mono_steps):
+                    if s_ts < cutoff_ms:
+                        start_idx = si
+                    else:
+                        break
+
+            # Emit starting anchor point of this window (or pre-cutoff anchor)
+            a0_ts, a0_u = mono_steps[start_idx]
+            a0_rem = round(max(0.0, 100.0 - a0_u), 2)
+            step_points.append([
+                a0_ts,
+                a0_rem,
+                0.0,
+                0.0,
+                0,
+                0,
+                0,
+                win_id,
+                0.0,
+                0.0,
+                None,
+                bool(is_win_reset),
+                0.0,
+            ])
+
+            # Episode accumulator inside this window (folds noisy 1% steps into clean >=5% or >=15m-idle segments)
+            ep_acc: dict[str, Any] | None = None
+
+            def _flush_episode(acc: dict[str, Any] | None) -> None:
+                nonlocal total_unaccounted_episodes
+                if acc is None or acc["drop_pct"] <= 0:
+                    return
+                dp = round(acc["drop_pct"], 2)
+                reqs_n = acc["reqs"]
+                priced_n = acc["priced"]
+                cost_v = acc["cost"]
+                fully_p = reqs_n > 0 and priced_n == reqs_n
+                cpp = round(cost_v / dp, 4) if (fully_p and dp >= 0.5 and cost_v > 0) else None
+                imp_full = round(cpp * 100.0, 2) if cpp is not None else None
+                if reqs_n == 0 and dp >= 2.0:
+                    status = "unaccounted"
+                    total_unaccounted_episodes += 1
+                elif reqs_n == 0:
+                    status = "minor_unaccounted"
+                elif not fully_p:
+                    status = "partial_priced"
+                else:
+                    status = "matched"
+                lo_e = bisect.bisect_right(ts_arr, acc["t0"])
+                hi_e = bisect.bisect_right(ts_arr, acc["t1"])
+                mods, srcs = _summarize_slice(recs, lo_e, hi_e)
+                episodes.append({
+                    "kind": "drop",
+                    "win_id": win_id,
+                    "t0": acc["t0"],
+                    "t1": acc["t1"],
+                    "from_rem": round(acc["from_rem"], 2),
+                    "to_rem": round(acc["to_rem"], 2),
+                    "drop_pct": dp,
+                    "requests": reqs_n,
+                    "tokens": acc["tokens"],
+                    "output": acc["output"],
+                    "cost": round(cost_v, 4),
+                    "priced_requests": priced_n,
+                    "fast_ratio": round(acc["fast_cost"] / cost_v, 3) if cost_v > 0 else 0.0,
+                    "cost_per_pct": cpp,
+                    "implied_full": imp_full,
+                    "status": status,
+                    "models": mods,
+                    "sources": srcs,
+                    "sub_intervals": acc["subs"],
+                })
+
+            for k in range(start_idx + 1, len(mono_steps)):
+                prev_ts, prev_u = mono_steps[k - 1]
+                curr_ts, curr_u = mono_steps[k]
+                step_drop = round(curr_u - prev_u, 2)
+                if step_drop <= 0:
+                    continue
+                # Match usage records in (prev_ts, curr_ts]
+                lo = bisect.bisect_right(ts_arr, prev_ts)
+                hi = bisect.bisect_right(ts_arr, curr_ts)
+                # Exclude turns billed to Credits overage if window hit 100% during a credit-deduction span
+                if curr_u >= 100.0 and prev_u >= 99.0 and _overlaps_credit_overage(prev_ts, curr_ts):
+                    reqs_n = priced_n = toks_n = out_n = 0
+                    cost_s = fast_s = 0.0
+                else:
+                    reqs_n = max(0, hi - lo)
+                    cost_s = (p_cost[hi] - p_cost[lo]) if hi > lo else 0.0
+                    priced_n = (p_priced[hi] - p_priced[lo]) if hi > lo else 0
+                    toks_n = (p_toks[hi] - p_toks[lo]) if hi > lo else 0
+                    out_n = (p_out[hi] - p_out[lo]) if hi > lo else 0
+                    fast_s = (p_fast_cost[hi] - p_fast_cost[lo]) if hi > lo else 0.0
+
+                fully_priced = reqs_n > 0 and priced_n == reqs_n
+                cum_win_drop += step_drop
+                cum_win_cost += cost_s
+                if fully_priced and cost_s > 0:
+                    cum_win_priced_drop += step_drop
+                    cum_win_priced_cost += cost_s
+
+                in_range = (cutoff_ms is None or curr_ts >= cutoff_ms)
+                if in_range:
+                    tot_drop_pct += step_drop
+                    if reqs_n > 0:
+                        matched_drop_pct += step_drop
+                        tot_reqs += reqs_n
+                        tot_toks += toks_n
+                        tot_out += out_n
+                        tot_cost += cost_s
+                        tot_fast_cost += fast_s
+                        if fully_priced and cost_s > 0:
+                            priced_drop_pct += step_drop
+                            tot_priced_cost += cost_s
+                    else:
+                        unacc_drop_pct += step_drop
+
+                implied_full: float | None = None
+                if cum_win_priced_drop >= min_cum_for_curve and cum_win_priced_cost > 0:
+                    implied_full = round((cum_win_priced_cost / cum_win_priced_drop) * 100.0, 2)
+
+                curr_rem = round(max(0.0, 100.0 - curr_u), 2)
+                prev_rem = round(max(0.0, 100.0 - prev_u), 2)
+                step_points.append([
+                    curr_ts,
+                    curr_rem,
+                    step_drop,
+                    round(cost_s, 6),
+                    reqs_n,
+                    toks_n,
+                    priced_n,
+                    win_id,
+                    round(cum_win_cost, 4),
+                    round(cum_win_drop, 2),
+                    implied_full,
+                    False,
+                    round(fast_s, 6),
+                ])
+
+                if not in_range:
+                    continue
+
+                # Isolate >=2% zero-call unaccounted jumps cleanly so they never taint matched episodes
+                is_unacc_jump = (reqs_n == 0 and step_drop >= 2.0)
+                if is_unacc_jump:
+                    _flush_episode(ep_acc)
+                    ep_acc = None
+                    _flush_episode({
+                        "t0": prev_ts,
+                        "t1": curr_ts,
+                        "from_rem": prev_rem,
+                        "to_rem": curr_rem,
+                        "drop_pct": step_drop,
+                        "reqs": 0,
+                        "priced": 0,
+                        "tokens": 0,
+                        "output": 0,
+                        "cost": 0.0,
+                        "fast_cost": 0.0,
+                        "subs": [],
+                    })
+                    continue
+
+                if ep_acc is not None and (curr_ts - ep_acc["t1"]) >= QUOTA_EPISODE_IDLE_MS:
+                    _flush_episode(ep_acc)
+                    ep_acc = None
+
+                sub_entry = [
+                    prev_ts,
+                    curr_ts,
+                    prev_rem,
+                    curr_rem,
+                    step_drop,
+                    reqs_n,
+                    toks_n,
+                    round(cost_s, 4),
+                ]
+                if ep_acc is None:
+                    ep_acc = {
+                        "t0": prev_ts,
+                        "t1": curr_ts,
+                        "from_rem": prev_rem,
+                        "to_rem": curr_rem,
+                        "drop_pct": step_drop,
+                        "reqs": reqs_n,
+                        "priced": priced_n,
+                        "tokens": toks_n,
+                        "output": out_n,
+                        "cost": cost_s,
+                        "fast_cost": fast_s,
+                        "subs": [sub_entry],
+                    }
+                else:
+                    ep_acc["t1"] = curr_ts
+                    ep_acc["to_rem"] = curr_rem
+                    ep_acc["drop_pct"] += step_drop
+                    ep_acc["reqs"] += reqs_n
+                    ep_acc["priced"] += priced_n
+                    ep_acc["tokens"] += toks_n
+                    ep_acc["output"] += out_n
+                    ep_acc["cost"] += cost_s
+                    ep_acc["fast_cost"] += fast_s
+                    ep_acc["subs"].append(sub_entry)
+
+                if ep_acc["drop_pct"] >= QUOTA_EPISODE_STEP_PCT:
+                    _flush_episode(ep_acc)
+                    ep_acc = None
+
+            _flush_episode(ep_acc)
+
+            # Extend flat tail to last observed timestamp of this window
+            if win_tail_ts > step_points[-1][0]:
+                step_points.append([
+                    win_tail_ts,
+                    win_tail_rem,
+                    0.0,
+                    0.0,
+                    0,
+                    0,
+                    0,
+                    win_id,
+                    round(cum_win_cost, 4),
+                    round(cum_win_drop, 2),
+                    step_points[-1][10],
+                    False,
+                    0.0,
+                ])
+            prev_win_end_rem = win_tail_rem
+            prev_win_end_ts = win_tail_ts
+
+        if not step_points:
+            continue
+
+        avg_cpp = round(tot_priced_cost / priced_drop_pct, 4) if (priced_drop_pct > 0 and tot_priced_cost > 0) else None
+        est_full = round(avg_cpp * 100.0, 2) if avg_cpp is not None else None
+        avg_tpp = round(tot_toks / matched_drop_pct) if (matched_drop_pct > 0 and tot_toks > 0) else None
+
+        # Robust episode-level median / IQR (filter out tiny <2% boundary episodes when >=2% samples exist)
+        ep_drops = [e for e in episodes if e["kind"] == "drop" and e["status"] == "matched" and e["cost_per_pct"] is not None]
+        ep_clean_cpp = sorted(float(e["cost_per_pct"]) for e in ep_drops if e["drop_pct"] >= 2.0)
+        if not ep_clean_cpp:
+            ep_clean_cpp = sorted(float(e["cost_per_pct"]) for e in ep_drops if e["drop_pct"] >= 1.0)
+        med_cpp = round(_percentile(ep_clean_cpp, 0.5), 4) if ep_clean_cpp else None
+        p25_cpp = round(_percentile(ep_clean_cpp, 0.25), 4) if len(ep_clean_cpp) >= 2 else None
+        p75_cpp = round(_percentile(ep_clean_cpp, 0.75), 4) if len(ep_clean_cpp) >= 2 else None
+
+        # Bound sub_intervals on older episodes for compact payload
+        eps_rev = list(reversed(episodes[-200:]))
+        for ei, ep_obj in enumerate(eps_rev):
+            subs = ep_obj.get("sub_intervals")
+            if isinstance(subs, list):
+                cap = 25 if ei < 20 else 10
+                if len(subs) > cap:
+                    ep_obj["sub_intervals"] = subs[-cap:]
+
+        reset_iso = ""
+        if MIN_VALID_TS_SEC <= last_resets_at <= MAX_VALID_TS_SEC:
+            try:
+                reset_iso = datetime.fromtimestamp(last_resets_at, tz=timezone.utc).astimezone().isoformat(timespec="seconds")
+            except (OSError, ValueError, OverflowError):
+                reset_iso = ""
+
+        pool_key = f"{lid}:{plan_eff}"
+        series_out.append({
+            "key": f"{lid}:{plan_eff}:{w_key}",
+            "pool_key": pool_key,
+            "pool_label": _codex_pool_label(lid, plan_eff),
+            "limit_id": lid,
+            "plan_type": plan_eff,
+            "window": w_key,
+            "snapshot_count": in_range_snap_count,
+            "window_count": active_windows,
+            "reset_count": reset_count,
+            "current_rem_pct": last_rem_pct,
+            "current_resets_at": last_resets_at,
+            "current_reset_time": reset_iso,
+            "last_ts_ms": last_ts_ms,
+            "total_drop_pct": round(tot_drop_pct, 2),
+            "matched_drop_pct": round(matched_drop_pct, 2),
+            "priced_drop_pct": round(priced_drop_pct, 2),
+            "unaccounted_drop_pct": round(unacc_drop_pct, 2),
+            "unaccounted_episodes": sum(1 for e in episodes if e.get("status") == "unaccounted"),
+            "reconciled_requests": tot_reqs,
+            "reconciled_tokens": tot_toks,
+            "reconciled_output": tot_out,
+            "reconciled_cost": round(tot_cost, 4),
+            "fast_cost_ratio": round(tot_fast_cost / tot_cost, 4) if tot_cost > 0 else 0.0,
+            "avg_cost_per_pct": avg_cpp,
+            "est_full_window_cost": est_full,
+            "median_cost_per_pct": med_cpp,
+            "median_est_full_window_cost": round(med_cpp * 100.0, 2) if med_cpp is not None else None,
+            "p25_est_full_window_cost": round(p25_cpp * 100.0, 2) if p25_cpp is not None else None,
+            "p75_est_full_window_cost": round(p75_cpp * 100.0, 2) if p75_cpp is not None else None,
+            "avg_tokens_per_pct": avg_tpp,
+            "est_full_window_tokens": round(avg_tpp * 100) if avg_tpp is not None else None,
+            "points": _downsample_recon_points(step_points, max_points=400),
+            "episodes": eps_rev,
+        })
+
+    # Sort series: most recently active pool first (primary codex before spark on tie), weekly before 5h
+    pool_latest: dict[str, int] = {}
+    for s in series_out:
+        pk = s["pool_key"]
+        if s["last_ts_ms"] > pool_latest.get(pk, 0):
+            pool_latest[pk] = s["last_ts_ms"]
+
+    def _win_rank(w: str) -> int:
+        if w == "weekly":
+            return 0
+        if w == "5h":
+            return 1
+        return 2
+
+    series_out.sort(
+        key=lambda s: (
+            -pool_latest.get(s["pool_key"], 0),
+            0 if s["limit_id"] == "codex" else 1,
+            _win_rank(s["window"]),
+            s["key"],
+        )
+    )
+
+    pools_out: list[dict[str, Any]] = []
+    seen_pools: set[str] = set()
+    for s in series_out:
+        pk = s["pool_key"]
+        if pk in seen_pools:
+            continue
+        seen_pools.add(pk)
+        p_wins = [x["window"] for x in series_out if x["pool_key"] == pk]
+        pools_out.append({
+            "key": pk,
+            "label": s["pool_label"],
+            "limit_id": s["limit_id"],
+            "plan_type": s["plan_type"],
+            "windows": p_wins,
+            "last_ts_ms": pool_latest.get(pk, 0),
+            "has_unaccounted": any(x["unaccounted_episodes"] > 0 for x in series_out if x["pool_key"] == pk),
+        })
+
+    return {
+        "has_data": bool(series_out or credits_ledger),
+        "total_unaccounted_episodes": total_unaccounted_episodes,
+        "pools": pools_out,
+        "series": series_out,
+        "credits_ledger": credits_ledger,
+    }
+
+
 class CodexUsageStore:
     """Incremental file-cached read-only store for Codex sessions (.jsonl + .jsonl.zst) + WAL-safe logs_<N>.sqlite."""
 
@@ -7218,9 +8541,11 @@ class CodexUsageStore:
         self._sqlite_store = SqliteTimingStore()
         self._extra_sqlite_stores: dict[str, SqliteTimingStore] = {}
         self._zst_cache = ZstRolloutCache(allow_background=allow_bg_zst)
+        self._quota_cache = QuotaTimelineCache(allow_background=allow_bg_zst)
+        self._reconcile_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
 
     def is_bg_indexing(self) -> bool:
-        return self._zst_cache.is_bg_indexing()
+        return self._zst_cache.is_bg_indexing() or self._quota_cache.is_bg_indexing()
 
     def _clear_hist_state(self) -> None:
         self._hist_key = None
@@ -7334,9 +8659,11 @@ class CodexUsageStore:
         self._source_counts_key = None
         self._source_slice_key = None
         self._source_slice_cache.clear()
+        self._reconcile_cache.clear()
 
     def request_stop(self) -> None:
         self._zst_cache.request_stop()
+        self._quota_cache.request_stop()
 
     def stop(self) -> None:
         if self._plain_disk_dirty:
@@ -7347,9 +8674,11 @@ class CodexUsageStore:
         for esq in self._extra_sqlite_stores.values():
             esq.flush_cache()
         self._zst_cache.stop()
+        self._quota_cache.stop()
 
     def set_zst_enabled(self, enabled: bool) -> None:
         self._zst_cache.set_enabled(enabled)
+        self._reconcile_cache.clear()
         if not enabled:
             self._clear_hist_state()
             self._recent_enrich_cache.clear()
@@ -8918,6 +10247,231 @@ class CodexUsageStore:
             "requests": page_slice,
         }
 
+    def query_reconcile(
+        self,
+        *,
+        period: str = "default",
+        start: str = "",
+        end: str = "",
+        source: str = "",
+    ) -> dict[str, Any]:
+        """Build read-only historical quota & credits reconciliation strictly on demand."""
+        settings = load_ui_settings()
+        now_local = datetime.now().astimezone()
+        today_date = now_local.date()
+        today_str = today_date.isoformat()
+
+        parsed_start = parse_local_date(start)
+        parsed_end = parse_local_date(end)
+        eff_period = settings["default_period"] if period == "default" else period
+        if parsed_start is not None or parsed_end is not None:
+            eff_period = "custom"
+        if eff_period not in ("1h", "today", "7d", "30d", "all", "custom"):
+            eff_period = settings["default_period"]
+
+        start_date = ""
+        end_date = ""
+        cutoff_ms: int | None = None
+        end_ms_excl: int | None = None
+
+        if eff_period == "1h":
+            cutoff_ms = int((now_local - timedelta(hours=1)).timestamp() * 1000)
+        elif eff_period == "today":
+            cutoff_ms = _local_midnight_ms(today_date.year, today_date.month, today_date.day)
+            start_date = today_str
+            end_date = today_str
+        elif eff_period == "7d":
+            d0 = today_date - timedelta(days=6)
+            cutoff_ms = _local_midnight_ms(d0.year, d0.month, d0.day)
+            start_date = d0.isoformat()
+            end_date = today_str
+        elif eff_period == "30d":
+            d0 = today_date - timedelta(days=29)
+            cutoff_ms = _local_midnight_ms(d0.year, d0.month, d0.day)
+            start_date = d0.isoformat()
+            end_date = today_str
+        elif eff_period == "custom":
+            if parsed_start is None and parsed_end is None:
+                parsed_start = (today_date.year, today_date.month, today_date.day)
+                parsed_end = parsed_start
+            elif parsed_start is None:
+                parsed_start = parsed_end
+            elif parsed_end is None:
+                parsed_end = parsed_start
+            assert parsed_start is not None and parsed_end is not None
+            if parsed_end < parsed_start:
+                parsed_start, parsed_end = parsed_end, parsed_start
+            start_date = f"{parsed_start[0]:04d}-{parsed_start[1]:02d}-{parsed_start[2]:02d}"
+            end_date = f"{parsed_end[0]:04d}-{parsed_end[1]:02d}-{parsed_end[2]:02d}"
+            cutoff_ms = _local_midnight_ms(*parsed_start)
+            end_next = datetime(parsed_end[0], parsed_end[1], parsed_end[2]).date() + timedelta(days=1)
+            end_ms_excl = _local_midnight_ms(end_next.year, end_next.month, end_next.day)
+
+        recon_usage_cutoff_ms = (cutoff_ms - 8 * 86400_000) if cutoff_ms is not None else None
+        sq_cutoff_ms = (int(time.time() // 86400) * 86400 - (SQLITE_SPAN_RETENTION_SEC + 86400)) * 1000
+        need_hist = (recon_usage_cutoff_ms is None) or (recon_usage_cutoff_ms < sq_cutoff_ms)
+        recent_all, recent_ts_all, _latest_quota, meta = self.load(
+            settings, need_hist=need_hist, sq_cutoff_ms=sq_cutoff_ms
+        )
+
+        codex_home = _codex_home()
+        all_sources = _configured_codex_sources(settings)
+        enabled_sources = [s for s in all_sources if s["enabled"]]
+        include_zst = bool(settings.get("include_zst", True))
+        include_archived = bool(settings.get("include_archived", False))
+        sources_meta: list[dict[str, Any]] = meta.get("sources_meta") or []
+        source_labels = {s["id"]: (s.get("label") or s["id"]) for s in sources_meta}
+
+        cold_cutoff_sec = int(time.time() // 86400) * 86400 - COLD_JSONL_AGE_SEC
+        cand_files: list[tuple[str, Path, str, str, bool, float]] = []
+        seen_keys: set[str] = set()
+        for src in enabled_sources:
+            if not src["path"].is_dir():
+                continue
+            for rel_key, fp, sig, sid, mt in self._scan_source_plain_jsonl(src, include_archived, cold_cutoff_sec):
+                if rel_key not in seen_keys:
+                    seen_keys.add(rel_key)
+                    cand_files.append((rel_key, fp, sig, sid, False, mt))
+        if include_zst:
+            zst_disc, _ = self._zst_cache._discover_zst(
+                codex_home,
+                include_archived,
+                sources=tuple((s["id"], s["path"], s["resolved"]) for s in enabled_sources),
+                include_zst=True,
+                cold_cutoff_sec=None,
+            )
+            for rel_key, fp, sig, sid, is_z in zst_disc:
+                if not is_z or rel_key in seen_keys:
+                    continue
+                seen_keys.add(rel_key)
+                try:
+                    mt = float(int(sig.split(":", 1)[1])) / 1e9
+                except (ValueError, IndexError):
+                    mt = 0.0
+                cand_files.append((rel_key, fp, sig, sid, True, mt))
+
+        quota_events, q_status, q_gen = self._quota_cache.collect_events(
+            codex_home,
+            cand_files,
+            cutoff_ms=cutoff_ms,
+            end_ms_excl=end_ms_excl,
+            sync_budget_sec=QUOTA_TIMELINE_SYNC_BUDGET_SEC,
+        )
+
+        data_memo = meta.get("memo_key")
+        recon_cache_key = (
+            eff_period,
+            start_date,
+            end_date,
+            data_memo,
+            q_gen,
+            bool(q_status.get("indexing")),
+            int(q_status.get("indexed_files") or 0),
+        )
+        cached_recon = self._reconcile_cache.get(recon_cache_key)
+        if cached_recon is not None:
+            return cached_recon
+
+        records_compact: list[tuple[int, float | None, int, int, str, str, bool]] = []
+        hist_col = self._hist_col
+        excluded_hist: set[int] = meta.get("excluded_hist") or set()
+        if hist_col is not None and len(hist_col) > 0:
+            h_ts = hist_col.ts_ms
+            h_lo = bisect.bisect_left(h_ts, recon_usage_cutoff_ms) if recon_usage_cutoff_ms is not None else 0
+            h_hi = bisect.bisect_left(h_ts, end_ms_excl) if end_ms_excl is not None else len(hist_col)
+            if h_hi > h_lo:
+                h_cost = hist_col.cost
+                h_inp = hist_col.inp
+                h_cw = hist_col.cw
+                h_out = hist_col.out
+                h_mod_i = hist_col.mod_i
+                h_src_i = hist_col.src_i
+                h_tier_i = hist_col.tier_i
+                mod_tbl = hist_col.models
+                src_tbl = hist_col.sources
+                tier_tbl = hist_col.tiers
+                fast_tier_is = {i for i, t in enumerate(tier_tbl) if t in ("priority", "fast", "ultrafast")}
+                rc_append = records_compact.append
+                isnan = math.isnan
+                if excluded_hist:
+                    for idx in range(h_lo, h_hi):
+                        if idx in excluded_hist:
+                            continue
+                        c_raw = h_cost[idx]
+                        rc_append((
+                            h_ts[idx],
+                            None if isnan(c_raw) else c_raw,
+                            h_inp[idx] + h_cw[idx] + h_out[idx],
+                            h_out[idx],
+                            mod_tbl[h_mod_i[idx]],
+                            src_tbl[h_src_i[idx]],
+                            h_tier_i[idx] in fast_tier_is,
+                        ))
+                else:
+                    for idx in range(h_lo, h_hi):
+                        c_raw = h_cost[idx]
+                        rc_append((
+                            h_ts[idx],
+                            None if isnan(c_raw) else c_raw,
+                            h_inp[idx] + h_cw[idx] + h_out[idx],
+                            h_out[idx],
+                            mod_tbl[h_mod_i[idx]],
+                            src_tbl[h_src_i[idx]],
+                            h_tier_i[idx] in fast_tier_is,
+                        ))
+
+        r_lo = bisect.bisect_left(recent_ts_all, recon_usage_cutoff_ms) if recon_usage_cutoff_ms is not None else 0
+        r_hi = bisect.bisect_left(recent_ts_all, end_ms_excl) if end_ms_excl is not None else len(recent_all)
+        rc_append = records_compact.append
+        for idx in range(r_lo, r_hi):
+            r = recent_all[idx]
+            rc_append((
+                r["ts_ms"],
+                r["cost"],
+                r["tokens"],
+                r["output"],
+                r["model"],
+                r.get("source_id", "primary"),
+                r.get("service_tier", "") in ("priority", "fast", "ultrafast"),
+            ))
+        if hist_col is not None and len(hist_col) > 0 and r_hi > r_lo:
+            records_compact.sort(key=operator.itemgetter(0))
+
+        recon_body = build_codex_reconciliation(
+            quota_events=quota_events,
+            records_compact=records_compact,
+            source_labels=source_labels,
+            cutoff_ms=cutoff_ms,
+            end_ms_excl=end_ms_excl,
+            now_ms=int(now_local.timestamp() * 1000),
+        )
+
+        enabled_src_out = [
+            {
+                "id": s["id"],
+                "label": s.get("label") or s["id"],
+                "is_primary": bool(s.get("is_primary")),
+                "files": int(s.get("files") or 0),
+                "exists": bool(s.get("exists", True)),
+            }
+            for s in sources_meta
+            if s.get("enabled", True)
+        ]
+
+        result = {
+            "generated_at": now_local.isoformat(timespec="seconds"),
+            "period": eff_period,
+            "start_date": start_date,
+            "end_date": end_date,
+            "sources": enabled_src_out,
+            "timeline_status": q_status,
+            **recon_body,
+        }
+        if len(self._reconcile_cache) >= 8:
+            self._reconcile_cache.clear()
+        self._reconcile_cache[recon_cache_key] = result
+        return result
+
 
 def _percentile(sorted_vals: list[int] | list[float], p: float) -> float:
     n = len(sorted_vals)
@@ -10281,6 +11835,14 @@ def run_worker() -> None:
                         offset=_safe_int(req.get("offset"), 0),
                     )
                     out = {"id": req_id, "ok": True, "data": data}
+                elif cmd == "reconcile":
+                    data = store.query_reconcile(
+                        period=str(req.get("period") or "default"),
+                        start=str(req.get("start") or ""),
+                        end=str(req.get("end") or ""),
+                        source=str(req.get("source") or ""),
+                    )
+                    out = {"id": req_id, "ok": True, "data": data}
                 elif cmd == "get_settings":
                     out = {"id": req_id, "ok": True, "data": load_ui_settings()}
                 elif cmd == "zst_status":
@@ -10325,6 +11887,7 @@ def main() -> None:
     parser.add_argument("--q", default="")
     parser.add_argument("--source", default="")
     parser.add_argument("--limit", type=int, default=200)
+    parser.add_argument("--reconcile", action="store_true", help="Output read-only historical quota & credits reconciliation")
     parser.add_argument("--json", action="store_true", help="Print JSON output")
     args = parser.parse_args()
 
@@ -10333,6 +11896,29 @@ def main() -> None:
         return
 
     store = CodexUsageStore(allow_bg_zst=False)
+    if args.reconcile:
+        recon = store.query_reconcile(
+            period=args.period,
+            start=args.start,
+            end=args.end,
+            source=args.source,
+        )
+        if args.json:
+            print(json.dumps(_sanitize_json_obj(recon), ensure_ascii=False, indent=2, allow_nan=False))
+            return
+        print(f"Codex Quota Reconciliation ({recon['period']}) · {len(recon.get('series') or [])} quota series")
+        for s in recon.get("series") or []:
+            est = f"${s['est_full_window_cost']:.2f}" if s.get("est_full_window_cost") is not None else "—"
+            med = f" (med ${s['median_est_full_window_cost']:.2f})" if s.get("median_est_full_window_cost") is not None else ""
+            print(
+                f"  {s['pool_label']} [{s['window']}]: -{s['total_drop_pct']:.0f}% across {s['window_count']} win(s) | "
+                f"{s['reconciled_requests']} reqs | ${s['reconciled_cost']:.2f} | implied full={est}{med}"
+            )
+        cl = recon.get("credits_ledger")
+        if cl and cl.get("total_credits_spent", 0) > 0:
+            upc = f"${cl['avg_usd_per_credit']:.4f}/credit" if cl.get("avg_usd_per_credit") is not None else "—"
+            print(f"  Credits: -{cl['total_credits_spent']:.2f} credits | ${cl['matched_cost']:.2f} | {upc}")
+        return
     if args.index_zst:
         cfg = load_ui_settings()
         budget = args.index_zst_budget if args.index_zst_budget > 0 else None

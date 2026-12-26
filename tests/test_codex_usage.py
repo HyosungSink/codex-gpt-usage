@@ -3945,6 +3945,317 @@ try {
             self.assertEqual(res_svc.returncode, 0, f"v1.5.2 service test failed:\n{res_svc.stdout}\n{res_svc.stderr}")
             self.assertIn("CODEX_V152_SVC_OK", res_svc.stdout)
 
+    def test_v160_quota_reconciliation_zero_damage_service_and_ui_vm(self) -> None:
+        """End-to-end test for v1.6.0 read-only historical quota & credits reconciliation."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old_env, codex_home = self._env_sandbox(root)
+            sess_day = codex_home / "sessions" / "2026" / "12" / "26"
+            sess_day.mkdir(parents=True, exist_ok=True)
+            cache_dir = root / "cache"
+            cfg_path = root / "config" / "settings.json"
+            try:
+                base_ms = int(time.time() * 1000) - 3600_000
+                rst1 = int(base_ms // 1000) + 7 * 86400
+                rst2 = rst1 + 7 * 86400
+
+                def _rl_line(ts_ms: int, plan: str, used: float, win_m: int, rst: int, *, sec: dict | None = None, cred_bal: str | None = None, lid: str = "codex") -> str:
+                    rl: dict[str, Any] = {
+                        "limit_id": lid,
+                        "plan_type": plan,
+                        "primary": {"used_percent": used, "window_minutes": win_m, "resets_at": rst},
+                        "secondary": sec,
+                    }
+                    if cred_bal is not None:
+                        rl["credits"] = {"has_credits": True, "unlimited": False, "balance": cred_bal}
+                    return json.dumps({
+                        "timestamp": _iso_ms(ts_ms),
+                        "type": "event_msg",
+                        "payload": {"type": "token_count", "rate_limits": rl},
+                    })
+
+                def _tur_line(ts_ms: int, rid: str, model: str, inp: int, cr: int, out_t: int, tier: str = "default") -> str:
+                    return json.dumps({
+                        "timestamp": _iso_ms(ts_ms),
+                        "type": "token_usage_record",
+                        "payload": {
+                            "thread_id": "t-recon-1",
+                            "response_id": rid,
+                            "model": model,
+                            "service_tier": tier,
+                            "usage": {
+                                "input_tokens": inp,
+                                "cached_input_tokens": cr,
+                                "output_tokens": out_t,
+                                "reasoning_output_tokens": 0,
+                            },
+                        },
+                    })
+
+                # Build synthetic rollout covering:
+                # 1. prolite weekly window 1 with resets_at +-20s server drift + concurrent out-of-order dip (5% -> 4% -> 10%)
+                #    Each 5% step uses gpt-6.3-astra (5M uncached + 0.25M out = $40 + $10 = $50 -> $10/1% -> $1000/week!)
+                # 2. Unaccounted 10% jump (10% -> 20% with 0 local requests)
+                # 3. True weekly reset (rst2 = rst1 + 7d, 0% -> 5%, $50 -> $1000/week)
+                # 4. plus 5h window hitting 100% + Credits overage deduction (-1.0 credit for $0.04 gpt-6.2-sol turn!)
+                # 5. Embedded secret prompt text that must NEVER appear in quota-timeline-v1.json.gz or API output
+                lines = [
+                    json.dumps({"timestamp": _iso_ms(base_ms - 1000), "type": "response_item", "payload": {"type": "message", "role": "user", "content": "SECRET_RECON_PROMPT_NEVER_LEAK"}}),
+                    _rl_line(base_ms, "prolite", 0.0, 10080, rst1, cred_bal="100.000000"),
+                    _tur_line(base_ms + 10_000, "r_w1_1", "gpt-6.3-astra", 5_000_000, 0, 250_000),
+                    # Jittered resets_at (+18s) inside same window!
+                    _rl_line(base_ms + 11_000, "prolite", 5.0, 10080, rst1 + 18, cred_bal="100.000000"),
+                    # Concurrent stale out-of-order dip (4.0% < 5.0%) must be ignored by HWM!
+                    _rl_line(base_ms + 12_000, "prolite", 4.0, 10080, rst1 + 12, cred_bal="100.000000"),
+                    _tur_line(base_ms + 20_000, "r_w1_2", "gpt-6.3-astra", 5_000_000, 0, 250_000),
+                    _rl_line(base_ms + 21_000, "prolite", 10.0, 10080, rst1 + 5, cred_bal="100.000000"),
+                    # Unaccounted 10% jump (no local request between +21s and +40s)
+                    _rl_line(base_ms + 40_000, "prolite", 20.0, 10080, rst1 + 5, cred_bal="100.000000"),
+                    # True weekly reset to rst2
+                    _rl_line(base_ms + 100_000, "prolite", 0.0, 10080, rst2, cred_bal="100.000000"),
+                    _tur_line(base_ms + 110_000, "r_w2_1", "gpt-6.3-astra", 5_000_000, 0, 250_000),
+                    _rl_line(base_ms + 111_000, "prolite", 5.0, 10080, rst2 + 9, cred_bal="100.000000"),
+                    # Plus 5h window at 100% + Credits deduction: 20,000 uncached gpt-6.2-sol = $0.04 -> 1.0 credit = $0.04/credit!
+                    _rl_line(base_ms + 200_000, "plus", 95.0, 300, rst1, sec={"used_percent": 10.0, "window_minutes": 10080, "resets_at": rst2}, cred_bal="100.000000"),
+                    _tur_line(base_ms + 210_000, "r_plus_1", "gpt-6.2-sol", 100_000, 0, 20_000),  # $0.20 + $0.20 = $0.40 for 5% -> $8/5h
+                    _rl_line(base_ms + 211_000, "plus", 100.0, 300, rst1, sec={"used_percent": 11.0, "window_minutes": 10080, "resets_at": rst2}, cred_bal="100.000000"),
+                    # Overage turn billed to Credits (1.0 credit = $0.04)
+                    _tur_line(base_ms + 220_000, "r_cred_1", "gpt-6.2-sol", 20_000, 0, 0),  # 20k * $2/1M = $0.04
+                    _rl_line(base_ms + 221_000, "plus", 100.0, 300, rst1, sec={"used_percent": 11.0, "window_minutes": 10080, "resets_at": rst2}, cred_bal="99.000000"),
+                ]
+                rollout_path = sess_day / "rollout-2026-12-26T12-00-00-01a20000-0000-7000-8000-000000000001.jsonl"
+                rollout_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+                # Snapshot exact state of codex_home BEFORE any query (strict zero-damage proof!)
+                before_codex = {
+                    str(p.relative_to(codex_home)): (p.stat().st_size, p.stat().st_mtime_ns)
+                    for p in codex_home.rglob("*")
+                    if p.is_file()
+                }
+
+                store = module.CodexUsageStore(allow_bg_zst=False)
+                # 1. Overview query MUST NOT load/create quota-timeline cache (zero overhead on overview!)
+                _rep = store.query_report(period="all", limit=50)
+                q_cache_file = cache_dir / f"quota-timeline-v{module.QUOTA_TIMELINE_CACHE_VERSION}.json.gz"
+                self.assertFalse(q_cache_file.exists(), "Overview query must not create quota-timeline cache")
+
+                # 2. On-demand reconciliation query
+                recon = store.query_reconcile(period="all")
+                self.assertTrue(recon["has_data"])
+                self.assertTrue(q_cache_file.exists(), "query_reconcile must persist quota-timeline cache")
+                self.assertEqual(stat.S_IMODE(q_cache_file.stat().st_mode), 0o600)
+
+                # Zero-damage verification: codex_home files 100% untouched!
+                after_codex = {
+                    str(p.relative_to(codex_home)): (p.stat().st_size, p.stat().st_mtime_ns)
+                    for p in codex_home.rglob("*")
+                    if p.is_file()
+                }
+                self.assertEqual(before_codex, after_codex, "query_reconcile MUST NOT touch or write inside codex_home!")
+
+                # Privacy verification: zero prompt text & zero codex_home path in cache & API output
+                raw_qcache = gzip.decompress(q_cache_file.read_bytes()).decode("utf-8")
+                recon_json = json.dumps(recon)
+                for secret in ("SECRET_RECON_PROMPT_NEVER_LEAK", str(codex_home), str(root)):
+                    self.assertNotIn(secret, raw_qcache)
+                    self.assertNotIn(secret, recon_json)
+
+                # Verify series math
+                by_key = {s["key"]: s for s in recon["series"]}
+                self.assertIn("codex:prolite:weekly", by_key)
+                pro = by_key["codex:prolite:weekly"]
+                self.assertEqual(pro["window_count"], 2, "resets_at +-18s drift must stay inside 1 window, rst2 starts window 2")
+                self.assertEqual(pro["reset_count"], 1)
+                self.assertAlmostEqual(pro["total_drop_pct"], 25.0, places=2)
+                self.assertAlmostEqual(pro["matched_drop_pct"], 15.0, places=2)
+                self.assertAlmostEqual(pro["unaccounted_drop_pct"], 10.0, places=2)
+                self.assertEqual(pro["unaccounted_episodes"], 1)
+                self.assertAlmostEqual(pro["reconciled_cost"], 150.0, places=2)
+                self.assertAlmostEqual(pro["avg_cost_per_pct"], 10.0, places=3)
+                self.assertAlmostEqual(pro["est_full_window_cost"], 1000.0, places=2)
+                self.assertAlmostEqual(pro["median_est_full_window_cost"], 1000.0, places=2)
+
+                # Verify plus 5h window
+                self.assertIn("codex:plus:5h", by_key)
+                p5 = by_key["codex:plus:5h"]
+                self.assertAlmostEqual(p5["total_drop_pct"], 5.0, places=2)
+                self.assertAlmostEqual(p5["reconciled_cost"], 0.40, places=3)
+                self.assertAlmostEqual(p5["est_full_window_cost"], 8.0, places=2)
+
+                # Verify Credits ledger ($0.04 / 1.0 credit)
+                cl = recon["credits_ledger"]
+                self.assertIsNotNone(cl)
+                self.assertAlmostEqual(cl["total_credits_spent"], 1.0, places=4)
+                self.assertAlmostEqual(cl["matched_cost"], 0.04, places=4)
+                self.assertAlmostEqual(cl["avg_usd_per_credit"], 0.04, places=4)
+                self.assertAlmostEqual(cl["latest_balance"], 99.0, places=4)
+                self.assertAlmostEqual(cl["est_balance_usd"], 3.96, places=2)
+
+                # 3. Verify service.mjs /api/reconcile endpoint + security + static/app.js VM smoke render
+                env_s = os.environ.copy()
+                env_s["CODEX_HOME"] = str(codex_home)
+                env_s["CODEX_USAGE_CACHE_DIR"] = str(cache_dir)
+                env_s["CODEX_USAGE_SETTINGS_PATH"] = str(cfg_path)
+                env_s.pop("CODEX_EXTRA_HOMES", None)
+                recon_js = r"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import { startServer } from "./service.mjs";
+
+const srv = await startServer({ port: 0 });
+let reconPayload = null;
+let dataPayload = null;
+try {
+  // 405 on POST /api/reconcile
+  const rPost = await fetch(`${srv.url}api/reconcile`, { method: "POST" });
+  assert.equal(rPost.status, 405);
+
+  // 401 stale_page_token on /api/reconcile
+  const rStale = await fetch(`${srv.url}api/reconcile?period=all`, {
+    headers: { Origin: "null", "X-Page-Token": "a".repeat(48) },
+  });
+  assert.equal(rStale.status, 401);
+  assert.equal((await rStale.json()).reload_required, true);
+
+  // Valid GET /api/reconcile & /api/data
+  const rOk = await fetch(`${srv.url}api/reconcile?period=all`);
+  assert.equal(rOk.status, 200);
+  reconPayload = await rOk.json();
+  assert.equal(reconPayload.has_data, true);
+  assert.ok(Array.isArray(reconPayload.series) && reconPayload.series.length >= 2);
+  assert.ok(reconPayload.credits_ledger && reconPayload.credits_ledger.avg_usd_per_credit > 0.039);
+
+  const rData = await fetch(`${srv.url}api/data?period=all`);
+  assert.equal(rData.status, 200);
+  dataPayload = await rData.json();
+} finally {
+  await srv.stop();
+}
+
+// Run built static/app.js in Node VM on tab=reconcile (both Quota & Credits modes, Chart & Table sub-tabs, Curtain drag!)
+const noopCtx = {
+  scale() {}, clearRect() {}, fillRect() {}, strokeRect() {}, beginPath() {}, closePath() {},
+  moveTo() {}, lineTo() {}, arc() {}, stroke() {}, fill() {}, save() {}, restore() {},
+  rect() {}, clip() {}, setLineDash() {}, translate() {}, rotate() {}, fillText() {},
+  roundRect() {},
+  createLinearGradient() { return { addColorStop() {} }; },
+};
+function makeEl(id = "") {
+  const listeners = new Map();
+  let inner = "";
+  const el = {
+    id, tagName: "DIV", style: {}, hidden: false, clientWidth: 760, clientHeight: 316,
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {}, getAttribute() { return ""; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 760, height: 316 }; },
+    getContext() { return noopCtx; },
+    addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },
+    removeEventListener() {},
+    appendChild() {},
+    focus() {},
+    querySelector(sel) {
+      if (sel === "#reconcile-chart-stage" && inner.includes("reconcile-chart-stage")) return chartStage;
+      if (sel === "#reconcile-brush-stage" && inner.includes("reconcile-brush-stage")) return brushStage;
+      if (sel === "#recon-kpi-strip") return kpiStrip;
+      if (sel === "#recon-zoom-pill") return zoomPill;
+      if (sel === "#recon-zoom-text") return zoomText;
+      if (sel === ".recon-canvas") return mainCan;
+      if (sel === ".recon-overlay") return overCan;
+      if (sel === ".recon-brush-canvas") return brushCan;
+      return null;
+    },
+    querySelectorAll() { return []; },
+    get innerHTML() { return inner; },
+    set innerHTML(v) { inner = String(v || ""); },
+  };
+  return el;
+}
+const mainCan = makeEl("recon-main");
+const overCan = makeEl("recon-over");
+const brushCan = makeEl("recon-brush");
+const chartStage = makeEl("reconcile-chart-stage");
+const brushStage = makeEl("reconcile-brush-stage");
+const kpiStrip = makeEl("recon-kpi-strip");
+const zoomPill = makeEl("recon-zoom-pill");
+const zoomText = makeEl("recon-zoom-text");
+const appEl = makeEl("app");
+let domReadyCb = null;
+const rafQueue = [];
+
+const sandbox = {
+  console,
+  setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); if (t && typeof t.unref === "function") t.unref(); return t; },
+  clearTimeout,
+  URL, URLSearchParams, performance: { now: () => Date.now() },
+  navigator: { language: "zh-CN" },
+  location: { href: "http://127.0.0.1:3499/?tab=reconcile&period=all", search: "?tab=reconcile&period=all", reload() {}, replace() {} },
+  document: {
+    readyState: "loading", hidden: false, activeElement: null,
+    documentElement: { lang: "zh-CN", setAttribute() {} },
+    body: makeEl("body"),
+    getElementById(id) { return id === "app" ? appEl : null; },
+    createElement(tag) { return makeEl(tag); },
+    addEventListener(ev, fn) { if (ev === "DOMContentLoaded") domReadyCb = fn; },
+    hasFocus() { return true; },
+  },
+  window: null,
+  requestAnimationFrame(fn) { rafQueue.push(fn); return rafQueue.length; },
+  cancelAnimationFrame() {},
+  fetch: async (url) => ({
+    ok: true,
+    status: 200,
+    json: async () => (String(url).includes("api/reconcile") ? reconPayload : dataPayload),
+  }),
+};
+sandbox.window = sandbox;
+sandbox.window.innerWidth = 1024;
+sandbox.window.innerHeight = 768;
+sandbox.window.devicePixelRatio = 1;
+sandbox.window.scrollX = 0;
+sandbox.window.scrollY = 0;
+sandbox.window.scrollTo = () => {};
+sandbox.window.addEventListener = () => {};
+sandbox.window.removeEventListener = () => {};
+sandbox.window.__BOOT_DATA__ = dataPayload;
+sandbox.window.__BOOT_MS__ = 5;
+
+const appSrc = fs.readFileSync("./static/app.js", "utf8");
+vm.runInNewContext(appSrc, sandbox, { filename: "static/app.js" });
+assert.ok(domReadyCb, "DOMContentLoaded handler should register");
+domReadyCb();
+await new Promise((r) => setTimeout(r, 60));
+while (rafQueue.length) { const fn = rafQueue.shift(); fn(); }
+assert.ok(appEl.innerHTML.includes("reconcile-page"), "Reconcile tab must render");
+assert.ok(appEl.innerHTML.includes("Codex · prolite"), "Pool selector must render Codex · prolite");
+assert.ok(appEl.innerHTML.includes("reconcile-chart-stage"), "Stacked chart stage must render");
+assert.ok(appEl.innerHTML.includes("reconcile-brush-stage"), "Curtain brush stage must render");
+assert.ok(typeof overCan.onpointermove === "function", "Chart hover handler must attach");
+assert.ok(typeof brushCan.onpointerdown === "function", "Curtain brush drag handler must attach");
+
+// Exercise hover tooltip & curtain drag without any runtime error
+overCan.onpointermove({ clientX: 200, clientY: 80 });
+overCan.onpointerleave();
+brushCan.onpointerdown({ pointerType: "mouse", button: 0, clientX: 56, pointerId: 1 });
+brushCan.onpointermove({ clientX: 160 });
+brushCan.onpointerup({ pointerId: 1 });
+assert.ok(kpiStrip.innerHTML.includes("recon-kpi"), "Curtain drag must recompute KPI strip live");
+
+console.log("CODEX_V160_RECON_ALL_OK");
+"""
+                res_js = subprocess.run(
+                    ["node", "--input-type=module", "-e", recon_js],
+                    cwd=str(ROOT),
+                    env=env_s,
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                )
+                self.assertEqual(res_js.returncode, 0, f"v1.6.0 service+UI VM test failed:\n{res_js.stdout}\n{res_js.stderr}")
+                self.assertIn("CODEX_V160_RECON_ALL_OK", res_js.stdout)
+            finally:
+                self._restore_env(old_env)
+
 
 if __name__ == "__main__":
     unittest.main()
