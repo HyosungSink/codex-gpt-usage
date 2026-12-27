@@ -554,6 +554,19 @@ button { cursor: pointer; }
 }
 .kpi-sub strong { color: var(--text-secondary); font-weight: 600; }
 
+.kpi-sub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.35;
+}
+
+.kpi-sub-item {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .model-mini-list {
   display: flex;
   flex-direction: column;

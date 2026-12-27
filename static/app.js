@@ -55,9 +55,9 @@
       sourceFilterAria: "筛选数据来源目录",
       kpi: {
         ttft: "平均首字耗时 (TTFT)",
-        ttftSub: (exact, roll, cov) => `精确日志 ${exact} · 会话估算 ${roll} · 覆盖 ${cov}`,
+        ttftSub: (exact, roll, cov) => [`精确日志 ${exact}`, `会话估算 ${roll}`, `覆盖 ${cov}`],
         speedTitle: "真实解码速度",
-        speedSub: (dur, hit, n) => `平均总耗时 ${dur} · 缓存命中 ${hit} · ${n} 次稳态测速`,
+        speedSub: (dur, hit, n) => [`平均总耗时 ${dur}`, `缓存命中 ${hit}`, `${n} 次稳态测速`],
         mixTitle: "Token 构成与费用",
         tokenTotalSub: "总计",
         estCost: "参考费用",
@@ -455,9 +455,9 @@
       sourceFilterAria: "Filter by data source",
       kpi: {
         ttft: "Avg Time to First Token",
-        ttftSub: (exact, roll, cov) => `Exact log ${exact} · Rollout est. ${roll} · Coverage ${cov}`,
+        ttftSub: (exact, roll, cov) => [`Exact log ${exact}`, `Rollout est. ${roll}`, `Coverage ${cov}`],
         speedTitle: "True Decode Speed",
-        speedSub: (dur, hit, n) => `Avg duration ${dur} · Cache hit ${hit} · ${n} timed calls`,
+        speedSub: (dur, hit, n) => [`Avg duration ${dur}`, `Cache hit ${hit}`, `${n} timed calls`],
         mixTitle: "Token Mix & Cost",
         tokenTotalSub: "Total",
         estCost: "Est. Cost",
@@ -2654,7 +2654,7 @@
                 <span class="kpi-pill num">${esc(covPct)}</span>
               </div>
               <div class="kpi-value accent num">${esc(fmtSec(tot.avg_ttft_ms, state.lang))}</div>
-              <div class="kpi-sub num">${esc(tr.kpi.ttftSub(tot.sqlite_ttft_count || 0, tot.rollout_ttft_count || 0, covPct))}</div>
+              <div class="kpi-sub kpi-sub-list num">${tr.kpi.ttftSub(tot.sqlite_ttft_count || 0, tot.rollout_ttft_count || 0, covPct).map((ln) => `<div class="kpi-sub-item">${esc(ln)}</div>`).join("")}</div>
             </div>
             <div class="kpi-perf-col">
               <div class="kpi-head">
@@ -2662,7 +2662,7 @@
                 <span class="kpi-pill num">${esc(pct(tot.cache_hit || 0))}</span>
               </div>
               <div class="kpi-value num">${esc(fmtSpeed(tot.avg_speed, "decode", state.lang))}</div>
-              <div class="kpi-sub num">${esc(tr.kpi.speedSub(fmtSec(tot.avg_duration_ms, state.lang), pct(tot.cache_hit || 0), tot.speed_count || 0))}</div>
+              <div class="kpi-sub kpi-sub-list num">${tr.kpi.speedSub(fmtSec(tot.avg_duration_ms, state.lang), pct(tot.cache_hit || 0), tot.speed_count || 0).map((ln) => `<div class="kpi-sub-item">${esc(ln)}</div>`).join("")}</div>
             </div>
           </div>
           <div class="model-mini-list">${miniModels || `<div class="kpi-sub">${esc(tr.noData)}</div>`}</div>
