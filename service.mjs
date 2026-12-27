@@ -57,6 +57,12 @@ function isPrivateLanHttpOrigin(rawOrigin) {
   }
 }
 
+function sanitizeErrorPaths(msg) {
+  return String(msg || "internal server error")
+    .replace(/(?:\/Users\/|\/home\/|\/private\/var\/|\/var\/folders\/|\/tmp\/)[^\s:'"`,)}\]]+/g, "<path>")
+    .replace(/[A-Za-z]:\\(?:[^\\\s:'"`,)}\]]+\\)*[^\\\s:'"`,)}\]]*/g, "<path>");
+}
+
 const VALID_IPV6_HOST_RE = /^\[([0-9a-f:.]+)\](?::([1-9]\d{0,4}))?$/i;
 const VALID_NAME_HOST_RE = /^([a-z0-9.-]+)(?::([1-9]\d{0,4}))?$/i;
 const VALID_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
@@ -727,11 +733,6 @@ function ensureWorker() {
       lastZstIndexing = false;
       workerProc = null;
     }
-function sanitizeErrorPaths(msg) {
-  return String(msg || "internal server error")
-    .replace(/(?:\/Users\/|\/home\/|\/private\/var\/|\/var\/folders\/|\/tmp\/)[^\s:'"`,)}\]]+/g, "<path>")
-    .replace(/[A-Za-z]:\\(?:[^\\\s:'"`,)}\]]+\\)*[^\\\s:'"`,)}\]]*/g, "<path>");
-}
 
     const statusDesc = signal ? `signal ${signal}` : `code ${code}`;
     const trimmedStderr = stderrBuf.trim();
@@ -1515,7 +1516,7 @@ export async function startServer({ port = 3499 } = {}) {
           });
           sendJson(res, 200, data, reqOrigin, headOnly);
         } catch (error) {
-          sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin, headOnly);
+          sendJson(res, 500, { error: sanitizeErrorPaths(error?.message || String(error)) }, reqOrigin, headOnly);
         }
         return;
       }
@@ -1536,7 +1537,7 @@ export async function startServer({ port = 3499 } = {}) {
           });
           sendJson(res, 200, data, reqOrigin, headOnly);
         } catch (error) {
-          sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin, headOnly);
+          sendJson(res, 500, { error: sanitizeErrorPaths(error?.message || String(error)) }, reqOrigin, headOnly);
         }
         return;
       }

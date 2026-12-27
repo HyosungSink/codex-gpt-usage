@@ -530,7 +530,6 @@ button { cursor: pointer; }
   color: var(--text);
 }
 .kpi-value.accent { color: var(--accent-strong); }
-.kpi-value.green { color: var(--green); }
 
 .kpi-sub {
   font-size: 11.5px;
@@ -1543,7 +1542,6 @@ table.req-table {
 @media (max-width: 640px) {
   .search-wrap { width: 100%; }
   .search-input { width: 100%; }
-  .recon-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 520px) {
@@ -1899,7 +1897,7 @@ table.req-table {
 }
 
 .recon-leg-line.implied {
-  background: #d97706;
+  background: var(--amber);
   position: relative;
 }
 
@@ -1910,7 +1908,7 @@ table.req-table {
   top: 50%;
   width: 5.5px;
   height: 5.5px;
-  background: #d97706;
+  background: var(--amber);
   border: 1px solid var(--surface);
   transform: translate(-50%, -50%) rotate(45deg);
 }
@@ -1920,13 +1918,14 @@ table.req-table {
   height: 10px;
   border-radius: 2px;
   background: rgba(245, 158, 11, 0.34);
-  border-top: 2px solid #d97706;
+  border-top: 2px solid var(--amber);
 }
 
 .recon-chart-stage {
   position: relative;
   width: 100%;
   height: 316px;
+  overflow: hidden;
 }
 
 .recon-chart-stage canvas {
@@ -1957,10 +1956,16 @@ table.req-table {
   height: 100%;
 }
 
+.recon-table-card { overflow: hidden; }
+.recon-table th.left,
+.recon-table td.left { text-align: left; }
 .recon-table th.right,
 .recon-table td.right { text-align: right; }
 
-.recon-row { cursor: pointer; }
+.recon-row { cursor: pointer; transition: background-color 0.12s ease; }
+.recon-row:hover { background: var(--surface-hover); }
+.recon-row[aria-expanded="true"] { background: var(--accent-soft); }
+.recon-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .recon-row.is-unacc { background: rgba(245, 158, 11, 0.065); }
 .recon-row.is-reset { background: rgba(5, 150, 105, 0.055); }
 

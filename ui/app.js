@@ -1341,6 +1341,26 @@
     let pendingSearchRender = false;
     let pointerDownInMount = false;
     let selectInteracting = false;
+    let selectInteractTimer = null;
+    function clearSelectInteracting(shouldFlush = true) {
+      if (selectInteractTimer) {
+        clearTimeout(selectInteractTimer);
+        selectInteractTimer = null;
+      }
+      if (!selectInteracting) return;
+      selectInteracting = false;
+      if (shouldFlush) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
+    }
+    function armSelectInteractFallback(delayMs = 2500) {
+      if (selectInteractTimer) clearTimeout(selectInteractTimer);
+      selectInteractTimer = setTimeout(() => {
+        selectInteractTimer = null;
+        if (selectInteracting) {
+          selectInteracting = false;
+          flushDeferredSilentRenderSoon();
+        }
+      }, delayMs);
+    }
     let tooltipEl = null;
     let chartResizeObserver = null;
     let chartDrawRafId = 0;
@@ -1728,7 +1748,8 @@
         if (!isForegroundActive()) {
           bgPaused = true;
           const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
-          if (!isZstIndexing) {
+          const isReconIndexing = Boolean(state.activeTab === "reconcile" && state.reconcileData?.timeline_status?.indexing && state.reconcileData.timeline_status.pending_files > 0);
+          if (!isZstIndexing && !isReconIndexing) {
             clearTimeout(autoRefreshTimer);
             autoRefreshTimer = null;
           }
@@ -2141,6 +2162,11 @@
           const ageMs = Date.now() - Number(cached.ts || 0);
           const stillIndexing = Boolean(cached.data?.timeline_status?.indexing && Number(cached.data?.timeline_status?.pending_files || 0) > 0);
           if (ageMs < RECONCILE_CACHE_TTL_MS && !stillIndexing) {
+            if (activeReconcileCtrl) {
+              try { activeReconcileCtrl.abort(); } catch {}
+              activeReconcileCtrl = null;
+            }
+            mount.querySelectorAll(".icon-btn[data-action='refresh'][data-refresh-scope='reconcile']").forEach((btn) => btn.classList.remove("spinning"));
             scheduleAutoRefresh();
             return;
           }
@@ -2231,6 +2257,7 @@
           state.reconExpandedEp = null;
         }
         if (unchanged) {
+          mount.querySelectorAll(".icon-btn[data-action='refresh'][data-refresh-scope='reconcile']").forEach((btn) => btn.classList.remove("spinning"));
           scheduleAutoRefresh();
           return;
         }
@@ -4636,8 +4663,12 @@
           ${kpiHtml}
         </div>`;
 
+      const reconErrHtml = state.reconcileError
+        ? `<div class="error-banner" role="alert"><span>${esc(state.reconcileError)}</span><button class="more-btn" data-action="refresh" data-refresh-scope="reconcile" type="button">${esc(tr.retry)}</button></div>`
+        : "";
+
       if (!recon.has_data || (!activeSeries && !isCredits)) {
-        return `<section class="reconcile-page${isUpdatingRange ? " recon-page-updating" : ""}">${topCard}<div class="card"><div class="recon-empty"><div class="recon-empty-title">${esc(r.emptyTitle)}</div><div>${esc(r.emptyDesc)}</div></div></div></section>`;
+        return `<section class="reconcile-page${isUpdatingRange ? " recon-page-updating" : ""}">${reconErrHtml}${topCard}<div class="card"><div class="recon-empty"><div class="recon-empty-title">${esc(r.emptyTitle)}</div><div>${esc(r.emptyDesc)}</div></div></div></section>`;
       }
 
       const episodes = isCredits ? (credits?.episodes || []) : (activeSeries?.episodes || []);
@@ -4698,12 +4729,12 @@
             const stTxt = isTop ? r.statusTopup : (ep.status === "unaccounted" ? r.statusUnacc : r.statusMatched);
             tableRowsHtml += `
               <tr class="recon-row${isTop ? " is-reset" : (ep.status === "unaccounted" ? " is-unacc" : "")}" data-recon-ep="${esc(epKey)}" tabindex="0" role="button" aria-expanded="${expanded ? "true" : "false"}">
-                <td class="num">${esc(timeSpan)}</td>
-                <td class="num">${deltaHtml}</td>
-                <td class="num">${ep.requests ? `${ep.requests} · ${compact(ep.tokens)}` : "—"}</td>
+                <td class="left num">${esc(timeSpan)}</td>
+                <td class="left num">${deltaHtml}</td>
+                <td class="left num">${ep.requests ? `${ep.requests} · ${compact(ep.tokens)}` : "—"}</td>
                 <td class="right num">${ep.cost > 0 ? esc(money(ep.cost)) : "—"}</td>
                 <td class="right num">${ep.usd_per_credit != null ? esc(fmtReconUpc(ep.usd_per_credit)) : "—"}</td>
-                <td><span class="recon-status-pill${stCls}">${esc(stTxt)}</span></td>
+                <td class="left"><span class="recon-status-pill${stCls}">${esc(stTxt)}</span></td>
               </tr>`;
           } else {
             const isRst = ep.kind === "reset";
@@ -4722,12 +4753,12 @@
             else if (ep.status === "partial_priced") { stCls = " muted"; stTxt = r.statusPartial; }
             tableRowsHtml += `
               <tr class="recon-row${isRst ? " is-reset" : (isUn ? " is-unacc" : "")}" data-recon-ep="${esc(epKey)}" tabindex="0" role="button" aria-expanded="${expanded ? "true" : "false"}">
-                <td class="num">${esc(timeSpan)}</td>
-                <td class="num">${deltaHtml}</td>
-                <td class="num">${esc(usageTxt)}</td>
+                <td class="left num">${esc(timeSpan)}</td>
+                <td class="left num">${deltaHtml}</td>
+                <td class="left num">${esc(usageTxt)}</td>
                 <td class="right num">${ep.cost > 0 ? esc(money(ep.cost)) : "—"}</td>
                 <td class="right num">${esc(impTxt)}</td>
-                <td><span class="recon-status-pill${stCls}">${esc(stTxt)}</span></td>
+                <td class="left"><span class="recon-status-pill${stCls}">${esc(stTxt)}</span></td>
               </tr>`;
           }
           if (expanded) {
@@ -4765,16 +4796,16 @@
               </div>
               <span class="recon-card-meta num">${esc(r.tableMeta(isCredits ? pts.length : (activeSeries?.snapshot_count || pts.length), visibleEps.length))}</span>
             </div>
-            <div class="table-wrap">
+            <div class="table-scroll">
               <table class="req-table recon-table">
                 <thead>
                   <tr>
-                    <th>${esc(r.colTime)}</th>
-                    <th>${esc(isCredits ? r.colCredDelta : r.colDelta)}</th>
-                    <th>${esc(r.colUsage)}</th>
+                    <th class="left">${esc(r.colTime)}</th>
+                    <th class="left">${esc(isCredits ? r.colCredDelta : r.colDelta)}</th>
+                    <th class="left">${esc(r.colUsage)}</th>
                     <th class="right">${esc(r.colCost)}</th>
                     <th class="right">${esc(isCredits ? r.colCredUpc : r.colImplied)}</th>
-                    <th>${esc(r.colStatus)}</th>
+                    <th class="left">${esc(r.colStatus)}</th>
                   </tr>
                 </thead>
                 <tbody>${tableRowsHtml || `<tr><td colspan="6" class="recon-empty">${esc(r.emptyNoDropTitle)}</td></tr>`}</tbody>
@@ -4785,8 +4816,8 @@
         mainBody = `
           <div class="recon-subnav-row">
             <div class="recon-subnav" role="tablist" aria-label="${esc(r.title)}">
-              <button class="recon-subtab${subTab === "chart" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "chart"}" data-recon-subtab="chart">${esc(r.subTabChart)}</button>
-              <button class="recon-subtab${subTab === "table" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "table"}" data-recon-subtab="table">${esc(r.subTabTable)}<span class="recon-subtab-cnt num">${visibleEps.length}</span></button>
+              <button class="recon-subtab${subTab === "chart" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "chart"}" tabindex="${subTab === "chart" ? "0" : "-1"}" data-recon-subtab="chart">${esc(r.subTabChart)}</button>
+              <button class="recon-subtab${subTab === "table" ? " active" : ""}" type="button" role="tab" aria-selected="${subTab === "table"}" tabindex="${subTab === "table" ? "0" : "-1"}" data-recon-subtab="table">${esc(r.subTabTable)}<span class="recon-subtab-cnt num">${visibleEps.length}</span></button>
             </div>
             ${subTab === "chart" ? `
               <div class="recon-subnav-right">
@@ -4800,10 +4831,11 @@
           ${subTab === "table" ? tableCard : chartCard}`;
       }
 
-      return `<section class="reconcile-page${isUpdatingRange ? " recon-page-updating" : ""}">${topCard}${mainBody}</section>`;
+      return `<section class="reconcile-page${isUpdatingRange ? " recon-page-updating" : ""}">${reconErrHtml}${topCard}${mainBody}</section>`;
     }
 
     function drawReconcileChart() {
+      reconBrushDragging = false;
       const recon = state.reconcileData;
       const stage = mount.querySelector("#reconcile-chart-stage");
       const brushStage = mount.querySelector("#reconcile-brush-stage");
@@ -4944,8 +4976,18 @@
         knotX[K - 1] = leftX + widthPx;
 
         const xOf = (ts) => {
-          if (ts <= knots[0]) return knotX[0];
-          if (ts >= knots[K - 1]) return knotX[K - 1];
+          if (ts < knots[0]) {
+            const segDt = Math.max(1, knots[1] - knots[0]);
+            const slope = (knotX[1] - knotX[0]) / segDt;
+            return Math.max(knotX[0] - widthPx * 2, knotX[0] + (ts - knots[0]) * slope);
+          }
+          if (ts > knots[K - 1]) {
+            const segDt = Math.max(1, knots[K - 1] - knots[K - 2]);
+            const slope = (knotX[K - 1] - knotX[K - 2]) / segDt;
+            return Math.min(knotX[K - 1] + widthPx * 2, knotX[K - 1] + (ts - knots[K - 1]) * slope);
+          }
+          if (ts === knots[0]) return knotX[0];
+          if (ts === knots[K - 1]) return knotX[K - 1];
           let lo = 0, hi = K - 1;
           while (lo + 1 < hi) {
             const mid = (lo + hi) >> 1;
@@ -5121,7 +5163,9 @@
         // --- TOP PANEL ---
         let topMin = 0, topMax = 100;
         if (isCredits) {
-          const bVals = vis.map((p) => Number(p[1] || 0));
+          const inRangeVis = vis.filter((p) => p[0] >= domStart && p[0] <= domEnd);
+          const scaleSrc = inRangeVis.length ? inRangeVis : vis;
+          const bVals = scaleSrc.map((p) => Number(p[1] || 0));
           const bLo = Math.min(...bVals), bHi = Math.max(...bVals);
           const pad = Math.max(0.5, (bHi - bLo) * 0.14);
           topMin = Math.max(0, bLo - pad);
@@ -5269,7 +5313,7 @@
         if (isCredits) {
           let cumC = 0, cumCr = 0;
           for (const p of vis) {
-            if (p[0] < domStart) continue;
+            if (p[0] < domStart || p[0] > domEnd) continue;
             if (p[2] > 0) {
               cumCr += Number(p[2]);
               cumC += Number(p[3] || 0);
@@ -5285,6 +5329,7 @@
           }
         } else {
           for (const p of vis) {
+            if (p[0] < domStart || p[0] > domEnd) continue;
             if (p[10] != null && Number.isFinite(Number(p[10]))) {
               botSeriesPts.push({ ts: p[0], val: Number(p[10]), winId: p[7], isReset: Boolean(p[11]) });
             }
@@ -5449,6 +5494,14 @@
           const st = computeReconRangeStats(activeSeries, credits, selWin, state.reconZoom);
           if (st) kpiEl.innerHTML = renderReconKpiStripInner(st, tr);
         }
+        const subCntEl = mount.querySelector(".recon-subtab-cnt");
+        if (subCntEl) {
+          const allEps = isCredits ? (credits?.episodes || []) : (activeSeries?.episodes || []);
+          const visCnt = state.reconZoom
+            ? allEps.filter((e) => (e.t1 || 0) >= state.reconZoom.start && (e.t0 || 0) <= state.reconZoom.end).length
+            : allEps.length;
+          subCntEl.textContent = String(visCnt);
+        }
       };
 
       renderMain();
@@ -5501,9 +5554,9 @@
               viewState.domEnd = Math.max(tA, tB);
             }
           }
+          syncZoomUi();
           renderMain();
           drawBrush();
-          syncZoomUi();
         };
 
         bCanvas.onpointerdown = (ev) => {
@@ -5523,7 +5576,7 @@
         };
 
         const endDrag = (ev) => {
-          if (!dragMode) return;
+          if (!dragMode && !reconBrushDragging) return;
           dragMode = "";
           reconBrushDragging = false;
           bCanvas.style.cursor = "default";
@@ -5534,12 +5587,13 @@
         };
         bCanvas.onpointerup = endDrag;
         bCanvas.onpointercancel = endDrag;
+        bCanvas.onlostpointercapture = endDrag;
         bCanvas.ondblclick = () => {
           viewState.domStart = fullStart;
           viewState.domEnd = fullEnd;
+          syncZoomUi();
           renderMain();
           drawBrush();
-          syncZoomUi();
         };
       }
 
@@ -5548,20 +5602,24 @@
       const drawHover = (mx, my, clientX, clientY) => {
         octx.clearRect(0, 0, W, H);
         if (mx < padL || mx > padL + plotW || my < topY0 - 6 || my > botY1 + 6 || !viewState.visPts.length) {
-          hideTooltip();
+          if (hideTooltip()) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
           return;
         }
-        // Snap to nearest point in viewState.visPts
+        // Snap strictly to nearest point inside [domStart, domEnd]
         let best = null, bestDist = Infinity;
         for (const p of viewState.visPts) {
+          if (p[0] < viewState.domStart || p[0] > viewState.domEnd) continue;
           const px = viewState.xOf(p[0]);
           const d = Math.abs(px - mx);
           if (d < bestDist) { bestDist = d; best = p; }
         }
-        if (!best) return;
+        if (!best) {
+          if (hideTooltip()) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
+          return;
+        }
         const bx = viewState.xOf(best[0]);
         if (bx < padL - 2 || bx > padL + plotW + 2) {
-          hideTooltip();
+          if (hideTooltip()) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
           return;
         }
         isChartHovered = true;
@@ -5631,6 +5689,11 @@
         showTooltip(`<div class="tip-title"><span>${esc(fmtReconTime(best[0], true))}</span></div>${rowsHtml}`, clientX, clientY);
       };
 
+      overCanvas.onpointerdown = (ev) => {
+        if (ev.pointerType === "mouse" && ev.button !== 0) return;
+        const rect = overCanvas.getBoundingClientRect();
+        drawHover(ev.clientX - rect.left, ev.clientY - rect.top, ev.clientX, ev.clientY);
+      };
       overCanvas.onpointermove = (ev) => {
         const rect = overCanvas.getBoundingClientRect();
         drawHover(ev.clientX - rect.left, ev.clientY - rect.top, ev.clientX, ev.clientY);
@@ -6028,7 +6091,8 @@
       clearChartOverlay = null;
       clearPieActive = null;
       isChartHovered = false;
-      selectInteracting = false;
+      reconBrushDragging = false;
+      clearSelectInteracting(false);
       hideTooltip();
       syncDocumentMeta();
       searchComposing = false;
@@ -6122,7 +6186,7 @@
               </nav>
               <div class="brand-inline">
                 <span id="zst-badge-slot" role="status" aria-live="polite" data-zst-key="${esc(getZstBadgeKey(zst))}">${zstBadgeHtml}</span>
-                <span class="brand-sub">${esc(tr.updatedAt(fmtUpdatedTime(data.generated_at)))}</span>
+                <span class="brand-sub">${esc(tr.updatedAt(fmtUpdatedTime((state.activeTab === "reconcile" && state.reconcileData?.generated_at) ? state.reconcileData.generated_at : data.generated_at)))}</span>
               </div>
             </div>
             <div class="topbar-controls">
@@ -6228,10 +6292,8 @@
             if (next === "reconcile") {
               deferredSilentRender = false;
               deferredSettingsRender = false;
+              state.reconcileError = null;
               renderPreservingFocusAndScroll({ keepScroll: false });
-              if (!state.reconcileData || state.reconcileKey !== currentReconcileReqKey()) {
-                void fetchReconcile({ keepScroll: false });
-              }
               return;
             }
             if ((next === "overview" || next === "requests") && state.data) {
@@ -6242,6 +6304,10 @@
               if (periodDrift) {
                 state.page = 1;
                 state.fetchOffset = 0;
+                state.loading = true;
+                deferredSilentRender = false;
+                deferredSettingsRender = false;
+                renderPreservingFocusAndScroll({ keepScroll: false });
                 void refresh({ keepScroll: false, kind: "period" });
                 return;
               }
@@ -6412,6 +6478,26 @@
           renderPreservingFocusAndScroll({ keepScroll: true });
         });
       });
+      const reconSubnavEl = mount.querySelector(".recon-subnav");
+      if (reconSubnavEl) {
+        const subOrder = ["chart", "table"];
+        reconSubnavEl.addEventListener("keydown", (ev) => {
+          const cur = state.reconSubTab === "table" ? "table" : "chart";
+          const idx = subOrder.indexOf(cur);
+          let nextIdx = -1;
+          if (ev.key === "ArrowRight") nextIdx = (idx + 1) % subOrder.length;
+          else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + subOrder.length) % subOrder.length;
+          else if (ev.key === "Home") nextIdx = 0;
+          else if (ev.key === "End") nextIdx = subOrder.length - 1;
+          if (nextIdx < 0 || nextIdx === idx) return;
+          ev.preventDefault();
+          const nextBtn = mount.querySelector(`[data-recon-subtab="${subOrder[nextIdx]}"]`);
+          if (nextBtn) {
+            nextBtn.focus();
+            nextBtn.click();
+          }
+        });
+      }
       mount.querySelectorAll("[data-recon-scale]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const mode = btn.getAttribute("data-recon-scale");
@@ -6866,15 +6952,19 @@
     mount.addEventListener("pointerdown", (ev) => {
       // Only guard primary button (right-click contextmenu never fires pointerup or focus on macOS)
       if (ev.pointerType === "mouse" && ev.button !== 0) return;
-      if (ev.target && String(ev.target.tagName || "").toUpperCase() === "SELECT") {
+      const isSelectTarget = Boolean(ev.target && String(ev.target.tagName || "").toUpperCase() === "SELECT");
+      if (isSelectTarget) {
+        // Native macOS <select> popups swallow pointerup; track via selectInteracting instead of pointerDownInMount
         selectInteracting = true;
+      } else {
+        if (selectInteracting) clearSelectInteracting(true);
+        pointerDownInMount = true;
       }
-      pointerDownInMount = true;
       if (!windowFocused && typeof document.hasFocus === "function" && document.hasFocus()) {
         windowFocused = true;
       }
       if (bgPaused) {
-        pendingPointerResume = true;
+        pendingPointerResume = !isSelectTarget;
         syncBackgroundPollState({ fromResume: true, deferSilentRefresh: true });
       } else if (!windowFocused) {
         extendVisibleGrace();
@@ -6884,15 +6974,15 @@
       if (!ev.target || String(ev.target.tagName || "").toUpperCase() !== "SELECT") return;
       if (ev.key === " " || ev.key === "Enter" || ev.key === "ArrowDown" || ev.key === "ArrowUp") {
         selectInteracting = true;
+        armSelectInteractFallback(2500);
       } else if (ev.key === "Escape") {
-        selectInteracting = false;
-        setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
+        clearSelectInteracting(true);
       }
     }, true);
     mount.addEventListener("change", (ev) => {
       if (ev.target && String(ev.target.tagName || "").toUpperCase() === "SELECT") {
-        selectInteracting = false;
-        setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
+        pointerDownInMount = false;
+        clearSelectInteracting(true);
       }
     }, true);
     const bumpPassiveActivity = () => {
@@ -6907,9 +6997,16 @@
       }
     };
     mount.addEventListener("wheel", bumpPassiveActivity, { passive: true });
-    mount.addEventListener("pointermove", bumpPassiveActivity, { passive: true });
+    mount.addEventListener("pointermove", () => {
+      // Native macOS <select> popups grab pointer while open; first pointermove in page proves dismissal
+      if (selectInteracting) clearSelectInteracting(true);
+      bumpPassiveActivity();
+    }, { passive: true });
     // Dismiss pinned touch chart tooltip when tapping anywhere outside the overlay canvas, then flush deferred silent render
     window.addEventListener("pointerdown", (ev) => {
+      if (selectInteracting && String(ev.target?.tagName || "").toUpperCase() !== "SELECT") {
+        clearSelectInteracting(true);
+      }
       if (tooltipEl && tooltipEl.style.display === "block" && ev.target?.id !== "c-over" && ev.target?.id !== "recon-over") {
         if (hideTooltip()) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
       }
@@ -6925,7 +7022,10 @@
           hadPointerResume &&
           !state.loading &&
           !silentInFlight &&
+          !state.reconcileLoading &&
+          !reconcileSilentInFlight &&
           !settingsInFlight &&
+          !state.rangeOpen &&
           !isEditableFocused() &&
           !searchTimer &&
           state.activeTab !== "settings" &&
@@ -6949,7 +7049,8 @@
     window.addEventListener("contextmenu", onPointerRelease, true);
     window.addEventListener("dragstart", onPointerRelease, true);
     window.addEventListener("blur", () => {
-      selectInteracting = false;
+      reconBrushDragging = false;
+      clearSelectInteracting(false);
       onPointerRelease();
       windowFocused = false;
       bgGraceUntil = !document.hidden && mountVisible ? Date.now() + BG_POLL_PAUSE_MS : 0;
@@ -6980,7 +7081,7 @@
     });
     mount.addEventListener("focusout", (ev) => {
       if (ev.target && String(ev.target.tagName || "").toUpperCase() === "SELECT") {
-        selectInteracting = false;
+        clearSelectInteracting(false);
       }
       setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
     });
@@ -6996,6 +7097,10 @@
       else if (typeof mql.addListener === "function") mql.addListener(onThemeChange);
     }
     document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        reconBrushDragging = false;
+        clearSelectInteracting(false);
+      }
       syncBackgroundPollState({ fromResume: !document.hidden });
     });
     if (!windowFocused || document.hidden || !mountVisible) {

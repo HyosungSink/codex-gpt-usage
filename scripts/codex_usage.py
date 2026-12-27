@@ -42,7 +42,7 @@ import tempfile
 import threading
 import time
 import zlib
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -470,6 +470,11 @@ def _should_chmod_private_dir(parent: Path, *, created_new: bool = False) -> boo
         return False
 
 
+_RE_OLD_QUOTA_CACHE = re.compile(r"^quota-timeline-v(\d+)\.json\.gz$")
+_RE_OLD_ROLLOUT_CACHE = re.compile(r"^rollout-cache-v(\d+)\.json$")
+_RE_OLD_SQLITE_CACHE = re.compile(r"^sqlite-timing-cache-v(\d+)(?:-[0-9a-f]+)?\.json$")
+
+
 def _cleanup_stale_tmp_files(directory: Path, max_age_sec: float = 300.0) -> None:
     try:
         if not directory.is_dir():
@@ -477,11 +482,44 @@ def _cleanup_stale_tmp_files(directory: Path, max_age_sec: float = 300.0) -> Non
         cutoff = time.time() - max_age_sec
         for entry in os.scandir(directory):
             if entry.is_file() and entry.name.startswith(".tmp-") and (
-                entry.name.endswith(".json") or entry.name.endswith(".json.gz")
+                entry.name.endswith(".json") or entry.name.endswith(".json.gz") or entry.name.endswith(".bin")
             ):
                 try:
                     if entry.stat().st_mtime < cutoff:
                         os.unlink(entry.path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _cleanup_obsolete_cache_files(directory: Path) -> None:
+    """Remove strictly older versioned cache files left behind by prior plugin upgrades."""
+    try:
+        if not directory.is_dir():
+            return
+        for entry in os.scandir(directory):
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            name = entry.name
+            m_q = _RE_OLD_QUOTA_CACHE.match(name)
+            if m_q and int(m_q.group(1)) < QUOTA_TIMELINE_CACHE_VERSION:
+                try:
+                    os.unlink(entry.path)
+                except OSError:
+                    pass
+                continue
+            m_r = _RE_OLD_ROLLOUT_CACHE.match(name)
+            if m_r and int(m_r.group(1)) < CACHE_VERSION:
+                try:
+                    os.unlink(entry.path)
+                except OSError:
+                    pass
+                continue
+            m_s = _RE_OLD_SQLITE_CACHE.match(name)
+            if m_s and int(m_s.group(1)) < CACHE_VERSION:
+                try:
+                    os.unlink(entry.path)
                 except OSError:
                     pass
     except OSError:
@@ -1447,12 +1485,14 @@ class SqliteTimingStore:
                     elif not use_immutable and any(tok in str(db_exc).lower() for tok in ("readonly", "unable to open")):
                         # Cross-user read-only directory where -shm cannot be mmap-written: safe immutable snapshot fallback
                         use_immutable = True
-                        max_id, window_end, rows, _ = self._fetch_batch_once(
+                        max_id, window_end, rows, trust_fb = self._fetch_batch_once(
                             resolved_db,
                             use_immutable=True,
                             last_id=cur_last_id,
                             cold_cutoff_sec=cold_cutoff_sec,
                         )
+                        if not trust_fb:
+                            break
                     else:
                         raise
 
@@ -1460,6 +1500,10 @@ class SqliteTimingStore:
                 used_mode = "immutable_ro" if use_immutable else "wal_ro_short"
 
                 if max_id < cur_last_id:
+                    # In cross-user immutable fallback while live WAL sidecars exist, main DB max_id may lag
+                    # behind previously-seen WAL rows; do not discard valid cached spans.
+                    if use_immutable and _sqlite_sidecars_exist(resolved_db):
+                        break
                     self._state = self._empty_state()
                     self._state["db_id"] = db_id
                     self._state["db_dev"] = st_dev
@@ -2463,24 +2507,48 @@ def _parse_rollout_file_incremental(
             )
             return list(recs), dict(quotas), new_tail
         else:
-            # Resumed file has a trailing incomplete line without '\n': only consume up to the last complete '\n'
-            delta = fh.read(read_limit)
-            last_nl = delta.rfind(b"\n")
-            if last_nl < 0:
+            # Resumed file has a trailing incomplete line without '\n': locate the last complete '\n'
+            # via bounded backward 64KB block scan and stream [start_off, last_nl_off + 1) in O(1) RAM.
+            last_nl_off = -1
+            scan_hi = start_off + read_limit
+            while scan_hi > start_off:
+                scan_lo = max(start_off, scan_hi - 65_536)
+                fh.seek(scan_lo)
+                blk = fh.read(scan_hi - scan_lo)
+                if not blk:
+                    break
+                pos = blk.rfind(b"\n")
+                if pos >= 0:
+                    last_nl_off = scan_lo + pos
+                    break
+                scan_hi = scan_lo
+            if last_nl_off < start_off:
                 assert state_obj is not None
                 tur_r = state_obj["tur_records"]
                 tc_r = state_obj["tc_records"]
                 return (list(tur_r) if tur_r else list(tc_r)), dict(state_obj["quotas_by_id"]), prev_tail
-            complete_part = delta[: last_nl + 1]
-            consumed_end = start_off + len(complete_part)
-            if len(complete_part) >= 64:
-                tail64_buf[:] = complete_part[-64:]
-            else:
-                tail64_buf.extend(complete_part)
-                if len(tail64_buf) > 64:
-                    del tail64_buf[:-64]
-            chunks_to_parse.append(complete_part)
-            line_iter = _iter_bounded_chunks_to_lines(iter(chunks_to_parse))
+            complete_len = (last_nl_off + 1) - start_off
+            fh.seek(start_off)
+            consumed_end = start_off
+
+            def _stream_complete_chunks() -> Iterator[bytes]:
+                nonlocal consumed_end
+                rem = complete_len
+                while rem > 0:
+                    b = fh.read(min(262_144, rem))
+                    if not b:
+                        break
+                    rem -= len(b)
+                    consumed_end += len(b)
+                    if len(b) >= 64:
+                        tail64_buf[:] = b[-64:]
+                    else:
+                        tail64_buf.extend(b)
+                        if len(tail64_buf) > 64:
+                            del tail64_buf[:-64]
+                    yield b
+
+            line_iter = _iter_bounded_chunks_to_lines(_stream_complete_chunks())
             recs, quotas = _parse_rollout_bytes_iter(line_iter, path, resume_state=state_obj)
             new_tail = (st_fd.st_ino, consumed_end, bytes(tail64_buf), state_obj)
             return list(recs), dict(quotas), new_tail
@@ -2589,7 +2657,11 @@ def _parse_rollout_bytes_iter(
     tc_cand_offs: list[int] = []
     tur_cand_offs: list[int] = []
     q_cand_meta: dict[str, tuple[int, int, int, int]] = {}
-    speculative_q_lids: set[str] = set()
+    speculative_q_lids: set[str] = (
+        resume_state.get("speculative_q_lids")
+        if (is_resumed and isinstance(resume_state.get("speculative_q_lids"), set))
+        else set()
+    )
 
     if is_resumed:
         tur_records: list[dict[str, Any]] = resume_state["tur_records"]
@@ -3305,6 +3377,7 @@ def _parse_rollout_bytes_iter(
         resume_state["is_forked"] = is_forked
         resume_state["tc_first_abort_candidate_ts"] = tc_first_abort_candidate_ts
         resume_state["fork_guard"] = fork_guard
+        resume_state["speculative_q_lids"] = speculative_q_lids
     return (tur_records if tur_records else tc_records), quotas_by_id
 
 
@@ -3407,6 +3480,7 @@ def enrich_record(
 
             f_ms = _safe_finite_int(sq_span.get("first_item_ms"))
             sq_exec_ms = _safe_finite_int(sq_span.get("exec_ms"))
+            sq_resp_done_ms = _safe_finite_int(sq_span.get("done_ms"))
             fm_ms_raw = _safe_finite_int(sq_span.get("first_msg_ms"))
             rl_done_ms = _safe_finite_int(raw.get("rollout_last_item_done_ms"))
             done_cands = [
@@ -3414,7 +3488,7 @@ def enrich_record(
                 for iv in (
                     sq_exec_ms,
                     _safe_finite_int(sq_span.get("last_item_done_ms")),
-                    _safe_finite_int(sq_span.get("done_ms")),
+                    sq_resp_done_ms,
                     rl_done_ms,
                 )
                 if iv is not None and s_ms <= iv <= ts_ms + 2000
@@ -3423,21 +3497,30 @@ def enrich_record(
             # If non-exec tool call only recorded item-added timestamp (sq_done == f_ms < ts_ms), use ts_ms!
             if f_ms is not None and sq_done <= f_ms and ts_ms > f_ms:
                 sq_done = ts_ms
-            # If no explicit completion (exec_ms / resp_id / non-stale rollout item completion) was recorded,
-            # sq_done only reflects an earlier Reasoning completion or OutputItemAdded start (e.g. AgentMessage
-            # with completed_at_ms=null); when substantial non-reasoning output finished much later at ts_ms,
-            # trust ts_ms instead of truncating decode_ms.
+            # If no explicit completion (in-range exec_ms / resp_id done_ms / non-stale rollout item completion)
+            # was recorded, sq_done only reflects an earlier Reasoning completion or OutputItemAdded start;
+            # when substantial non-reasoning output finished much later at ts_ms, trust ts_ms instead of truncating.
             sq_fi_type = _clean_str(sq_span.get("first_item_type") or "", 32)
             sq_reas_ms = max(0, _safe_int(sq_span.get("reasoning_ms"), 0))
             rl_reas_ms = max(0, _safe_int(raw.get("rollout_reasoning_ms"), 0))
+            eff_reas_ms = max(sq_reas_ms, rl_reas_ms)
             is_stale_reas_done = (
                 f_ms is not None
                 and sq_fi_type == "reasoning"
-                and sq_done <= f_ms + max(sq_reas_ms, rl_reas_ms) + 50
+                and (
+                    sq_done <= f_ms + eff_reas_ms + 50
+                    or (fm_ms_raw is not None and sq_done < fm_ms_raw)
+                )
+            )
+            sq_exec_valid = sq_exec_ms is not None and s_ms <= sq_exec_ms <= ts_ms + 2000
+            sq_resp_done_valid = (
+                bool(sq_span.get("resp_id"))
+                and sq_resp_done_ms is not None
+                and s_ms <= sq_resp_done_ms <= ts_ms + 2000
             )
             has_explicit_done = (
-                sq_exec_ms is not None
-                or bool(sq_span.get("resp_id"))
+                sq_exec_valid
+                or sq_resp_done_valid
                 or (
                     (has_tc or has_msg)
                     and not is_stale_reas_done
@@ -3461,7 +3544,7 @@ def enrich_record(
                 first_item_type = sq_fi_type
                 if fm_ms_raw is not None and s_ms <= fm_ms_raw <= done_ms + 500:
                     first_msg_ms = fm_ms_raw
-                thinking_ms = sq_reas_ms
+                thinking_ms = eff_reas_ms
                 timing_source = "sqlite_log"
 
     # Candidate 2: Rollout plaintext fallback (only used when SQLite exact span unavailable)
@@ -3484,10 +3567,15 @@ def enrich_record(
                 first_msg_ms = rm_ms
             if d_cand is not None and prev_b <= d_cand <= ts_ms:
                 done_ms = d_cand
+            if first_item_ms is not None and done_ms <= first_item_ms and ts_ms > first_item_ms:
+                done_ms = ts_ms
             is_stale_reas_done = (
                 first_item_ms is not None
                 and first_item_type == "reasoning"
-                and done_ms <= first_item_ms + thinking_ms + 50
+                and (
+                    done_ms <= first_item_ms + thinking_ms + 50
+                    or (first_msg_ms is not None and done_ms < first_msg_ms)
+                )
             )
             if (
                 ((not has_tc and not has_msg) or is_stale_reas_done)
@@ -4312,10 +4400,15 @@ class HistColumnStore:
                         first_msg_ms = rm_ms
                     if d_cand is not None and prev_b <= d_cand <= ts_ms:
                         done_ms = d_cand
+                    if first_item_ms is not None and done_ms <= first_item_ms and ts_ms > first_item_ms:
+                        done_ms = ts_ms
                     is_stale_reas_done = (
                         first_item_ms is not None
                         and first_item_type == "reasoning"
-                        and done_ms <= first_item_ms + thinking_ms + 50
+                        and (
+                            done_ms <= first_item_ms + thinking_ms + 50
+                            or (first_msg_ms is not None and done_ms < first_msg_ms)
+                        )
                     )
                     if (
                         ((not has_tc and not has_msg) or is_stale_reas_done)
@@ -5895,10 +5988,15 @@ def _enrich_packed_hist_rows(
                     first_msg_ms = rm_ms
                 if d_cand is not None and prev_b <= d_cand <= ts_ms:
                     done_ms = d_cand
+                if first_item_ms is not None and done_ms <= first_item_ms and ts_ms > first_item_ms:
+                    done_ms = ts_ms
                 is_stale_reas_done = (
                     first_item_ms is not None
                     and first_item_type == "reasoning"
-                    and done_ms <= first_item_ms + thinking_ms + 50
+                    and (
+                        done_ms <= first_item_ms + thinking_ms + 50
+                        or (first_msg_ms is not None and done_ms < first_msg_ms)
+                    )
                 )
                 if (
                     ((not has_tc and not has_msg) or is_stale_reas_done)
@@ -6140,10 +6238,15 @@ def _enrich_packed_hist_row(
                 first_msg_ms = rm_ms
             if d_cand is not None and prev_b <= d_cand <= ts_ms:
                 done_ms = d_cand
+            if first_item_ms is not None and done_ms <= first_item_ms and ts_ms > first_item_ms:
+                done_ms = ts_ms
             is_stale_reas_done = (
                 first_item_ms is not None
                 and first_item_type == "reasoning"
-                and done_ms <= first_item_ms + thinking_ms + 50
+                and (
+                    done_ms <= first_item_ms + thinking_ms + 50
+                    or (first_msg_ms is not None and done_ms < first_msg_ms)
+                )
             )
             if (
                 ((not has_tc and not has_msg) or is_stale_reas_done)
@@ -6486,6 +6589,15 @@ class ZstRolloutCache:
                 continue
             if 4 <= shard_rev < 6 and not rows:
                 continue
+            if shard_rev < 6 and rows and any(
+                r[15] == "compacted"
+                and (r[21] & 7) == 0
+                and r[16] is None
+                and r[14] is not None
+                and 0 <= (r[2] - r[14]) <= 2_000
+                for r in rows
+            ):
+                continue
             quotas = ent.get("quotas")
             if not isinstance(quotas, dict):
                 quotas = {}
@@ -6703,6 +6815,17 @@ class ZstRolloutCache:
                                         for r in rows
                                     )
                                 )
+                                or (
+                                    shard_rev < 6
+                                    and any(
+                                        r[15] == "compacted"
+                                        and (r[21] & 7) == 0
+                                        and r[16] is None
+                                        and r[14] is not None
+                                        and 0 <= (r[2] - r[14]) <= 2_000
+                                        for r in rows
+                                    )
+                                )
                             ):
                                 rows = None
                             from_disk = True
@@ -6728,6 +6851,16 @@ class ZstRolloutCache:
                             cm = self._read_manifest_disk()
                             if cm.pop(sp_bad.name, None) is not None:
                                 self._write_manifest_disk(cm)
+                    # Evict ALL disk-backed (rows is None) sibling entries from this deleted corrupt month shard
+                    with self._lock:
+                        corrupt_evicted = False
+                        for ek in list(self._entries.keys()):
+                            e_obj = self._entries.get(ek)
+                            if e_obj is not None and e_obj.get("rows") is None and str(e_obj.get("month") or "") == month:
+                                self._entries.pop(ek, None)
+                                corrupt_evicted = True
+                        if corrupt_evicted:
+                            self._zst_gen += 1
                 if ghost_evict:
                     evicted_any = False
                     with self._lock:
@@ -8004,6 +8137,8 @@ class QuotaTimelineCache:
     def __init__(self, *, allow_background: bool = False) -> None:
         self._allow_background = allow_background
         self._lock = threading.Lock()
+        self._init_lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._loaded_disk = False
         self._home_sig = ""
         # rel_key -> {"sig": str, "sid": str, "min_ts": int, "max_ts": int, "ev": list[list[Any]]}
@@ -8017,7 +8152,7 @@ class QuotaTimelineCache:
         self._wake_event = threading.Event()
         self._bg_thread: threading.Thread | None = None
         self._bg_running = False
-        self._bg_queue: list[tuple[str, Path, str, str, bool]] = []
+        self._bg_queue: deque[tuple[str, Path, str, str, bool]] = deque()
         self._bg_total = 0
 
     @property
@@ -8032,7 +8167,8 @@ class QuotaTimelineCache:
 
     def stop(self) -> None:
         self.request_stop()
-        t = self._bg_thread
+        with self._lock:
+            t = self._bg_thread
         if t is not None and t.is_alive():
             t.join(timeout=1.2)
         with self._lock:
@@ -8061,65 +8197,84 @@ class QuotaTimelineCache:
                 self._gen += 1
             self._home_sig = hsig
 
-    def _load_disk_locked(self) -> None:
-        if self._loaded_disk:
-            return
-        self._loaded_disk = True
-        cp = self._cache_path
-        if not cp.is_file():
-            return
-        try:
-            raw = json.loads(_read_bounded_gzip(cp, max_bytes=QUOTA_TIMELINE_MAX_DECOMPRESSED_BYTES).decode("utf-8"))
-        except (OSError, ValueError, zlib.error, EOFError):
-            return
-        if (
-            not isinstance(raw, dict)
-            or _safe_int(raw.get("version"), 0) != QUOTA_TIMELINE_CACHE_VERSION
-            or not isinstance(raw.get("files"), dict)
-        ):
-            return
-        for k, ent in raw["files"].items():
-            if not isinstance(k, str) or not isinstance(ent, dict):
-                continue
-            sig = ent.get("sig")
-            if not isinstance(sig, str):
-                continue
-            ev = _validate_quota_cache_events(ent.get("ev"))
-            if ev is None:
-                continue
-            sid = _clean_str(ent.get("sid") or _key_source_id(k), 32) or "primary"
-            min_ts = _safe_int(ent.get("min_ts"), ev[0][0] if ev else 0)
-            max_ts = _safe_int(ent.get("max_ts"), ev[-1][0] if ev else 0)
-            self._entries[k] = {"sig": sig, "sid": sid, "min_ts": min_ts, "max_ts": max_ts, "ev": ev}
-        fmap = raw.get("failed")
-        if isinstance(fmap, dict):
-            for fk, fsig in fmap.items():
-                if isinstance(fk, str) and isinstance(fsig, str):
-                    self._failed_sigs[fk] = fsig
+    def _ensure_loaded_disk(self) -> None:
+        with self._lock:
+            if self._loaded_disk:
+                return
+        with self._init_lock:
+            with self._lock:
+                if self._loaded_disk:
+                    return
+                expected_hsig = self._home_sig
+            cp = self._cache_path
+            _cleanup_stale_tmp_files(cp.parent)
+            _cleanup_obsolete_cache_files(cp.parent)
+            loaded_entries: dict[str, dict[str, Any]] = {}
+            loaded_failed: dict[str, str] = {}
+            if cp.is_file():
+                try:
+                    raw = json.loads(_read_bounded_gzip(cp, max_bytes=QUOTA_TIMELINE_MAX_DECOMPRESSED_BYTES).decode("utf-8"))
+                except (OSError, ValueError, zlib.error, EOFError):
+                    raw = None
+                if (
+                    isinstance(raw, dict)
+                    and _safe_int(raw.get("version"), 0) == QUOTA_TIMELINE_CACHE_VERSION
+                    and isinstance(raw.get("files"), dict)
+                ):
+                    for k, ent in raw["files"].items():
+                        if not isinstance(k, str) or not isinstance(ent, dict):
+                            continue
+                        sig = ent.get("sig")
+                        if not isinstance(sig, str):
+                            continue
+                        ev = _validate_quota_cache_events(ent.get("ev"))
+                        if ev is None:
+                            continue
+                        sid = _clean_str(ent.get("sid") or _key_source_id(k), 32) or "primary"
+                        min_ts = _safe_int(ent.get("min_ts"), ev[0][0] if ev else 0)
+                        max_ts = _safe_int(ent.get("max_ts"), ev[-1][0] if ev else 0)
+                        loaded_entries[k] = {"sig": sig, "sid": sid, "min_ts": min_ts, "max_ts": max_ts, "ev": ev}
+                    fmap = raw.get("failed")
+                    if isinstance(fmap, dict):
+                        for fk, fsig in fmap.items():
+                            if isinstance(fk, str) and isinstance(fsig, str):
+                                loaded_failed[fk] = fsig
+            with self._lock:
+                if self._home_sig != expected_hsig or self._loaded_disk:
+                    return
+                for k, v in loaded_entries.items():
+                    if k not in self._entries:
+                        self._entries[k] = v
+                for fk, fsig in loaded_failed.items():
+                    if fk not in self._failed_sigs and fk not in self._entries:
+                        self._failed_sigs[fk] = fsig
+                self._loaded_disk = True
 
     def _save_disk(self) -> None:
-        with self._lock:
-            if not self._dirty:
-                return
-            payload = {
-                "version": QUOTA_TIMELINE_CACHE_VERSION,
-                "files": {
-                    k: {
-                        "sig": v["sig"],
-                        "sid": v["sid"],
-                        "min_ts": v["min_ts"],
-                        "max_ts": v["max_ts"],
-                        "ev": v["ev"],
-                    }
-                    for k, v in self._entries.items()
-                },
-                "failed": dict(self._failed_sigs),
-            }
-            self._dirty = False
-        try:
-            _atomic_write_json_gz(self._cache_path, payload, pre_sanitized=True)
-        except (OSError, TypeError, ValueError):
-            pass
+        with self._write_lock:
+            with self._lock:
+                if not self._dirty:
+                    return
+                payload = {
+                    "version": QUOTA_TIMELINE_CACHE_VERSION,
+                    "files": {
+                        k: {
+                            "sig": v["sig"],
+                            "sid": v["sid"],
+                            "min_ts": v["min_ts"],
+                            "max_ts": v["max_ts"],
+                            "ev": v["ev"],
+                        }
+                        for k, v in self._entries.items()
+                    },
+                    "failed": dict(self._failed_sigs),
+                }
+                self._dirty = False
+            try:
+                _atomic_write_json_gz(self._cache_path, payload, pre_sanitized=True)
+            except (OSError, TypeError, ValueError):
+                with self._lock:
+                    self._dirty = True
 
     def _index_one_file(
         self,
@@ -8136,10 +8291,14 @@ class QuotaTimelineCache:
                 return False
         except PermissionError:
             with self._lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
                 self._unreadable_sigs[rel_key] = sig
             return False
         except (ValueError, RuntimeError, zlib.error, EOFError):
             with self._lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
                 self._failed_sigs[rel_key] = sig
                 self._dirty = True
             return False
@@ -8148,6 +8307,8 @@ class QuotaTimelineCache:
         min_ts = ev[0][0] if ev else 0
         max_ts = ev[-1][0] if ev else 0
         with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             self._entries[rel_key] = {"sig": sig, "sid": sid, "min_ts": min_ts, "max_ts": max_ts, "ev": ev}
             self._failed_sigs.pop(rel_key, None)
             self._unreadable_sigs.pop(rel_key, None)
@@ -8175,19 +8336,16 @@ class QuotaTimelineCache:
             while not self._stop_event.is_set():
                 with self._lock:
                     cancel_ev = self._cancel_event
-                    item = self._bg_queue.pop(0) if self._bg_queue else None
+                    item = self._bg_queue.popleft() if self._bg_queue else None
                 if item is None:
                     if self._dirty:
                         self._save_disk()
                     with self._lock:
                         if not self._bg_queue:
-                            self._bg_running = False
                             return
                     continue
                 if cancel_ev.is_set():
-                    with self._lock:
-                        self._bg_running = False
-                        return
+                    return
                 rel_key, path, sig, sid, is_zst = item
                 with self._lock:
                     cur = self._entries.get(rel_key)
@@ -8208,11 +8366,11 @@ class QuotaTimelineCache:
             if self._dirty:
                 self._save_disk()
             with self._lock:
-                self._bg_running = False
                 if self._bg_thread is threading.current_thread():
+                    self._bg_running = False
                     self._bg_thread = None
-                if self._bg_queue and not self._stop_event.is_set() and not self._cancel_event.is_set():
-                    self._ensure_bg_thread_locked()
+                    if self._bg_queue and not self._stop_event.is_set() and not self._cancel_event.is_set():
+                        self._ensure_bg_thread_locked()
 
     def collect_events(
         self,
@@ -8222,12 +8380,39 @@ class QuotaTimelineCache:
         cutoff_ms: int | None,
         end_ms_excl: int | None,
         sync_budget_sec: float = QUOTA_TIMELINE_SYNC_BUDGET_SEC,
+        prune_scope: tuple[set[str], bool] | None = None,
     ) -> tuple[list[tuple[Any, ...]], dict[str, Any], int]:
         """Collect quota transition events overlapping [cutoff_ms, end_ms_excl] without blocking on huge archives."""
         self._reset_if_home_changed(codex_home)
+        self._ensure_loaded_disk()
         with self._lock:
-            self._load_disk_locked()
             cancel_ev = self._cancel_event
+
+        if prune_scope is not None:
+            enabled_sids, include_arch = prune_scope
+            live_all = {item[0] for item in files}
+            pruned_any = False
+            with self._lock:
+                for map_obj, marks_dirty in (
+                    (self._entries, True),
+                    (self._failed_sigs, True),
+                    (self._unreadable_sigs, False),
+                ):
+                    for dead_k in list(map_obj.keys()):
+                        if dead_k in live_all:
+                            continue
+                        if not include_arch and _is_archived_key(dead_k):
+                            continue
+                        if _key_source_id(dead_k) not in enabled_sids:
+                            continue
+                        map_obj.pop(dead_k, None)
+                        if marks_dirty:
+                            self._dirty = True
+                            pruned_any = True
+                if pruned_any:
+                    self._gen += 1
+            if pruned_any:
+                self._save_disk()
 
         relevant: list[tuple[str, Path, str, str, bool, float]] = []
         for item in files:
@@ -8236,15 +8421,34 @@ class QuotaTimelineCache:
                 relevant.append(item)
 
         uncached: list[tuple[str, Path, str, str, bool, float]] = []
+        unread_recheck: list[tuple[str, Path, str, str, bool, float]] = []
         with self._lock:
             for item in relevant:
                 rel_key, _fp, sig, _sid, _is_zst, _mt = item
                 ent = self._entries.get(rel_key)
                 if ent is not None and ent.get("sig") == sig:
                     continue
-                if self._failed_sigs.get(rel_key) == sig or self._unreadable_sigs.get(rel_key) == sig:
+                if self._failed_sigs.get(rel_key) == sig:
+                    continue
+                if self._unreadable_sigs.get(rel_key) == sig:
+                    unread_recheck.append(item)
                     continue
                 uncached.append(item)
+
+        if unread_recheck:
+            recovered_keys: list[str] = []
+            for item in unread_recheck:
+                rel_key, fp, _sig, _sid, _is_zst, _mt = item
+                try:
+                    if os.access(fp, os.R_OK):
+                        recovered_keys.append(rel_key)
+                        uncached.append(item)
+                except OSError:
+                    pass
+            if recovered_keys:
+                with self._lock:
+                    for rk in recovered_keys:
+                        self._unreadable_sigs.pop(rk, None)
 
         # Index newest files first so recent windows are complete immediately
         uncached.sort(key=lambda x: x[5], reverse=True)
@@ -8263,7 +8467,7 @@ class QuotaTimelineCache:
 
         if remaining and self._allow_background:
             with self._lock:
-                self._bg_queue = remaining
+                self._bg_queue = deque(remaining)
                 self._bg_total = len(relevant)
                 self._ensure_bg_thread_locked()
 
@@ -8859,29 +9063,35 @@ def _denoise_quota_series_points(
         return pts
 
     jitter = QUOTA_RESET_JITTER_SEC
-    # Track maximum observed used_percent per resets_at cluster across the series
-    rst_clusters: list[list[Any]] = []  # [rst_s, max_used]
+    # Track maximum observed used_percent per resets_at cluster in O(N) via integer buckets
+    rst_buckets: dict[int, list[list[Any]]] = defaultdict(list)  # bucket -> [[rst_s, max_used], ...]
     for p in pts:
         r = p[2]
         if r <= 0:
             continue
         u = p[1]
+        bk = r // jitter
         matched = False
-        for cl in rst_clusters:
-            if abs(cl[0] - r) <= jitter:
-                if u > cl[1]:
-                    cl[1] = u
-                matched = True
+        for nb in (bk - 1, bk, bk + 1):
+            for cl in rst_buckets.get(nb, ()):
+                if abs(cl[0] - r) <= jitter:
+                    if u > cl[1]:
+                        cl[1] = u
+                    matched = True
+                    break
+            if matched:
                 break
         if not matched:
-            rst_clusters.append([r, u])
+            rst_buckets[bk].append([r, u])
 
     def _cluster_max_used(r: int) -> float:
         if r <= 0:
             return 100.0
-        for cl in rst_clusters:
-            if abs(cl[0] - r) <= jitter:
-                return float(cl[1])
+        bk = r // jitter
+        for nb in (bk - 1, bk, bk + 1):
+            for cl in rst_buckets.get(nb, ()):
+                if abs(cl[0] - r) <= jitter:
+                    return float(cl[1])
         return 100.0
 
     # 2. Iteratively drop transient glitches so newly adjacent runs from the same window coalesce cleanly
@@ -9109,7 +9319,7 @@ def build_codex_reconciliation(
     ERA_INTERVENE_PAD_MS = 12 * 3_600_000
 
     eligible_window_events: list[tuple[int, str, str, tuple[Any, ...]]] = []
-    known_plan_ts_by_lid: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    known_plan_ts_by_lid_src: dict[tuple[str, str], list[tuple[int, str]]] = defaultdict(list)
     credit_raw: list[tuple[int, float, str, str, str]] = []
 
     for idx_ev, ev in enumerate(quota_events):
@@ -9125,29 +9335,33 @@ def build_codex_reconciliation(
             continue
         eligible_window_events.append((ts_ms, lid, plan_eff, ev))
         if plan_eff != "unknown":
-            known_plan_ts_by_lid[lid].append((ts_ms, plan_eff))
+            known_plan_ts_by_lid_src[(lid, sid)].append((ts_ms, plan_eff))
 
-    # Build sorted known-plan timestamps per limit_id for O(log N) intervening-plan checks
-    known_ts_keys_by_lid: dict[str, list[int]] = {}
-    for lid_k, pairs in known_plan_ts_by_lid.items():
+    # Build sorted known-plan timestamps per (limit_id, source_id) so concurrent multi-account sources
+    # running different plans never shatter each other's continuous subscription eras.
+    known_ts_keys_by_lid_src: dict[tuple[str, str], list[int]] = {}
+    for ls_k, pairs in known_plan_ts_by_lid_src.items():
         pairs.sort(key=operator.itemgetter(0))
-        known_ts_keys_by_lid[lid_k] = [p[0] for p in pairs]
+        known_ts_keys_by_lid_src[ls_k] = [p[0] for p in pairs]
 
-    def _has_other_plan_between(lid_k: str, my_plan: str, t0: int, t1: int) -> bool:
-        pairs = known_plan_ts_by_lid.get(lid_k)
-        if not pairs:
-            return False
+    def _has_other_plan_between(lid_k: str, prev_sid: str, cur_sid: str, my_plan: str, t0: int, t1: int) -> bool:
         lo_t = t0 + ERA_INTERVENE_PAD_MS
         hi_t = t1 - ERA_INTERVENE_PAD_MS
         if hi_t <= lo_t:
             return False
-        keys = known_ts_keys_by_lid[lid_k]
-        idx = bisect.bisect_left(keys, lo_t)
-        n_p = len(pairs)
-        while idx < n_p and keys[idx] <= hi_t:
-            if pairs[idx][1] != my_plan:
-                return True
-            idx += 1
+        sids_to_check = (prev_sid,) if prev_sid == cur_sid else (prev_sid, cur_sid)
+        for sid_c in sids_to_check:
+            ls_k = (lid_k, sid_c)
+            pairs = known_plan_ts_by_lid_src.get(ls_k)
+            if not pairs:
+                continue
+            keys = known_ts_keys_by_lid_src[ls_k]
+            idx = bisect.bisect_left(keys, lo_t)
+            n_p = len(pairs)
+            while idx < n_p and keys[idx] <= hi_t:
+                if pairs[idx][1] != my_plan:
+                    return True
+                idx += 1
         return False
 
     events_by_lp: dict[tuple[str, str], list[tuple[int, tuple[Any, ...]]]] = defaultdict(list)
@@ -9161,15 +9375,21 @@ def build_codex_reconciliation(
         lp_evs.sort(key=operator.itemgetter(0))
         era_idx = 0
         prev_t: int | None = None
+        prev_sid = ""
         for ts_ms, ev in lp_evs:
+            cur_sid = str(ev[10] or "primary")
             if prev_t is not None:
                 dt = ts_ms - prev_t
-                if dt > ERA_MAX_GAP_MS or (dt >= ERA_INTERVENE_GAP_MS and _has_other_plan_between(lid, plan_eff, prev_t, ts_ms)):
+                if dt > ERA_MAX_GAP_MS or (
+                    dt >= ERA_INTERVENE_GAP_MS
+                    and _has_other_plan_between(lid, prev_sid, cur_sid, plan_eff, prev_t, ts_ms)
+                ):
                     era_idx += 1
             ek = (lid, plan_eff, era_idx)
             if ek not in era_start_ts:
                 era_start_ts[ek] = ts_ms
             prev_t = ts_ms
+            prev_sid = cur_sid
             _ts, _l, _p, p_used, p_win, p_rst, s_used, s_win, s_rst, cred_bal, sid = ev
             for used_v, win_m, rst_s in ((p_used, p_win, p_rst), (s_used, s_win, s_rst)):
                 if used_v is not None and 0.0 <= used_v <= 100.0 and win_m > 0:
@@ -9307,9 +9527,25 @@ def build_codex_reconciliation(
             avg_upc = round(total_cred_priced_cost / total_cred_priced_spent, 5) if (total_cred_priced_spent > 1e-4 and total_cred_priced_cost > 0) else None
             med_upc = round(_percentile(sorted(upc_samples), 0.5), 5) if upc_samples else avg_upc
             eff_upc = med_upc or avg_upc
+            eff_latest_bal = lwm_bal if lwm_bal is not None else latest_bal
             if len(c_pts) > 400:
-                step_c = max(1, len(c_pts) // 360)
-                c_pts = [p for idx, p in enumerate(c_pts) if idx == 0 or idx == len(c_pts) - 1 or p[2] != 0 or idx % step_c == 0][-400:]
+                must_idx = {0, len(c_pts) - 1}
+                for idx_c, pt_c in enumerate(c_pts):
+                    if pt_c[7]:
+                        must_idx.add(idx_c)
+                if len(must_idx) >= 400:
+                    keep_sorted = sorted(must_idx)
+                    c_pts = [c_pts[0]] + [c_pts[i] for i in keep_sorted[1:-1][-398:]] + [c_pts[-1]]
+                else:
+                    rem_slots = 400 - len(must_idx)
+                    mid_cands = [i for i in range(1, len(c_pts) - 1) if i not in must_idx]
+                    if len(mid_cands) > rem_slots and rem_slots > 0:
+                        step_f = len(mid_cands) / float(rem_slots)
+                        picked = {mid_cands[min(len(mid_cands) - 1, int(k * step_f))] for k in range(rem_slots)}
+                    else:
+                        picked = set(mid_cands)
+                    keep_all = sorted(must_idx | picked)
+                    c_pts = [c_pts[i] for i in keep_all]
             c_eps_rev = list(reversed(c_eps[-200:]))
             for ep_c in c_eps_rev:
                 if ep_c.pop("_needs_summary", False):
@@ -9324,9 +9560,9 @@ def build_codex_reconciliation(
                 "matched_cost": round(total_cred_cost, 4),
                 "avg_usd_per_credit": avg_upc,
                 "median_usd_per_credit": med_upc,
-                "latest_balance": round(latest_bal, 4),
+                "latest_balance": round(eff_latest_bal, 4),
                 "latest_ts_ms": latest_bal_ts,
-                "est_balance_usd": round(latest_bal * eff_upc, 2) if (eff_upc is not None and latest_bal >= 0) else None,
+                "est_balance_usd": round(eff_latest_bal * eff_upc, 2) if (eff_upc is not None and eff_latest_bal >= 0) else None,
                 "deduction_count": sum(1 for e in c_eps if e["kind"] == "deduct"),
                 "points": c_pts,
                 "episodes": c_eps_rev,
@@ -9881,6 +10117,7 @@ class CodexUsageStore:
     """Incremental file-cached read-only store for Codex sessions (.jsonl + .jsonl.zst) + WAL-safe logs_<N>.sqlite."""
 
     def __init__(self, *, allow_bg_zst: bool = False) -> None:
+        self._allow_bg_zst = bool(allow_bg_zst)
         self._file_cache_path = _cache_dir() / f"rollout-cache-v{CACHE_VERSION}.json"
         self._file_entries: dict[str, dict[str, Any]] = {}
         self._plain_tail_state: dict[str, tuple[int, int, bytes, dict[str, Any]]] = {}
@@ -9926,6 +10163,8 @@ class CodexUsageStore:
         self._reconcile_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._recon_hist_key: str = ""
         self._recon_hist_store: ReconHistStore | None = None
+        self._recon_hist_mem_key: tuple[Any, ...] | None = None
+        self._recon_hist_mem_store: ReconHistStore | None = None
 
     def is_bg_indexing(self) -> bool:
         return self._zst_cache.is_bg_indexing() or self._quota_cache.is_bg_indexing()
@@ -9945,6 +10184,8 @@ class CodexUsageStore:
         self._recent_zst_unpacked.clear()
         self._recon_hist_key = ""
         self._recon_hist_store = None
+        self._recon_hist_mem_key = None
+        self._recon_hist_mem_store = None
 
     def _hist_summary_path(self) -> Path:
         return self._zst_cache._shard_dir / f"hist-summary-v{CACHE_VERSION}.json"
@@ -10067,6 +10308,8 @@ class CodexUsageStore:
         self._source_slice_key = None
         self._source_slice_cache.clear()
         self._reconcile_cache.clear()
+        self._recon_hist_mem_key = None
+        self._recon_hist_mem_store = None
 
     def request_stop(self) -> None:
         self._zst_cache.request_stop()
@@ -10115,6 +10358,7 @@ class CodexUsageStore:
             return
         self._loaded_disk = True
         _cleanup_stale_tmp_files(self._file_cache_path.parent)
+        _cleanup_obsolete_cache_files(self._file_cache_path.parent)
         try:
             if self._file_cache_path.is_file():
                 raw = json.loads(self._file_cache_path.read_text(encoding="utf-8"))
@@ -10137,6 +10381,19 @@ class CodexUsageStore:
                             and not r.get("has_message")
                             and r.get("rollout_first_item_ms") is None
                             and _safe_int(r.get("output"), 0) >= 200
+                            for r in recs
+                        ):
+                            continue
+                        if 4 <= cache_rev < 6 and not recs:
+                            continue
+                        if cache_rev < 6 and recs and any(
+                            r.get("prev_boundary_kind") == "compacted"
+                            and not r.get("is_compaction")
+                            and not r.get("has_tool_call")
+                            and not r.get("has_message")
+                            and r.get("rollout_first_item_ms") is None
+                            and r.get("prev_boundary_ms") is not None
+                            and 0 <= (_safe_int(r.get("ts_ms"), 0) - _safe_int(r.get("prev_boundary_ms"), 0)) <= 2_000
                             for r in recs
                         ):
                             continue
@@ -10394,6 +10651,37 @@ class CodexUsageStore:
             cold_cutoff_sec=cold_cutoff_sec if archive_cold_plain else None,
             retain_rows_since_ms=sq_cutoff_ms,
         )
+        # In synchronous CLI mode (allow_bg_zst=False), if cold plain *.jsonl files were routed to shard
+        # cache but have not been indexed yet, index them synchronously once so CLI never drops cold plain sessions!
+        if archive_cold_plain and not self._allow_bg_zst:
+            with self._zst_cache._lock:
+                has_pending_cold = any(
+                    (
+                        (self._zst_cache._entries.get(ck) is None or self._zst_cache._entries[ck].get("sig") != csig)
+                        and self._zst_cache._failed_sigs.get(ck) != csig
+                        and self._zst_cache._unreadable_sigs.get(ck) != csig
+                    )
+                    for ck, _cp, csig, _csid in archive_cold_plain
+                )
+            if has_pending_cold:
+                self._zst_cache.index_pending_sync(
+                    codex_home,
+                    include_archived,
+                    cooperative=False,
+                    sources=enabled_sources,
+                    include_zst=False,
+                    cold_cutoff_sec=cold_cutoff_sec,
+                    cold_jsonl_override=archive_cold_plain,
+                )
+                zst_entries, zst_gen, zst_status = self._zst_cache.get_snapshot(
+                    codex_home,
+                    include_archived,
+                    enabled=include_zst,
+                    sources=enabled_sources,
+                    cold_jsonl_files=archive_cold_plain,
+                    cold_cutoff_sec=cold_cutoff_sec,
+                    retain_rows_since_ms=sq_cutoff_ms,
+                )
         if not include_zst and not archive_cold_plain and (self._hist_col is not None or self._hist_summary_data is not None):
             self._clear_hist_state()
 
@@ -11742,9 +12030,14 @@ class CodexUsageStore:
         has_hist_cands = bool(meta.get("has_hist_candidates"))
         hist_summary_hash = str(meta.get("hist_summary_hash") or "")
         hist_clean = bool(meta.get("hist_clean", True))
+        raw_memo_pre = meta.get("memo_key")
+        stable_memo_pre = raw_memo_pre[:-1] if isinstance(raw_memo_pre, tuple) else raw_memo_pre
+        recon_mem_key = (stable_memo_pre, hist_summary_hash, hist_clean)
 
         if need_hist and has_hist_cands:
-            if self._hist_col is not None and len(self._hist_col) > 0:
+            if self._recon_hist_mem_key == recon_mem_key and self._recon_hist_mem_store is not None:
+                recon_hist = self._recon_hist_mem_store
+            elif self._hist_col is not None and len(self._hist_col) > 0:
                 excluded_hist_pre: set[int] = meta.get("excluded_hist") or set()
                 if not excluded_hist_pre and hist_summary_hash:
                     recon_hist = self._try_load_recon_hist(hist_summary_hash)
@@ -11760,12 +12053,16 @@ class CodexUsageStore:
                 recon_hist = self._try_load_recon_hist(hist_summary_hash)
 
             if recon_hist is None:
-                # First-time binary cache build (or rare cross-boundary overlap): materialize once, save binary cache,
+                # First-time binary cache build (or rare cross-boundary overlap): materialize once, save binary/RAM cache,
                 # and release full HistColumnStore immediately if it wasn't loaded before this reconcile call!
                 recent_all, recent_ts_all, _latest_quota, meta = self.load(
                     settings, need_hist=True, sq_cutoff_ms=sq_cutoff_ms
                 )
                 hist_summary_hash = str(meta.get("hist_summary_hash") or "")
+                hist_clean = bool(meta.get("hist_clean", True))
+                raw_memo_post = meta.get("memo_key")
+                stable_memo_post = raw_memo_post[:-1] if isinstance(raw_memo_post, tuple) else raw_memo_post
+                recon_mem_key = (stable_memo_post, hist_summary_hash, hist_clean)
                 excluded_hist_full: set[int] = meta.get("excluded_hist") or set()
                 if self._hist_col is not None and len(self._hist_col) > 0:
                     if not excluded_hist_full and hist_summary_hash:
@@ -11788,10 +12085,14 @@ class CodexUsageStore:
                         self._enriched_cache = None
                         gc.collect()
                         _release_freed_os_memory()
+            if recon_hist is not None:
+                self._recon_hist_mem_key = recon_mem_key
+                self._recon_hist_mem_store = recon_hist
 
         codex_home = _codex_home()
         all_sources = _configured_codex_sources(settings)
         enabled_sources = [s for s in all_sources if s["enabled"]]
+        enabled_src_ids = {s["id"] for s in enabled_sources}
         include_zst = bool(settings.get("include_zst", True))
         include_archived = bool(settings.get("include_archived", False))
         sources_meta: list[dict[str, Any]] = meta.get("sources_meta") or []
@@ -11831,14 +12132,18 @@ class CodexUsageStore:
             cutoff_ms=cutoff_ms,
             end_ms_excl=end_ms_excl,
             sync_budget_sec=QUOTA_TIMELINE_SYNC_BUDGET_SEC,
+            prune_scope=(enabled_src_ids, include_archived),
         )
 
         data_memo = meta.get("memo_key")
+        stable_data_memo = data_memo[:-1] if isinstance(data_memo, tuple) else data_memo
+        rolling_bucket = (cutoff_ms // 30_000) if (eff_period == "1h" and cutoff_ms is not None) else 0
         recon_cache_key = (
             eff_period,
             start_date,
             end_date,
-            data_memo,
+            rolling_bucket,
+            stable_data_memo,
             hist_summary_hash if recon_hist is not None else "",
             q_gen,
             bool(q_status.get("indexing")),
@@ -13324,6 +13629,10 @@ def main() -> None:
         return
 
     store = CodexUsageStore(allow_bg_zst=False)
+    if args.index_zst:
+        cfg = load_ui_settings()
+        budget = args.index_zst_budget if args.index_zst_budget > 0 else None
+        store.index_zst_now(include_archived=bool(cfg.get("include_archived", False)), budget_sec=budget)
     if args.reconcile:
         recon = store.query_reconcile(
             period=args.period,
@@ -13347,10 +13656,6 @@ def main() -> None:
             upc = f"${cl['avg_usd_per_credit']:.4f}/credit" if cl.get("avg_usd_per_credit") is not None else "—"
             print(f"  Credits: -{cl['total_credits_spent']:.2f} credits | ${cl['matched_cost']:.2f} | {upc}")
         return
-    if args.index_zst:
-        cfg = load_ui_settings()
-        budget = args.index_zst_budget if args.index_zst_budget > 0 else None
-        store.index_zst_now(include_archived=bool(cfg.get("include_archived", False)), budget_sec=budget)
     report = store.query_report(
         period=args.period,
         start=args.start,

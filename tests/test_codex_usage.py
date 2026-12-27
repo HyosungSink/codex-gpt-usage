@@ -5299,6 +5299,272 @@ console.log("CODEX_V160_RECON_ALL_OK");
             self.assertNotIn(".mode-badge", css_src)
             self.assertNotIn(".mode-badge", app_src)
 
+    def test_v181_audit_regressions(self) -> None:
+        """Verify all v1.8.1 P1/P2/P3 fixes: top-level sanitizeErrorPaths live 500, QuotaTimelineCache thread/write/prune safety, done_ms recovery parity, reconcile 1h/multi-account/credits, CLI cold jsonl, and UI fixes."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            old_env, codex_home = self._env_sandbox(tmp)
+            try:
+                cache_dir = tmp / "cache"
+                config_dir = tmp / "config"
+                (codex_home / "sessions").mkdir(parents=True, exist_ok=True)
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                config_dir.mkdir(parents=True, exist_ok=True)
+                os.environ["CODEX_USAGE_CACHE_DIR"] = str(cache_dir)
+                os.environ["CODEX_USAGE_CONFIG_DIR"] = str(config_dir)
+
+                # 1) Live Node test: trigger a real 500 in /api/settings (config path blocked by a regular file)
+                # Proves sanitizeErrorPaths is top-level (no ReferenceError crash) and scrubs host paths!
+                bad_cfg_file = tmp / "not_a_dir_cfg"
+                bad_cfg_file.write_text("blocker", encoding="utf-8")
+                node_probe = """
+                import { startServer } from "./service.mjs";
+                const srv = await startServer({ port: 0 });
+                try {
+                  const origin = new URL(srv.url).origin;
+                  const res = await fetch(srv.url + "api/settings", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", "X-Page-Token": srv.pageToken, "Origin": origin },
+                    body: JSON.stringify({ auto_refresh_sec: 15 }),
+                  });
+                  const body = await res.json();
+                  console.log(JSON.stringify({ status: res.status, error: body.error || "" }));
+                } finally {
+                  await srv.stop();
+                }
+                """
+                env_node = dict(os.environ)
+                env_node["HOME"] = str(bad_cfg_file)
+                env_node.pop("CODEX_USAGE_SETTINGS_PATH", None)
+                proc = subprocess.run(
+                    ["node", "--input-type=module", "-e", node_probe],
+                    cwd=str(ROOT),
+                    env=env_node,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, f"service.mjs crashed: stderr={proc.stderr}")
+                res_obj = json.loads(proc.stdout.strip().splitlines()[-1])
+                self.assertEqual(res_obj["status"], 500)
+                self.assertNotIn("ReferenceError", res_obj["error"])
+                self.assertNotIn(str(tmp), res_obj["error"])
+
+                # 2) Obsolete cache cleanup + .tmp-recon-hist-*.bin stale tmp cleanup
+                old_q = cache_dir / "quota-timeline-v1.json.gz"
+                old_r = cache_dir / "rollout-cache-v2.json"
+                old_s = cache_dir / "sqlite-timing-cache-v1.json"
+                cur_q = cache_dir / f"quota-timeline-v{module.QUOTA_TIMELINE_CACHE_VERSION}.json.gz"
+                stale_bin = cache_dir / ".tmp-recon-hist-deadbeef.bin"
+                for fp in (old_q, old_r, old_s, cur_q, stale_bin):
+                    fp.write_bytes(b"dummy")
+                old_t = time.time() - 600
+                os.utime(stale_bin, (old_t, old_t))
+                module._cleanup_stale_tmp_files(cache_dir)
+                module._cleanup_obsolete_cache_files(cache_dir)
+                self.assertFalse(old_q.exists())
+                self.assertFalse(old_r.exists())
+                self.assertFalse(old_s.exists())
+                self.assertFalse(stale_bin.exists())
+                self.assertTrue(cur_q.exists())
+                cur_q.unlink()
+
+                # 3) QuotaTimelineCache: _save_disk restores _dirty on write failure, _index_one_file honors cancel_event,
+                # and collect_events prunes deleted files while preserving disabled sources
+                qc = module.QuotaTimelineCache(allow_background=False)
+                f1 = codex_home / "sessions" / "rollout-2026-10-01T10-00-00-q1.jsonl"
+                base_ms = int(datetime(2026, 10, 1, 10, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+                f1.write_text(
+                    json.dumps({
+                        "timestamp": _iso_ms(base_ms),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 20.0, "window_minutes": 300, "resets_at": base_ms // 1000 + 18000}},
+                        },
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                st1 = f1.stat()
+                sig1 = f"{st1.st_size}:{st1.st_mtime_ns}"
+                # Cancelled index must NOT write into _entries
+                cancel_ev = module.threading.Event()
+                cancel_ev.set()
+                self.assertFalse(qc._index_one_file("sessions/rollout-2026-10-01T10-00-00-q1.jsonl", f1, sig1, "primary", False, cancel_event=cancel_ev))
+                self.assertEqual(len(qc._entries), 0)
+                # Real index + simulated disk failure restores _dirty = True
+                evs, _, _ = qc.collect_events(codex_home, [("sessions/rollout-2026-10-01T10-00-00-q1.jsonl", f1, sig1, "primary", False, st1.st_mtime)], cutoff_ms=None, end_ms_excl=None)
+                self.assertEqual(len(evs), 1)
+                qc._dirty = True
+                orig_write = module._atomic_write_json_gz
+                def _boom(*_a, **_kw):
+                    raise OSError("disk full")
+                module._atomic_write_json_gz = _boom
+                try:
+                    qc._save_disk()
+                finally:
+                    module._atomic_write_json_gz = orig_write
+                self.assertTrue(qc._dirty, "_dirty must be restored to True when _atomic_write_json_gz fails")
+                # Pruning deleted rollout removes it from _entries
+                qc.collect_events(codex_home, [], cutoff_ms=None, end_ms_excl=None, prune_scope=({"primary"}, False))
+                self.assertEqual(len(qc._entries), 0)
+                qc.stop()
+
+                # 4) done_ms recovery parity: SQLite out-of-range sq_exec_ms, thinking_ms = max(sq, rl),
+                # and rollout done_ms == first_item_ms + multi-reasoning done_ms < first_msg_ms across all 4 paths
+                tz_sig = module._current_tz_sig()
+                t0 = base_ms
+                raw_mr = module._make_raw_record(
+                    thread_id="t-mr", step=1, ts_ms=t0 + 15_000, response_id="resp_mr_1",
+                    model="gpt-6.3-astra", effort="high", service_tier="default", originator="Codex",
+                    inp=5000, cr=4000, cw=0, out_t=800, reas_t=100,
+                    prev_boundary_ms=t0, prev_boundary_kind="user",
+                    first_item_ms=t0 + 2000, first_item_type="reasoning",
+                    first_msg_ms=t0 + 6000, reasoning_ms=1500,
+                    last_item_done_ms=t0 + 4500,  # > f_ms + reasoning_ms + 50 (3550), yet < first_msg_ms (6000)!
+                    has_tool_call=False, has_message=True, item_ids=[],
+                )
+                ref_mr = module.enrich_record(raw_mr, None, tz_sig=tz_sig)
+                self.assertEqual(ref_mr["decode_ms"], 13_000)
+                pk_mr = module._validate_packed_rows(module._pack_raw_records([raw_mr]))
+                assert pk_mr is not None
+                self.assertEqual(module._enrich_packed_hist_row(pk_mr[0], tz_sig=tz_sig), ref_mr)
+                self.assertEqual(module._enrich_packed_hist_rows(pk_mr, tz_sig=tz_sig, lazy_display=False)[0], ref_mr)
+                hc_mr = module.HistColumnStore()
+                sr_m: set[str] = set()
+                sf_m: dict[int, int | list[int]] = {}
+                hc_mr.append_packed_rows(pk_mr, tz_sig, "primary", sr_m, sf_m, tier_cache={}, eff_cache={}, price_cache={})
+                hc_mr.finalize(sr_m, sf_m)
+                self.assertEqual(hc_mr.materialize_row(0, tz_sig), ref_mr)
+
+                # Rollout tool call with done_ms == first_item_ms must recover ts_ms across all 4 paths
+                raw_eq = module._make_raw_record(
+                    thread_id="t-eq", step=1, ts_ms=t0 + 8000, response_id="resp_eq_1",
+                    model="gpt-6.3-astra", effort="", service_tier="default", originator="Codex",
+                    inp=5000, cr=4000, cw=0, out_t=300, reas_t=0,
+                    prev_boundary_ms=t0, prev_boundary_kind="user",
+                    first_item_ms=t0 + 2000, first_item_type="tool_call",
+                    first_msg_ms=None, reasoning_ms=0, last_item_done_ms=t0 + 2000,
+                    has_tool_call=True, has_message=False, item_ids=[],
+                )
+                ref_eq = module.enrich_record(raw_eq, None, tz_sig=tz_sig)
+                self.assertEqual(ref_eq["decode_ms"], 6000)
+                pk_eq = module._validate_packed_rows(module._pack_raw_records([raw_eq]))
+                assert pk_eq is not None
+                self.assertEqual(module._enrich_packed_hist_row(pk_eq[0], tz_sig=tz_sig)["decode_ms"], 6000)
+                self.assertEqual(module._enrich_packed_hist_rows(pk_eq, tz_sig=tz_sig, lazy_display=False)[0]["decode_ms"], 6000)
+
+                # SQLite Candidate 1: out-of-range sq_exec_ms must NOT block recovery, and thinking_ms takes max(sq, rl)
+                sq_oor = {
+                    "send_ms": t0,
+                    "first_item_ms": t0 + 2000,
+                    "first_item_type": "reasoning",
+                    "first_msg_ms": t0 + 6000,
+                    "reasoning_ms": 0,  # single-line SQLite reasoning
+                    "last_item_done_ms": t0 + 4500,
+                    "exec_ms": t0 + 99_000,  # out of range (> ts_ms + 2000)
+                    "done_ms": None,
+                    "resp_id": "",
+                }
+                sq_mr = module.enrich_record(raw_mr, sq_oor, tz_sig=tz_sig)
+                self.assertEqual(sq_mr["timing_source"], "sqlite_log")
+                self.assertEqual(sq_mr["decode_ms"], 13_000)
+                self.assertEqual(sq_mr["thinking_ms"], 1500)
+
+                # 5) Multi-account concurrent sources must NOT shatter each other's continuous subscription eras
+                # + credits_ledger latest_balance matches lwm_bal & >400 downsampling preserves c_pts[0] and top-ups
+                day_ms = 86_400_000
+                q_multi = [
+                    (t0, "codex", "prolite", 10.0, 300, t0 // 1000 + 18000, 10.0, 10080, t0 // 1000 + 604800, None, "primary"),
+                    (t0 + 2 * day_ms, "codex", "plus", 15.0, 300, (t0 + 2 * day_ms) // 1000 + 18000, 15.0, 10080, (t0 + 2 * day_ms) // 1000 + 604800, None, "src_other"),
+                    (t0 + 4 * day_ms, "codex", "prolite", 30.0, 300, t0 // 1000 + 18000, 30.0, 10080, t0 // 1000 + 604800, None, "primary"),
+                ]
+                rec_multi = module.build_codex_reconciliation(
+                    quota_events=q_multi, records_compact=[], source_labels={"primary": "local", "src_other": "other"},
+                    cutoff_ms=None, end_ms_excl=None, now_ms=t0 + 5 * day_ms,
+                )
+                prolite_weekly = [s for s in rec_multi["series"] if s["plan_type"] == "prolite" and s["window"] == "weekly"]
+                self.assertEqual(len(prolite_weekly), 1, "concurrent other-source plan must not split primary's continuous era")
+
+                # Credits >400 points + jitter bounce at end
+                q_cred = []
+                bal = 500.0
+                for ci in range(460):
+                    ts_c = t0 + ci * 10_000
+                    if ci == 200:
+                        bal += 100.0  # top-up
+                    elif ci > 0:
+                        bal -= 0.5
+                    q_cred.append((ts_c, "codex", "pro", 100.0, 300, 0, 100.0, 10080, 0, round(bal, 4), "primary"))
+                # Add tiny out-of-order bounce (+0.3 < 1.0) at very end: lwm_bal stays at `bal`, NOT `bal + 0.3`
+                q_cred.append((t0 + 460 * 10_000, "codex", "pro", 100.0, 300, 0, 100.0, 10080, 0, round(bal + 0.3, 4), "primary"))
+                rec_cred = module.build_codex_reconciliation(
+                    quota_events=q_cred, records_compact=[], source_labels={"primary": "local"},
+                    cutoff_ms=None, end_ms_excl=None, now_ms=t0 + 500 * 10_000,
+                )
+                cl = rec_cred["credits_ledger"]
+                assert cl is not None
+                self.assertLessEqual(len(cl["points"]), 400)
+                self.assertEqual(cl["points"][0][0], t0, "baseline c_pts[0] must survive >400 downsampling")
+                self.assertTrue(any(p[7] for p in cl["points"]), "top-up point must survive >400 downsampling")
+                self.assertAlmostEqual(cl["latest_balance"], round(bal, 4), places=4)
+                self.assertAlmostEqual(cl["latest_balance"], cl["points"][-1][1], places=4)
+
+                # 6) Incremental parser bounded partial-tail stream (>64KB delta without trailing \n)
+                inc_f = codex_home / "sessions" / "rollout-2026-10-02T10-00-00-inc.jsonl"
+                l1 = json.dumps({"timestamp": _iso_ms(t0), "type": "session_meta", "payload": {"id": "inc-s1"}}) + "\n"
+                inc_f.write_text(l1, encoding="utf-8")
+                _, _, tail1 = module._parse_rollout_file_incremental(inc_f, None)
+                self.assertIsNotNone(tail1)
+                pad_msg = json.dumps({"timestamp": _iso_ms(t0 + 1000), "type": "response_item", "payload": {"type": "message", "role": "assistant", "pad": "x" * 70_000}}) + "\n"
+                rec_line = json.dumps({
+                    "timestamp": _iso_ms(t0 + 2000), "type": "token_usage_record",
+                    "payload": {"thread_id": "inc-s1", "model": "gpt-6.3-astra", "response_id": "resp_inc_1", "usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 50}},
+                }) + "\n"
+                partial_tail = '{"timestamp":"2026-10-02T10:00:05.000Z","type":"event_msg"'  # no newline yet!
+                with inc_f.open("a", encoding="utf-8") as fh_a:
+                    fh_a.write(pad_msg + rec_line + partial_tail)
+                recs_inc, _, tail2 = module._parse_rollout_file_incremental(inc_f, tail1)
+                self.assertEqual(len(recs_inc), 1)
+                self.assertEqual(recs_inc[0]["response_id"], "resp_inc_1")
+                self.assertIsNotNone(tail2)
+                self.assertLess(tail2[1], inc_f.stat().st_size)
+
+                # 7) CLI allow_bg_zst=False with >32 cold plain .jsonl files auto-indexes without dropping data
+                cold_dir = codex_home / "sessions" / "2026" / "07" / "10"
+                cold_dir.mkdir(parents=True)
+                old_sec = int(time.time()) - 40 * 86400
+                for ci in range(34):
+                    cf = cold_dir / f"rollout-2026-07-10T10-00-{ci:02d}-cold-{ci}.jsonl"
+                    cf.write_text(
+                        json.dumps({
+                            "timestamp": _iso_ms(old_sec * 1000 + ci * 1000),
+                            "type": "token_usage_record",
+                            "payload": {"thread_id": f"c-{ci}", "model": "gpt-6.2-sol", "response_id": f"resp_cold_{ci}", "usage": {"input_tokens": 2000, "cached_input_tokens": 0, "output_tokens": 40}},
+                        }) + "\n",
+                        encoding="utf-8",
+                    )
+                    os.utime(cf, (old_sec, old_sec))
+                cli_store = module.CodexUsageStore(allow_bg_zst=False)
+                rep_cli = cli_store.query_report(period="all", limit=100)
+                self.assertGreaterEqual(rep_cli["totals"]["requests"], 34, "CLI mode must not drop >32 unindexed cold plain .jsonl files")
+                cli_store.stop()
+
+                # 8) Static UI & CSS invariants for v1.8.1 fixes
+                app_src = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
+                css_src = (ROOT / "ui" / "style.css").read_text(encoding="utf-8")
+                self.assertIn("clearSelectInteracting", app_src)
+                self.assertIn("armSelectInteractFallback", app_src)
+                self.assertIn("bCanvas.onlostpointercapture", app_src)
+                self.assertIn('class="table-scroll"', app_src)
+                self.assertNotIn('class="table-wrap"', app_src)
+                self.assertIn("syncZoomUi();\n          renderMain();", app_src)
+                self.assertNotIn(".kpi-value.green", css_src)
+                self.assertNotIn("#d97706", css_src)
+                self.assertIn(".recon-row:hover", css_src)
+            finally:
+                self._restore_env(old_env)
+
 
 if __name__ == "__main__":
     unittest.main()

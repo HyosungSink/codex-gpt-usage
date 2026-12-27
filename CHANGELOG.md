@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.8.1] - 2026-12-27
+
+### 深度稳定性、性能与对账图表加固
+- **服务层修复（`service.mjs`）**
+  - 将 `sanitizeErrorPaths()` 提升至模块顶层作用域，彻底修复 `/api/settings` 与全局异常捕获中触发 `ReferenceError` 的严重缺陷，并同步应用于 `/api/data` 与 `/api/reconcile` 的 HTTP 500 路径脱敏。
+- **后端引擎、并发缓存与对账修复（`scripts/codex_usage.py`）**
+  - 修复 `QuotaTimelineCache` 后台线程退出清标志竞态（仅当 `self._bg_thread is threading.current_thread()` 时复位）、落盘写锁与失败恢复 `_dirty = True`、锁内复核 `cancel_event`、队列改用 `deque`、磁盘 gzip 加载移出 `_lock`、权限修复自动重检 `os.access` 与已删会话条目裁剪；
+  - 清理过往遗留的旧版本缓存文件（`quota-timeline-v<old>` / `rollout-cache-v<old>` / `sqlite-timing-cache-v<old>`）与孤立 `.tmp-recon-hist-*.bin`；
+  - 修复 `query_reconcile(period="1h")` 缓存键按 30 秒时间桶滚动防永久陈旧、复用内存 `_recon_hist_mem_store` 与稳定 `data_memo` 避免重复解压历史分片；CLI 模式下 `--index-zst` 先于 `--reconcile` 执行，且同步模式下超 32 个冷 `.jsonl` 首次查询自动同步落分片不丢数据；
+  - 修复多源并行不同订阅套餐误切连续订阅周期（按 `(limit_id, source_id)` 检查插入套餐）、`credits_ledger.latest_balance` 与曲线末尾 `lwm_bal` 对齐及 >400 点降采样始终保留首尾基线与充值点；
+  - 补齐 SQLite Candidate 1 与全部 4 条 Rollout 富化路径的 `done_ms` 截断恢复（校验 `sq_exec_ms` / `done_ms` 范围、`thinking_ms = max(sq, rl)`、`done_ms <= first_item_ms` 与多思考块 `done_ms < first_msg_ms`），以及 `PARSER_REV = 6` 在 `rollout-cache` / 分片流中的一致性迁移与损坏分片同月条目联动驱逐；
+  - 增量解析器持久化 `speculative_q_lids` 并将未换行尾部的增量扫描改为 64KB 逆向块扫 + 256KB 流式读取（O(1) 内存）；`_denoise_quota_series_points` 改为 O(N) 分桶聚类；跨用户只读 WAL 回退 `immutable` 时校验 `trust` 且不清空已有跨度缓存。
+- **前端交互、对账缩放与样式修复（`ui/app.js` / `ui/style.css`）**
+  - 彻底修复 macOS 原生 `<select>` 取消关闭后 `selectInteracting` / `pointerDownInMount` 永久卡死自动刷新的问题（不置 `pointerDownInMount`，并在 `pointermove` / 外部 `pointerdown` / `change` / `blur` / 超时兜底释放）；
+  - 修复 `reconBrushDragging` 在丢捕获/切后台/失焦/重绘下的状态复位，以及 `syncZoomUi()` 先于 `renderMain()` 更新缩放后虚线与均值参考线、同步刷新明细徽章数；
+  - 缩放视图下 `xOf` 配合 `ctx.clip()` 消除边缘伪折线，Credits 纵轴、底图曲线与悬浮吸附严格限定在 `[domStart, domEnd]`；
+  - 对账页已有数据时发生刷新失败同样展示内联错误横幅并支持重试，切换 Tab 消除重复请求与三次重绘、切离对账页立即反馈加载态，顶栏更新时间随当前页同步；
+  - 对账明细表改用已定义的 `.table-scroll` 并补齐列对齐、行悬停/展开/键盘焦点反馈及 `.recon-subnav` 方向键导航，替换硬编码色值并清理死样式。
+
+---
+
 ## [1.8.0] - 2026-12-27
 
 ### 全面审计修复：压缩位解包、拍平 Fork 保全、写栅栏与前端下拉/刷新可靠性加固
