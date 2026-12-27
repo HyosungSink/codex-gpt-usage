@@ -14,7 +14,7 @@
       modeRollout: "会话估算模式",
       modeFallback: "SQLite 回退纯文本",
       zstIndexing: (done, tot) => `历史归档索引 ${done}/${tot}`,
-      updatedAt: (t, ms) => `更新于 ${t}${ms != null ? ` · ${ms}ms` : ""}`,
+      updatedAt: (t) => `更新于 ${t}`,
       loading: "正在只读解析本机 Codex 会话…",
       refresh: "刷新",
       retry: "重试",
@@ -414,7 +414,7 @@
       modeRollout: "Rollout Estimate",
       modeFallback: "SQLite Fallback",
       zstIndexing: (done, tot) => `Indexing archives ${done}/${tot}`,
-      updatedAt: (t, ms) => `Updated ${t}${ms != null ? ` · ${ms}ms` : ""}`,
+      updatedAt: (t) => `Updated ${t}`,
       loading: "Reading local Codex sessions…",
       refresh: "Refresh",
       retry: "Retry",
@@ -1591,7 +1591,7 @@
       const sq = payload.sqlite || {};
       const zst = payload.zst || {};
       const sub = mount.querySelector(".brand-sub");
-      const nextSub = tr.updatedAt(fmtUpdatedTime(payload.generated_at), state.latencyMs);
+      const nextSub = tr.updatedAt(fmtUpdatedTime(payload.generated_at));
       if (sub && sub.textContent !== nextSub) sub.textContent = nextSub;
 
       const tabCnt = mount.querySelector(".tab-count");
@@ -6044,7 +6044,6 @@
       const data = state.data;
       const sq = data.sqlite || {};
       const zst = data.zst || {};
-      const badge = getSqliteBadgeInfo(sq, tr);
       const zstBadgeHtml = renderZstBadgeInner(zst, tr);
       const effStartDate = state.activeTab === "reconcile"
         ? (state.reconcileData?.start_date || state.customStart || data.start_date)
@@ -6120,9 +6119,8 @@
                 <button class="page-tab${state.activeTab === "settings" ? " active" : ""}" id="tab-settings" role="tab" aria-selected="${state.activeTab === "settings" ? "true" : "false"}" aria-controls="panel-settings" tabindex="${state.activeTab === "settings" ? "0" : "-1"}" data-tab="settings" type="button">${ICONS.settings}<span>${esc(tr.tabSettings)}</span></button>
               </nav>
               <div class="brand-inline">
-                <span class="mode-badge${badge.cls}" data-mode-key="${esc(`mode-badge${badge.cls}|${badge.title || ""}|${badge.label}`)}"${badge.title ? ` title="${esc(badge.title)}"` : ""}><span class="mode-dot" aria-hidden="true"></span>${esc(badge.label)}</span>
                 <span id="zst-badge-slot" role="status" aria-live="polite" data-zst-key="${esc(getZstBadgeKey(zst))}">${zstBadgeHtml}</span>
-                <span class="brand-sub">${esc(tr.updatedAt(fmtUpdatedTime(data.generated_at), state.latencyMs))}</span>
+                <span class="brand-sub">${esc(tr.updatedAt(fmtUpdatedTime(data.generated_at)))}</span>
               </div>
             </div>
             <div class="topbar-controls">
