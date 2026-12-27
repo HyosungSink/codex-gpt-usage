@@ -1973,8 +1973,7 @@
         silentInFlight = false;
         state.loading = true;
         state.error = null;
-        const btn = mount.querySelector("[data-action='refresh']");
-        if (btn) btn.classList.add("spinning");
+        mount.querySelectorAll(".icon-btn[data-action='refresh']").forEach((btn) => btn.classList.add("spinning"));
       }
       const t0 = performance.now();
       const qs = new URLSearchParams();
@@ -2170,8 +2169,7 @@
         reconcileSilentInFlight = false;
         state.reconcileLoading = true;
         state.reconcileError = null;
-        const btn = mount.querySelector("[data-action='refresh']");
-        if (btn) btn.classList.add("spinning");
+        mount.querySelectorAll(".icon-btn[data-action='refresh']").forEach((btn) => btn.classList.add("spinning"));
         if (!state.reconcileData || state.reconcileKey !== reqKey) {
           if (state.activeTab === "reconcile") renderPreservingFocusAndScroll({ keepScroll });
         }
@@ -2807,7 +2805,10 @@
               ${chartTypeSeg}
               ${ovFilterChip}
             </div>
-            <span class="chart-meta-pill num" id="chart-meta-pill"><span class="chart-meta-dot" aria-hidden="true"></span>${esc(modeBadge.label)}</span>
+            <div class="toolbar-right">
+              <span class="chart-meta-pill num" id="chart-meta-pill"><span class="chart-meta-dot" aria-hidden="true"></span>${esc(modeBadge.label)}</span>
+              <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>
+            </div>
           </div>
           <div class="analytics-body">
             <div class="chart-stage" id="chart-stage"></div>
@@ -4631,6 +4632,7 @@
               ${limitGroups.length > 1 ? `<div class="seg" role="group" aria-label="${esc(r.limitAria)}">${limitBtns}</div>` : ""}
               ${planControlHtml}
               ${availWindows.length ? `<div class="seg" role="group" aria-label="${esc(r.winAria)}">${winBtns}</div>` : ""}
+              <button class="icon-btn${state.reconcileLoading ? " spinning" : ""}" data-action="refresh" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>
             </div>
           </div>
           ${kpiHtml}
@@ -5764,9 +5766,12 @@
               <span class="num">${esc(summaryText)}</span>
               ${state.selectedModel ? `<button class="filter-chip" data-clear-model="1" aria-label="${esc(tr.clearModelFilter(state.selectedModel))}" type="button">${esc(state.selectedModel)} <span aria-hidden="true">×</span></button>` : ""}
             </div>
-            <div class="search-wrap">
-              ${ICONS.search}
-              <input class="search-input" id="usage-search" type="search" value="${esc(state.search)}" placeholder="${esc(tr.searchPlaceholder)}" aria-label="${esc(tr.searchAria)}"/>
+            <div class="toolbar-right">
+              <div class="search-wrap">
+                ${ICONS.search}
+                <input class="search-input" id="usage-search" type="search" value="${esc(state.search)}" placeholder="${esc(tr.searchPlaceholder)}" aria-label="${esc(tr.searchAria)}"/>
+              </div>
+              <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>
             </div>
           </div>
           ${modelBar}
@@ -6104,7 +6109,6 @@
 
       const reconUnacc = Number(state.reconcileData?.total_unaccounted_episodes || 0);
       const reconBadgeHtml = reconUnacc > 0 ? `<span class="tab-count num">${reconUnacc}</span>` : "";
-      const isRefreshSpinning = state.activeTab === "reconcile" ? state.reconcileLoading : state.loading;
 
       mount.innerHTML = `
         <div class="shell">
@@ -6124,7 +6128,6 @@
             <div class="topbar-controls">
               ${sourceControlHtml}
               ${state.activeTab !== "settings" ? `<div class="seg">${periodSeg}</div>` : ""}
-              ${state.activeTab !== "settings" ? `<button class="icon-btn${isRefreshSpinning ? " spinning" : ""}" data-action="refresh" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>` : ""}
             </div>
           </header>
           ${state.error ? `<div class="error-banner" role="alert"><span>${esc(state.error)}</span><button class="more-btn" data-action="refresh" type="button">${esc(tr.retry)}</button></div>` : ""}
