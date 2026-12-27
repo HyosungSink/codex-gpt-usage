@@ -2753,9 +2753,9 @@
 
       let subModeHtml = "";
       if (state.metric === "ttft") {
-        subModeHtml = `<div class="seg">${["dual", "ttft", "answer", "thinking", "duration"].map((m) =>
-          `<button class="seg-btn${state.ttftMode === m ? " active" : ""}" data-ttft-mode="${m}" aria-pressed="${state.ttftMode === m ? "true" : "false"}" type="button">${esc(tr.ttftModes[m])}</button>`
-        ).join("")}</div>`;
+        subModeHtml = `<select class="source-select ttft-mode-select" id="ttft-mode-select" aria-label="${esc(tr.metrics.ttft)}">${["dual", "ttft", "answer", "thinking", "duration"].map((m) =>
+          `<option value="${m}"${state.ttftMode === m ? " selected" : ""}>${esc(tr.ttftModes[m])}</option>`
+        ).join("")}</select>`;
       } else if ((state.metric === "tokens" || state.metric === "cost") && state.chartType === "area") {
         subModeHtml = `<div class="seg">
           <button class="seg-btn${state.additiveMode === "cumulative" ? " active" : ""}" data-add="cumulative" aria-pressed="${state.additiveMode === "cumulative" ? "true" : "false"}" type="button">${esc(tr.cumMode)}</button>
@@ -6470,12 +6470,13 @@
           renderPreservingFocusAndScroll();
         });
       });
-      mount.querySelectorAll("[data-ttft-mode]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          state.ttftMode = btn.getAttribute("data-ttft-mode") || "dual";
+      const ttftModeSel = mount.querySelector("#ttft-mode-select");
+      if (ttftModeSel) {
+        ttftModeSel.addEventListener("change", () => {
+          state.ttftMode = ttftModeSel.value || "dual";
           renderPreservingFocusAndScroll();
         });
-      });
+      }
       mount.querySelectorAll("[data-xscale]").forEach((btn) => {
         btn.addEventListener("click", () => {
           state.xScale = btn.getAttribute("data-xscale") || "active";

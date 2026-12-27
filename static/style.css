@@ -1345,6 +1345,10 @@ table.req-table {
   outline-offset: 1px;
 }
 
+.ttft-mode-select {
+  max-width: 195px;
+}
+
 .extra-dir-list {
   display: flex;
   flex-direction: column;
