@@ -6063,24 +6063,13 @@
       }
       let sourceControlHtml = "";
       if (state.activeTab !== "settings" && state.activeTab !== "reconcile" && enabledSources.length > 1) {
-        if (enabledSources.length <= 4) {
-          sourceControlHtml = `<div class="seg source-seg" role="group" aria-label="${esc(tr.sourceFilterAria)}">` +
-            `<button class="seg-btn${!effSource ? " active" : ""}" data-source="" aria-pressed="${!effSource ? "true" : "false"}" type="button">${esc(tr.allSources(enabledSources.length))}</button>` +
-            enabledSources.map((s) => {
-              const lbl = s.is_primary ? tr.primarySource : (s.label || s.id);
-              const active = effSource === s.id;
-              return `<button class="seg-btn${active ? " active" : ""}" data-source="${esc(s.id)}" aria-pressed="${active ? "true" : "false"}" type="button">${esc(lbl)}</button>`;
-            }).join("") +
-            `</div>`;
-        } else {
-          sourceControlHtml = `<select class="source-select" id="source-select" aria-label="${esc(tr.sourceFilterAria)}">` +
-            `<option value=""${!effSource ? " selected" : ""}>${esc(tr.allSources(enabledSources.length))}</option>` +
-            enabledSources.map((s) => {
-              const lbl = s.is_primary ? tr.primarySource : (s.label || s.id);
-              return `<option value="${esc(s.id)}"${effSource === s.id ? " selected" : ""}>${esc(lbl)}</option>`;
-            }).join("") +
-            `</select>`;
-        }
+        sourceControlHtml = `<select class="source-select" id="source-select" aria-label="${esc(tr.sourceFilterAria)}">` +
+          `<option value=""${!effSource ? " selected" : ""}>${esc(tr.allSources(enabledSources.length))}</option>` +
+          enabledSources.map((s) => {
+            const lbl = s.is_primary ? tr.primarySource : (s.label || s.id);
+            return `<option value="${esc(s.id)}"${effSource === s.id ? " selected" : ""}>${esc(lbl)}</option>`;
+          }).join("") +
+          `</select>`;
       }
 
       const periodSeg = ["1h", "today", "7d", "30d", "all"].map((p) =>
@@ -6764,27 +6753,13 @@
         });
       });
 
-      mount.querySelectorAll("[data-source]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const sid = btn.getAttribute("data-source") || "";
-          const renderedSource = state.data ? (state.data.source_filter || "") : state.selectedSource;
-          if (sid === state.selectedSource && sid === renderedSource) return;
-          state.selectedSource = sid;
-          state.page = 1;
-          state.fetchOffset = 0;
-          mount.querySelectorAll("[data-source]").forEach((b) => {
-            const isAct = (b.getAttribute("data-source") || "") === sid;
-            b.classList.toggle("active", isAct);
-            b.setAttribute("aria-pressed", isAct ? "true" : "false");
-          });
-          void refresh({ keepScroll: false, fresh: false, kind: "period" });
-        });
-      });
-
       const sourceSel = mount.querySelector("#source-select");
       if (sourceSel) {
         sourceSel.addEventListener("change", () => {
-          state.selectedSource = sourceSel.value || "";
+          const sid = sourceSel.value || "";
+          const renderedSource = state.data ? (state.data.source_filter || "") : state.selectedSource;
+          if (sid === state.selectedSource && sid === renderedSource) return;
+          state.selectedSource = sid;
           state.page = 1;
           state.fetchOffset = 0;
           void refresh({ keepScroll: false, fresh: false, kind: "period" });
