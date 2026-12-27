@@ -6124,7 +6124,6 @@
             <div class="topbar-controls">
               ${sourceControlHtml}
               ${state.activeTab !== "settings" ? `<div class="seg">${periodSeg}</div>` : ""}
-              <button class="icon-btn square" data-action="theme" title="${esc(tr.themeToggle)}" aria-label="${esc(tr.themeToggle)}" type="button">${isDark() ? ICONS.sun : ICONS.moon}</button>
               ${state.activeTab !== "settings" ? `<button class="icon-btn${isRefreshSpinning ? " spinning" : ""}" data-action="refresh" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>` : ""}
             </div>
           </header>
