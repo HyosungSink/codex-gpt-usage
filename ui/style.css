@@ -229,37 +229,6 @@ button { cursor: pointer; }
   flex-wrap: wrap;
 }
 
-.mode-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  background: var(--accent-soft);
-  color: var(--accent-strong);
-  white-space: nowrap;
-}
-
-.mode-badge.plain {
-  background: var(--surface-subtle);
-  color: var(--text-secondary);
-  border: 1px solid var(--border);
-}
-
-.mode-badge.warn {
-  background: var(--amber-soft);
-  color: var(--amber);
-}
-
-.mode-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
 #zst-badge-slot {
   display: contents;
 }
@@ -378,7 +347,6 @@ button { cursor: pointer; }
   transition: border-color 0.14s ease, color 0.14s ease;
 }
 .icon-btn:hover { color: var(--text); border-color: var(--text-muted); }
-.icon-btn.square { width: 30px; padding: 0; }
 .icon-btn.spinning svg { animation: spin 0.75s linear infinite; }
 
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -654,8 +622,9 @@ button { cursor: pointer; }
 
 .token-pie-wrap {
   position: relative;
-  width: clamp(104px, min(90cqh, calc(100cqw - 184px)), 184px);
-  height: clamp(104px, min(90cqh, calc(100cqw - 184px)), 184px);
+  container-type: size;
+  width: clamp(100px, min(90cqh, calc(100cqw - 196px)), 184px);
+  height: clamp(100px, min(90cqh, calc(100cqw - 196px)), 184px);
   flex: none;
 }
 
@@ -701,7 +670,7 @@ button { cursor: pointer; }
 }
 
 .token-pie-total {
-  font-size: clamp(18px, min(14cqh, 7.2cqw), 27px);
+  font-size: clamp(13px, 18.5cqw, 25px);
   font-weight: 750;
   letter-spacing: -0.025em;
   color: var(--text);
@@ -710,11 +679,11 @@ button { cursor: pointer; }
 }
 
 .token-pie-total.is-sm {
-  font-size: clamp(15px, min(11.5cqh, 6.2cqw), 22px);
+  font-size: clamp(11.5px, 15cqw, 20px);
 }
 
 .token-pie-sub {
-  font-size: clamp(10px, 5.5cqh, 12px);
+  font-size: clamp(9.5px, 7.5cqw, 12px);
   font-weight: 500;
   color: var(--text-muted);
   line-height: 1;
@@ -733,12 +702,11 @@ button { cursor: pointer; }
   justify-content: space-between;
   gap: 8px;
   padding: 3px 6px;
-  margin: 0 -6px;
+  margin: 0 -4px;
   border-radius: 6px;
   font-size: 12px;
   line-height: 1.25;
   cursor: pointer;
-  outline: none;
   transition: background 0.14s ease;
 }
 
@@ -788,8 +756,12 @@ button { cursor: pointer; }
   text-align: right;
 }
 
-@container (max-width: 288px) {
+@container (max-width: 312px) {
   .token-pie-leg-pct { display: none; }
+  .token-pie-wrap {
+    width: clamp(104px, min(90cqh, calc(100cqw - 144px)), 184px);
+    height: clamp(104px, min(90cqh, calc(100cqw - 144px)), 184px);
+  }
 }
 
 .quota-box {
@@ -1632,7 +1604,7 @@ table.req-table {
 }
 
 .recon-pill.loading {
-  background: var(--surface-soft);
+  background: var(--surface-subtle);
   color: var(--text-muted);
 }
 
@@ -1663,7 +1635,7 @@ table.req-table {
   padding: 0 10px;
   border-radius: 9px;
   border: 1px solid var(--border);
-  background: var(--surface-soft);
+  background: var(--surface-subtle);
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 600;

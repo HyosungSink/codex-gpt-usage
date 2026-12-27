@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.8.0] - 2026-12-27
+
+### 全面审计修复：压缩位解包、拍平 Fork 保全、写栅栏与前端下拉/刷新可靠性加固
+- **后端解析、缓存与对账修复（`scripts/codex_usage.py`）**
+  - `_unpack_raw_record_one()` 补全 `"is_compaction": bool(flags & 4)` 解包，确保近 15 天 `.jsonl.zst` 与冷 `.jsonl` 的服务端压缩记录不再绕过排速保护；
+  - `_ForkReplayGuard` 在 `_FlattenedTsTracker.cand` 命中（拍平时间戳历史文件）时自动停用，避免拍平 Fork 会话被误清空（`PARSER_REV` 升至 `6` 精准重扫空记录缓存，`QUOTA_TIMELINE_CACHE_VERSION` 升至 `4`）；
+  - `_handle_compacted_event` 改用 copy-on-write 替换 `rec_list[-1]`，防止增量续读原地修改污染 `_recent_enrich_cache`；`token_usage_record` 补齐 `prev_boundary_kind == "compacted"` 标记，Pass-1/Pass-2 SQLite 关联跳过压缩记录防止误抢相邻正常请求跨度；
+  - `last_item_done_ms` 改为单调取 `max`，`sq_done` / Rollout `done_ms` 恢复补齐 `AgentMessage` 缺 `completed_at_ms` 及多项工具调用 `OutputItemAdded` 漏网边界（四条富化路径 100% 同步）；
+  - 修复 `credits_ledger.avg_usd_per_credit` 仅使用全定价区间费用 `total_cred_priced_cost` 作为分子；
+  - `_extract_quota_transitions_from_file()` 移除死分支、覆盖第 3 行起的祖先 `session_meta` 检测，并改用有界 `_iter_plain_jsonl_lines()` 防止超大单行撑爆内存；
+  - 修复 `QuotaTimelineCache` 后台线程退出与重入队竞态，确保队列永不滞留。
+- **服务层安全与并发屏障（`service.mjs`）**
+  - `saveSettings()` 在入口同步递增 `settingsWritesInFlight` 并清理查询缓存，`queryReport()` / `queryReconcile()` / `getSettings()` 统一通过 `while (settingsWritesInFlight > 0)` 等待写入完成；
+  - 新增 `sanitizeErrorPaths()` 统一脱敏 Worker 异常 `stderr` 与 HTTP 500 错误中的本机绝对路径。
+- **前端交互与样式修复（`ui/app.js` / `ui/style.css`）**
+  - `bindEvents()` 改为 `querySelectorAll("[data-action='refresh']")` 并按 `data-refresh-scope` 区分数据刷新与对账刷新，解决错误横幅导致工具栏刷新失灵以及 `?tab=reconcile` 初始报错死锁；
+  - `isEditableFocused()` 对 `<select>` 改为仅在实际交互展开下拉期间暂停静默轮询，选完来源或 TTFT 子维度后立即恢复 10 秒自动刷新；
+  - `#source-select` 改绑 `state.selectedSource` 消除刷新中回弹；Reconcile 页全部控件补入 `captureFocusTarget()` 且表格行补齐键盘展开；
+  - 环形图 `.token-pie-wrap` 独立建 `container-type: size` 按自身尺寸缩放中心字号（杜绝小环撞框）并扩大英文图例预留与断点防裁切；悬停环形图/热力图纳入 `isChartHovered` 保护且隐藏 tooltip 时同步复位 `.is-active`/`.is-dim`；修复未定义 `--surface-soft`、IME 期间 `.spinning` 残留与旧移除控件死代码。
+
+---
+
 ## [1.7.17] - 2026-12-27
 
 ### 将「刷新」按钮从顶栏移入下方主内容卡片工具栏

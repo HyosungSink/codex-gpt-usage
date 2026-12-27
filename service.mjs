@@ -727,10 +727,16 @@ function ensureWorker() {
       lastZstIndexing = false;
       workerProc = null;
     }
+function sanitizeErrorPaths(msg) {
+  return String(msg || "internal server error")
+    .replace(/(?:\/Users\/|\/home\/|\/private\/var\/|\/var\/folders\/|\/tmp\/)[^\s:'"`,)}\]]+/g, "<path>")
+    .replace(/[A-Za-z]:\\(?:[^\\\s:'"`,)}\]]+\\)*[^\\\s:'"`,)}\]]*/g, "<path>");
+}
+
     const statusDesc = signal ? `signal ${signal}` : `code ${code}`;
     const trimmedStderr = stderrBuf.trim();
     const errMsg = trimmedStderr
-      ? `codex worker exited (${statusDesc}): ${safeTailChars(trimmedStderr, 240)}`
+      ? `codex worker exited (${statusDesc}): ${sanitizeErrorPaths(safeTailChars(trimmedStderr, 240))}`
       : `codex worker exited (${statusDesc})`;
     rejectPendingFor(proc, new Error(errMsg));
   });
@@ -816,6 +822,9 @@ async function sendWorkerWithRetry(req, { retryOnTimeout = true } = {}) {
 }
 
 async function queryReport({ period = "default", start = "", end = "", model = "", q = "", source = "", limit = 250, offset = 0, bypassCache = false } = {}) {
+  while (settingsWritesInFlight > 0) {
+    await settingsWriteChain.catch(() => {});
+  }
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
@@ -876,6 +885,9 @@ async function queryReport({ period = "default", start = "", end = "", model = "
 }
 
 async function queryReconcile({ period = "default", start = "", end = "", source = "", bypassCache = false } = {}) {
+  while (settingsWritesInFlight > 0) {
+    await settingsWriteChain.catch(() => {});
+  }
   const selectedStart = cleanDate(start);
   const selectedEnd = cleanDate(end);
   const selectedPeriod = selectedStart || selectedEnd ? "custom" : (ALLOWED_PERIODS.has(period) ? period : "default");
@@ -1239,15 +1251,19 @@ function readJsonBody(req, maxBytes = SETTINGS_MAX_BODY_BYTES, hardCutoffBytes =
 }
 
 async function getSettings() {
+  while (settingsWritesInFlight > 0) {
+    await settingsWriteChain.catch(() => {});
+  }
   return sendWorkerWithRetry({ cmd: "get_settings" });
 }
 
 async function saveSettings(patch, reset = false) {
-  // Serialize settings mutations & fence query cache before and after so concurrent reads never see stale data
+  // Increment write fence synchronously so concurrent reads immediately wait for all queued mutations
+  settingsWritesInFlight += 1;
+  invalidateQueryCache();
   const run = settingsWriteChain
     .catch(() => {})
     .then(async () => {
-      settingsWritesInFlight += 1;
       invalidateQueryCache();
       try {
         return await sendWorkerWithRetry(
@@ -1412,7 +1428,7 @@ export async function startServer({ port = 3499 } = {}) {
             const data = await getSettings();
             sendJson(res, 200, data, reqOrigin, headOnly);
           } catch (error) {
-            sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin, headOnly);
+            sendJson(res, 500, { error: sanitizeErrorPaths(error?.message || String(error)) }, reqOrigin, headOnly);
           }
           return;
         }
@@ -1466,7 +1482,7 @@ export async function startServer({ port = 3499 } = {}) {
             const saved = await saveSettings(body, body.reset === true);
             sendJson(res, 200, saved, reqOrigin);
           } catch (error) {
-            sendJson(res, 500, { error: error?.message || String(error) }, reqOrigin);
+            sendJson(res, 500, { error: sanitizeErrorPaths(error?.message || String(error)) }, reqOrigin);
           }
           return;
         }
@@ -1544,7 +1560,7 @@ export async function startServer({ port = 3499 } = {}) {
       sendJson(res, 404, { error: "not found" }, reqOrigin, headOnly);
     } catch (unhandled) {
       if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-        sendJson(res, 500, { error: unhandled?.message || "internal server error" });
+        sendJson(res, 500, { error: sanitizeErrorPaths(unhandled?.message || "internal server error") });
       } else if (!res.writableEnded && !res.destroyed) {
         try { res.end(); } catch {}
       }

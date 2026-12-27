@@ -5022,6 +5022,283 @@ console.log("CODEX_V160_RECON_ALL_OK");
             self.assertEqual(batch_lazy[i], ref_list[i], f"_enrich_packed_hist_rows(lazy) mismatch at idx={i}")
             self.assertEqual(col_list[i], ref_list[i], f"HistColumnStore mismatch at idx={i}")
 
+    def test_v180_audit_regressions(self) -> None:
+        """Regressions for v1.8.0 audit: unpack is_compaction, flattened-ts fork, COW compaction, stale reasoning done_ms, credits avg, quota L3+ ancestor, service & UI guards."""
+        tz_sig = module._current_tz_sig()
+        base_ms = 1_798_000_000_000
+
+        # 1) _unpack_raw_record_one MUST preserve is_compaction (flags bit 4)
+        cmp_raw = {
+            "thread_id": "s-cmp-unpack",
+            "step": 1,
+            "ts_ms": base_ms,
+            "response_id": "resp-cmp-1",
+            "raw_model": "gpt-6.3-astra",
+            "model": "gpt-6.3-astra",
+            "effort": "high",
+            "service_tier": "priority",
+            "originator": "Codex",
+            "input_total": 120_000,
+            "cache_read": 115_000,
+            "cache_write": 0,
+            "output": 4200,
+            "reasoning_tokens": 0,
+            "prev_boundary_ms": base_ms - 10_000,
+            "prev_boundary_kind": "user_msg",
+            "rollout_first_item_ms": None,
+            "rollout_first_item_type": "",
+            "rollout_first_msg_ms": None,
+            "rollout_reasoning_ms": 0,
+            "rollout_last_item_done_ms": None,
+            "has_tool_call": False,
+            "has_message": False,
+            "is_compaction": True,
+            "item_ids": [],
+        }
+        packed_cmp = module._validate_packed_rows(module._pack_raw_records([cmp_raw]))
+        assert packed_cmp is not None
+        unpacked_cmp = module._unpack_raw_record_one(packed_cmp[0])
+        self.assertTrue(unpacked_cmp["is_compaction"], "_unpack_raw_record_one must restore flags & 4 as is_compaction")
+        en_cmp = module.enrich_record(unpacked_cmp, None, tz_sig=tz_sig)
+        self.assertEqual(en_cmp["speed"], 0.0)
+        self.assertEqual(en_cmp["speed_kind"], "none")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 2) Flattened-timestamp forked rollout must NOT be wiped by ForkReplayGuard (both turns & quota timeline)
+            flat_path = root / "rollout-2026-06-01T10-00-00-aaaa1111-2222-3333-4444-555566667777.jsonl"
+            flat_ts = "2026-08-15T12:00:00.000Z"  # >48h drift from filename -> flattened-timestamp candidate
+            flat_lines = [
+                {"timestamp": flat_ts, "type": "session_meta", "payload": {"id": "child-flat-1", "forked_from_id": "parent-flat-0"}},
+                {"timestamp": flat_ts, "type": "session_meta", "payload": {"id": "parent-flat-0"}},
+                {"timestamp": flat_ts, "type": "turn_context", "payload": {"model": "gpt-6.3-astra", "effort": "high"}},
+                {"timestamp": flat_ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "m-flat-1"}},
+                {
+                    "timestamp": flat_ts,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 5000, "cached_input_tokens": 4000, "output_tokens": 120, "reasoning_output_tokens": 20, "total_tokens": 5120},
+                            "last_token_usage": {"input_tokens": 5000, "cached_input_tokens": 4000, "output_tokens": 120, "reasoning_output_tokens": 20, "total_tokens": 5120},
+                        },
+                        "rate_limits": {"limit_id": "codex", "plan_type": "plus", "primary": {"used_percent": 12.0, "window_minutes": 300, "resets_in_seconds": 12000}},
+                    },
+                },
+                {"timestamp": flat_ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "m-flat-2"}},
+                {
+                    "timestamp": flat_ts,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 11000, "cached_input_tokens": 9000, "output_tokens": 300, "reasoning_output_tokens": 40, "total_tokens": 11300},
+                            "last_token_usage": {"input_tokens": 6000, "cached_input_tokens": 5000, "output_tokens": 180, "reasoning_output_tokens": 20, "total_tokens": 6180},
+                        },
+                        "rate_limits": {"limit_id": "codex", "plan_type": "plus", "primary": {"used_percent": 18.0, "window_minutes": 300, "resets_in_seconds": 11900}},
+                    },
+                },
+            ]
+            flat_path.write_text("\n".join(json.dumps(x) for x in flat_lines) + "\n", encoding="utf-8")
+            flat_recs, flat_quotas = module.parse_rollout_file(flat_path)
+            self.assertEqual(len(flat_recs), 2, f"Flattened-ts forked rollout must keep both turns, got {len(flat_recs)}")
+            self.assertIn("codex", flat_quotas)
+            flat_qev = module._extract_quota_transitions_from_file(flat_path, is_zst=False)
+            self.assertEqual(len(flat_qev), 2, f"Flattened-ts forked quota extractor must keep both transitions, got {len(flat_qev)}")
+
+            # 3) _extract_quota_transitions_from_file catches L3+ ancestor session_meta inside synchronous fork burst
+            l3_path = root / "rollout-2026-12-20T10-00-00-bbbb1111-2222-3333-4444-555566667777.jsonl"
+            l3_lines = [
+                {"timestamp": "2026-12-20T10:00:00.000Z", "type": "session_meta", "payload": {"id": "child-l3"}},
+                {"timestamp": "2026-12-20T10:00:00.010Z", "type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                {"timestamp": "2026-12-20T10:00:00.020Z", "type": "session_meta", "payload": {"id": "ancestor-l3"}},
+                {
+                    "timestamp": "2026-12-20T10:00:00.040Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 5.0, "window_minutes": 300, "resets_at": 1_798_000_000}},
+                    },
+                },
+                {
+                    "timestamp": "2026-12-20T10:00:12.000Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 9.0, "window_minutes": 300, "resets_at": 1_798_000_000}},
+                    },
+                },
+            ]
+            l3_path.write_text("\n".join(json.dumps(x) for x in l3_lines) + "\n", encoding="utf-8")
+            l3_qev = module._extract_quota_transitions_from_file(l3_path, is_zst=False)
+            self.assertEqual(len(l3_qev), 1, f"L3 ancestor rate_limits must be skipped, got {l3_qev}")
+            self.assertEqual(l3_qev[0][3], 9.0)
+
+            # 4) Copy-on-write compaction tagging during incremental tail parse + token_usage_record post-compacted parity
+            inc_path = root / "rollout-2026-12-20T11-00-00-cccc1111-2222-3333-4444-555566667777.jsonl"
+            inc_part1 = [
+                {"timestamp": "2026-12-20T11:00:00.000Z", "type": "session_meta", "payload": {"id": "cow-1"}},
+                {"timestamp": "2026-12-20T11:00:00.010Z", "type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                {"timestamp": "2026-12-20T11:00:01.000Z", "type": "response_item", "payload": {"type": "message", "role": "user"}},
+                {
+                    "timestamp": "2026-12-20T11:00:11.000Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 120000, "cached_input_tokens": 115000, "output_tokens": 3500, "reasoning_output_tokens": 0, "total_tokens": 123500},
+                            "last_token_usage": {"input_tokens": 120000, "cached_input_tokens": 115000, "output_tokens": 3500, "reasoning_output_tokens": 0, "total_tokens": 123500},
+                        },
+                    },
+                },
+            ]
+            inc_path.write_text("\n".join(json.dumps(x) for x in inc_part1) + "\n", encoding="utf-8")
+            recs_1, _q1, tail_1 = module._parse_rollout_file_incremental(inc_path, None)
+            self.assertEqual(len(recs_1), 1)
+            old_ref = recs_1[0]
+            self.assertFalse(old_ref["is_compaction"])
+            with inc_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"timestamp": "2026-12-20T11:00:12.000Z", "type": "compacted", "payload": {}}) + "\n")
+            recs_2, _q2, _tail_2 = module._parse_rollout_file_incremental(inc_path, tail_1)
+            self.assertEqual(len(recs_2), 1)
+            self.assertIsNot(recs_2[0], old_ref, "Compaction tagging must use copy-on-write for enrich cache safety")
+            self.assertFalse(old_ref["is_compaction"], "Old dict object must stay immutable")
+            self.assertTrue(recs_2[0]["is_compaction"])
+
+            # token_usage_record immediately after compacted (no items) must also get is_compaction=True
+            tur_cmp_path = root / "rollout-2026-12-20T11-05-00-dddd1111-2222-3333-4444-555566667777.jsonl"
+            tur_cmp_lines = [
+                {"timestamp": "2026-12-20T11:05:00.000Z", "type": "session_meta", "payload": {"id": "tur-cmp-1"}},
+                {"timestamp": "2026-12-20T11:05:01.000Z", "type": "compacted", "payload": {}},
+                {
+                    "timestamp": "2026-12-20T11:05:02.000Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp-tur-cmp",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 90000, "cached_input_tokens": 85000, "output_tokens": 2500, "reasoning_output_tokens": 0},
+                    },
+                },
+            ]
+            tur_cmp_path.write_text("\n".join(json.dumps(x) for x in tur_cmp_lines) + "\n", encoding="utf-8")
+            tur_recs, _ = module.parse_rollout_file(tur_cmp_path)
+            self.assertEqual(len(tur_recs), 1)
+            self.assertTrue(tur_recs[0]["is_compaction"])
+
+            # 5) Stale Reasoning done_ms recovery when AgentMessage has completed_at_ms=null (all 4 enrichment paths + SQLite)
+            msg_null_path = root / "rollout-2026-12-20T11-10-00-eeee1111-2222-3333-4444-555566667777.jsonl"
+            t0 = base_ms
+            msg_null_lines = [
+                {"timestamp": "2026-12-20T11:10:00.000Z", "type": "session_meta", "payload": {"id": "msg-null-1"}},
+                {"timestamp": "2026-12-20T11:10:00.010Z", "type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                {"timestamp": "2026-12-20T11:10:01.000Z", "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage"}, "started_at_ms": t0, "completed_at_ms": t0}},
+                {"timestamp": "2026-12-20T11:10:05.000Z", "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "Reasoning", "id": "rs_null"}, "started_at_ms": t0 + 2000, "completed_at_ms": t0 + 4000}},
+                {"timestamp": "2026-12-20T11:10:05.100Z", "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "id": "am_null"}, "started_at_ms": t0 + 4100, "completed_at_ms": None}},
+                {
+                    "timestamp": datetime.fromtimestamp((t0 + 14_000) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp-msg-null",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 50000, "cached_input_tokens": 48000, "output_tokens": 720, "reasoning_output_tokens": 120},
+                    },
+                },
+            ]
+            msg_null_path.write_text("\n".join(json.dumps(x) for x in msg_null_lines) + "\n", encoding="utf-8")
+            mn_recs, _ = module.parse_rollout_file(msg_null_path)
+            self.assertEqual(len(mn_recs), 1)
+            mn_raw = mn_recs[0]
+            self.assertTrue(mn_raw["has_message"])
+            self.assertEqual(mn_raw["rollout_last_item_done_ms"], t0 + 4000)
+            # Rollout path + 4-way parity must recover ts_ms (decode_ms = 12_000, speed = 60.0) instead of stale 2_000ms (360.0)
+            mn_ref = module.enrich_record(mn_raw, None, tz_sig=tz_sig)
+            self.assertEqual(mn_ref["decode_ms"], 12_000)
+            self.assertAlmostEqual(mn_ref["speed"], 60.0, places=1)
+            mn_packed = module._validate_packed_rows(module._pack_raw_records([mn_raw]))
+            assert mn_packed is not None
+            self.assertEqual(module._enrich_packed_hist_row(mn_packed[0], tz_sig=tz_sig), mn_ref)
+            self.assertEqual(module._enrich_packed_hist_rows(mn_packed, tz_sig=tz_sig, lazy_display=False)[0], mn_ref)
+            hc_mn = module.HistColumnStore()
+            sr_mn: set[str] = set()
+            sf_mn: dict[int, int | list[int]] = {}
+            hc_mn.append_packed_rows(mn_packed, tz_sig, "primary", sr_mn, sf_mn, tier_cache={}, eff_cache={}, price_cache={})
+            hc_mn.finalize(sr_mn, sf_mn)
+            self.assertEqual(hc_mn.materialize_row(0, tz_sig), mn_ref)
+            # SQLite Candidate 1 must ALSO recover ts_ms when sq_span has no exec_ms / resp_id and stale reasoning done_ms
+            sq_mn = {
+                "send_ms": t0,
+                "first_item_ms": t0 + 2000,
+                "first_item_type": "reasoning",
+                "first_msg_ms": t0 + 4100,
+                "reasoning_ms": 2000,
+                "last_item_done_ms": t0 + 4000,
+                "exec_ms": None,
+                "done_ms": t0 + 4000,
+                "resp_id": "",
+            }
+            mn_sq = module.enrich_record(mn_raw, sq_mn, tz_sig=tz_sig)
+            self.assertEqual(mn_sq["timing_source"], "sqlite_log")
+            self.assertEqual(mn_sq["decode_ms"], 12_000)
+            self.assertAlmostEqual(mn_sq["speed"], 60.0, places=1)
+
+            # 6) credits_ledger.avg_usd_per_credit uses strictly fully-priced cost numerator
+            t_c0 = base_ms
+            q_evs = [
+                (t_c0, "codex", "pro", 100.0, 300, 0, 100.0, 10080, 0, 100.0, "primary"),
+                (t_c0 + 60_000, "codex", "pro", 100.0, 300, 0, 100.0, 10080, 0, 90.0, "primary"),   # -10 credits, fully priced ($0.40)
+                (t_c0 + 120_000, "codex", "pro", 100.0, 300, 0, 100.0, 10080, 0, 80.0, "primary"),  # -10 credits, partial priced ($1.00 + unknown)
+            ]
+            c_recs = [
+                (t_c0 + 30_000, 0.40, 1000, 100, "gpt-6.3-astra", "primary", False),
+                (t_c0 + 90_000, 1.00, 1000, 100, "gpt-6.3-astra", "primary", False),
+                (t_c0 + 95_000, None, 1000, 100, "unknown-future-model", "primary", False),
+            ]
+            recon_c = module.build_codex_reconciliation(
+                quota_events=q_evs,
+                records_compact=c_recs,
+                source_labels={"primary": "local"},
+                cutoff_ms=t_c0 - 1000,
+                end_ms_excl=t_c0 + 200_000,
+                now_ms=t_c0 + 200_000,
+            )
+            cl = recon_c["credits_ledger"]
+            assert cl is not None
+            self.assertAlmostEqual(cl["matched_cost"], 1.4, places=4)
+            # Strictly 0.40 / 10.0 = 0.04 (NOT 1.40 / 10.0 = 0.14!)
+            self.assertAlmostEqual(cl["avg_usd_per_credit"], 0.04, places=5)
+
+            # 7) PARSER_REV == 6 selectively drops empty rev<6 shard entries for re-parse
+            self.assertEqual(module.PARSER_REV, 6)
+            self.assertEqual(module.QUOTA_TIMELINE_CACHE_VERSION, 4)
+            rev5_shard = root / "2026-06.json.gz"
+            module._atomic_write_json_gz(rev5_shard, {
+                "version": module.CACHE_VERSION,
+                "parser_rev": 5,
+                "month": "2026-06",
+                "files": {
+                    "sessions/2026/06/01/empty-flat.jsonl.zst": {"sig": "1:1", "r": [], "quotas": {}},
+                },
+                "failed": {},
+            })
+            parsed_rev5, _ = module.ZstRolloutCache._parse_shard_file(rev5_shard)
+            self.assertEqual(len(parsed_rev5), 0, "rev<6 empty shard entry must be skipped so flattened-ts rollouts re-parse")
+
+            # 8) service.mjs & ui/app.js & ui/style.css v1.8.0 invariants
+            svc_src = (ROOT / "service.mjs").read_text(encoding="utf-8")
+            app_src = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
+            css_src = (ROOT / "ui" / "style.css").read_text(encoding="utf-8")
+            self.assertIn("function sanitizeErrorPaths(", svc_src)
+            self.assertIn("while (settingsWritesInFlight > 0)", svc_src)
+            self.assertIn('mount.querySelectorAll("[data-action=\'refresh\']")', app_src)
+            self.assertIn('data-refresh-scope="reconcile"', app_src)
+            self.assertIn("selectInteracting", app_src)
+            self.assertIn("clearPieActive", app_src)
+            self.assertIn('"data-recon-ep"', app_src)
+            self.assertNotIn("var(--surface-soft)", css_src)
+            self.assertNotIn(".mode-badge", css_src)
+            self.assertNotIn(".mode-badge", app_src)
+
 
 if __name__ == "__main__":
     unittest.main()

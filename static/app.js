@@ -810,8 +810,6 @@
     reconcile: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.2v11.6M4.8 13.8h6.4M2.8 5.2h10.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path d="M3.2 5.2 1.8 9.2a2.1 2.1 0 0 0 3.8 0L4.2 5.2M11.8 5.2l-1.4 4a2.1 2.1 0 0 0 3.8 0l-1.4-4" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>`,
     settings: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
     refresh: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.68" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M13.5 2.5v2.6h-2.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-    sun: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
-    moon: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M12.8 9.9A5.4 5.4 0 0 1 6.1 3.2a5.5 5.5 0 1 0 6.7 6.7Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>`,
     search: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" stroke-width="1.4"/><path d="M11 11l3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`,
     cal: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M2 6.5h12M5.5 1.8v2.4M10.5 1.8v2.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
     area: `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 14 7.5 9.5 11.5 12 17 5.5"/></svg>`,
@@ -1342,11 +1340,13 @@
     let searchComposing = false;
     let pendingSearchRender = false;
     let pointerDownInMount = false;
+    let selectInteracting = false;
     let tooltipEl = null;
     let chartResizeObserver = null;
     let chartDrawRafId = 0;
     let hoverRafId = 0;
     let clearChartOverlay = null;
+    let clearPieActive = null;
     let isChartHovered = false;
     let settingsInFlight = false;
     let queuedPatch = null;
@@ -1501,6 +1501,7 @@
       const wasChartHovered = isChartHovered;
       if (tooltipEl) tooltipEl.style.display = "none";
       if (clearChartOverlay) clearChartOverlay();
+      if (clearPieActive) clearPieActive();
       isChartHovered = false;
       return wasChartHovered;
     }
@@ -1527,7 +1528,8 @@
       const el = document.activeElement;
       if (!el) return false;
       const tag = (el.tagName || "").toUpperCase();
-      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
+      if (tag === "SELECT") return selectInteracting;
+      return tag === "INPUT" || tag === "TEXTAREA" || Boolean(el.isContentEditable);
     }
 
     function getDecoded(data) {
@@ -1597,21 +1599,6 @@
       const tabCnt = mount.querySelector(".tab-count");
       const nextTabCnt = String(Number(payload.requests_total) || 0);
       if (tabCnt && tabCnt.textContent !== nextTabCnt) tabCnt.textContent = nextTabCnt;
-
-      const modeEl = mount.querySelector(".mode-badge");
-      if (modeEl) {
-        const b = getSqliteBadgeInfo(sq, tr);
-        const nextCls = `mode-badge${b.cls}`;
-        const nextTitle = b.title || "";
-        const nextKey = `${nextCls}|${nextTitle}|${b.label}`;
-        if (modeEl.getAttribute("data-mode-key") !== nextKey) {
-          modeEl.setAttribute("data-mode-key", nextKey);
-          modeEl.className = nextCls;
-          if (nextTitle) modeEl.setAttribute("title", nextTitle);
-          else modeEl.removeAttribute("title");
-          modeEl.innerHTML = `<span class="mode-dot" aria-hidden="true"></span>${esc(b.label)}`;
-        }
-      }
 
       const badgeSlot = mount.querySelector("#zst-badge-slot");
       if (badgeSlot) {
@@ -1973,7 +1960,11 @@
         silentInFlight = false;
         state.loading = true;
         state.error = null;
-        mount.querySelectorAll(".icon-btn[data-action='refresh']").forEach((btn) => btn.classList.add("spinning"));
+        if (!state.data) {
+          render();
+        } else {
+          mount.querySelectorAll(".icon-btn[data-action='refresh'][data-refresh-scope='data']").forEach((btn) => btn.classList.add("spinning"));
+        }
       }
       const t0 = performance.now();
       const qs = new URLSearchParams();
@@ -2082,8 +2073,10 @@
         }
         if (searchComposing && state.activeTab === "requests") {
           pendingSearchRender = true;
+          mount.querySelectorAll(".icon-btn[data-action='refresh'][data-refresh-scope='data']").forEach((btn) => btn.classList.remove("spinning"));
         } else if (state.activeTab === "settings" && isEditableFocused()) {
           deferredSettingsRender = true;
+          mount.querySelectorAll(".icon-btn[data-action='refresh'][data-refresh-scope='data']").forEach((btn) => btn.classList.remove("spinning"));
           updateZstProgressInPlace(payload);
         } else {
           deferredSilentRender = false;
@@ -2169,7 +2162,7 @@
         reconcileSilentInFlight = false;
         state.reconcileLoading = true;
         state.reconcileError = null;
-        mount.querySelectorAll(".icon-btn[data-action='refresh']").forEach((btn) => btn.classList.add("spinning"));
+        mount.querySelectorAll(".icon-btn[data-action='refresh'][data-refresh-scope='reconcile']").forEach((btn) => btn.classList.add("spinning"));
         if (!state.reconcileData || state.reconcileKey !== reqKey) {
           if (state.activeTab === "reconcile") renderPreservingFocusAndScroll({ keepScroll });
         }
@@ -2252,6 +2245,8 @@
         if (state.activeTab === "reconcile") {
           deferredSilentRender = false;
           renderPreservingFocusAndScroll({ keepScroll });
+        } else {
+          mount.querySelectorAll(".icon-btn[data-action='refresh'][data-refresh-scope='reconcile']").forEach((btn) => btn.classList.remove("spinning"));
         }
         scheduleAutoRefresh();
       } catch (err) {
@@ -2259,6 +2254,7 @@
         if (seq !== reconcileFetchSeq || err?.name === "AbortError") return;
         state.reconcileLoading = false;
         reconcileSilentInFlight = false;
+        mount.querySelectorAll(".icon-btn[data-action='refresh'][data-refresh-scope='reconcile']").forEach((btn) => btn.classList.remove("spinning"));
         if (!silent) {
           state.reconcileError = err?.message || String(err);
           if (state.activeTab === "reconcile") renderPreservingFocusAndScroll({ keepScroll });
@@ -2307,6 +2303,8 @@
         "data-chart-type", "data-req-model", "data-heat-day",
         "data-page-dir", "data-page", "data-clear-model",
         "data-source", "data-extra-toggle", "data-extra-remove",
+        "data-recon-limit", "data-recon-plan", "data-recon-win",
+        "data-recon-subtab", "data-recon-scale", "data-recon-ep", "data-pie-idx",
       ];
       for (const attr of singleAttrs) {
         const val = el.getAttribute(attr);
@@ -2807,7 +2805,7 @@
             </div>
             <div class="toolbar-right">
               <span class="chart-meta-pill num" id="chart-meta-pill"><span class="chart-meta-dot" aria-hidden="true"></span>${esc(modeBadge.label)}</span>
-              <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>
+              <button class="icon-btn${state.loading ? " spinning" : ""}" id="toolbar-refresh-btn" data-action="refresh" data-refresh-scope="data" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>
             </div>
           </div>
           <div class="analytics-body">
@@ -4571,7 +4569,7 @@
       const r = tr.reconcile;
       const recon = state.reconcileData;
       if (state.reconcileError && !recon) {
-        return `<section class="reconcile-page"><div class="error-banner" role="alert"><span>${esc(state.reconcileError)}</span><button class="more-btn" data-action="refresh" type="button">${esc(tr.retry)}</button></div></section>`;
+        return `<section class="reconcile-page"><div class="error-banner" role="alert"><span>${esc(state.reconcileError)}</span><button class="more-btn" data-action="refresh" data-refresh-scope="reconcile" type="button">${esc(tr.retry)}</button></div></section>`;
       }
       if (!recon) {
         return `<section class="reconcile-page" role="status" aria-live="polite"><div class="card recon-top-card"><div class="recon-empty"><div class="recon-empty-title">${esc(r.loading)}</div></div></div><div class="skel" style="height:360px"></div></section>`;
@@ -4632,7 +4630,7 @@
               ${limitGroups.length > 1 ? `<div class="seg" role="group" aria-label="${esc(r.limitAria)}">${limitBtns}</div>` : ""}
               ${planControlHtml}
               ${availWindows.length ? `<div class="seg" role="group" aria-label="${esc(r.winAria)}">${winBtns}</div>` : ""}
-              <button class="icon-btn${state.reconcileLoading ? " spinning" : ""}" data-action="refresh" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>
+              <button class="icon-btn${state.reconcileLoading ? " spinning" : ""}" id="toolbar-refresh-btn" data-action="refresh" data-refresh-scope="reconcile" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>
             </div>
           </div>
           ${kpiHtml}
@@ -4699,7 +4697,7 @@
             const stCls = isTop ? "" : (ep.status === "unaccounted" ? " warn" : "");
             const stTxt = isTop ? r.statusTopup : (ep.status === "unaccounted" ? r.statusUnacc : r.statusMatched);
             tableRowsHtml += `
-              <tr class="recon-row${isTop ? " is-reset" : (ep.status === "unaccounted" ? " is-unacc" : "")}" data-recon-ep="${esc(epKey)}">
+              <tr class="recon-row${isTop ? " is-reset" : (ep.status === "unaccounted" ? " is-unacc" : "")}" data-recon-ep="${esc(epKey)}" tabindex="0" role="button" aria-expanded="${expanded ? "true" : "false"}">
                 <td class="num">${esc(timeSpan)}</td>
                 <td class="num">${deltaHtml}</td>
                 <td class="num">${ep.requests ? `${ep.requests} · ${compact(ep.tokens)}` : "—"}</td>
@@ -4723,7 +4721,7 @@
             else if (ep.status === "minor_unaccounted") { stCls = " muted"; stTxt = r.statusMinorUnacc; }
             else if (ep.status === "partial_priced") { stCls = " muted"; stTxt = r.statusPartial; }
             tableRowsHtml += `
-              <tr class="recon-row${isRst ? " is-reset" : (isUn ? " is-unacc" : "")}" data-recon-ep="${esc(epKey)}">
+              <tr class="recon-row${isRst ? " is-reset" : (isUn ? " is-unacc" : "")}" data-recon-ep="${esc(epKey)}" tabindex="0" role="button" aria-expanded="${expanded ? "true" : "false"}">
                 <td class="num">${esc(timeSpan)}</td>
                 <td class="num">${deltaHtml}</td>
                 <td class="num">${esc(usageTxt)}</td>
@@ -5771,7 +5769,7 @@
                 ${ICONS.search}
                 <input class="search-input" id="usage-search" type="search" value="${esc(state.search)}" placeholder="${esc(tr.searchPlaceholder)}" aria-label="${esc(tr.searchAria)}"/>
               </div>
-              <button class="icon-btn${state.loading ? " spinning" : ""}" data-action="refresh" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>
+              <button class="icon-btn${state.loading ? " spinning" : ""}" id="toolbar-refresh-btn" data-action="refresh" data-refresh-scope="data" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>
             </div>
           </div>
           ${modelBar}
@@ -6028,7 +6026,9 @@
         chartDrawRafId = 0;
       }
       clearChartOverlay = null;
+      clearPieActive = null;
       isChartHovered = false;
+      selectInteracting = false;
       hideTooltip();
       syncDocumentMeta();
       searchComposing = false;
@@ -6036,7 +6036,7 @@
       const tr = t();
       if (!state.data) {
         if (state.error) {
-          mount.innerHTML = `<div class="shell"><div class="error-banner" role="alert"><span>${esc(state.error)}</span><button class="more-btn" data-action="refresh" type="button">${esc(tr.retry)}</button></div></div>`;
+          mount.innerHTML = `<div class="shell"><div class="error-banner" role="alert"><span>${esc(state.error)}</span><button class="more-btn" data-action="refresh" data-refresh-scope="data" type="button">${esc(tr.retry)}</button></div></div>`;
           bindEvents();
         } else {
           mount.innerHTML = `<div class="shell" role="status" aria-live="polite" aria-label="${esc(tr.loading)}"><div class="skel" style="height:42px;margin-bottom:14px"></div><div class="skel" style="height:210px;margin-bottom:14px"></div><div class="skel" style="height:320px"></div></div>`;
@@ -6059,10 +6059,10 @@
         : tr.periods.custom;
 
       const enabledSources = (data.sources || []).filter((s) => s && s.enabled);
-      const effSource = data.source_filter || "";
       if (state.selectedSource && !enabledSources.some((s) => s.id === state.selectedSource)) {
         state.selectedSource = "";
       }
+      const effSource = state.selectedSource;
       let sourceControlHtml = "";
       if (state.activeTab !== "settings" && state.activeTab !== "reconcile" && enabledSources.length > 1) {
         sourceControlHtml = `<select class="source-select" id="source-select" aria-label="${esc(tr.sourceFilterAria)}">` +
@@ -6130,7 +6130,7 @@
               ${state.activeTab !== "settings" ? `<div class="seg">${periodSeg}</div>` : ""}
             </div>
           </header>
-          ${state.error ? `<div class="error-banner" role="alert"><span>${esc(state.error)}</span><button class="more-btn" data-action="refresh" type="button">${esc(tr.retry)}</button></div>` : ""}
+          ${state.error ? `<div class="error-banner" role="alert"><span>${esc(state.error)}</span><button class="more-btn" data-action="refresh" data-refresh-scope="data" type="button">${esc(tr.retry)}</button></div>` : ""}
           ${state.activeTab !== "settings" && state.saveState === "error" ? `<div class="error-banner" role="alert"><span>${esc(tr.settings.saveError)}${state.saveError ? `${state.lang === "zh" ? "：" : ": "}${esc(state.saveError)}` : ""}</span><button class="more-btn" data-action="dismiss-save-err" type="button" aria-label="${esc(tr.dismiss)}">×</button></div>` : ""}
           ${customBar}
           <main id="panel-${state.activeTab}" role="tabpanel" aria-labelledby="tab-${state.activeTab}">${bodyHtml}</main>
@@ -6356,16 +6356,16 @@
         }
       });
 
-      const refreshBtn = mount.querySelector("[data-action='refresh']");
-      if (refreshBtn) {
+      mount.querySelectorAll("[data-action='refresh']").forEach((refreshBtn) => {
         refreshBtn.addEventListener("click", () => {
-          if (state.activeTab === "reconcile") {
+          const scope = refreshBtn.getAttribute("data-refresh-scope") || (state.activeTab === "reconcile" ? "reconcile" : "data");
+          if (scope === "reconcile") {
             void fetchReconcile({ keepScroll: true, fresh: true });
           } else {
             void refresh({ keepScroll: true, fresh: true, kind: "period" });
           }
         });
-      }
+      });
 
       // Reconcile tab interactions (limit-pool pills, plan dropdown, window/ledger selector, sub-tabs, zoom reset, row expand)
       mount.querySelectorAll("[data-recon-limit]").forEach((btn) => {
@@ -6394,17 +6394,6 @@
           renderPreservingFocusAndScroll({ keepScroll: true });
         });
       }
-      mount.querySelectorAll("[data-recon-pool]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const pk = btn.getAttribute("data-recon-pool") || "";
-          if (!pk) return;
-          state.reconPoolKey = pk;
-          if (state.reconWindow === "credits") state.reconWindow = "";
-          state.reconZoom = null;
-          state.reconExpandedEp = null;
-          renderPreservingFocusAndScroll({ keepScroll: true });
-        });
-      });
       mount.querySelectorAll("[data-recon-win]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const w = btn.getAttribute("data-recon-win") || "";
@@ -6439,11 +6428,21 @@
         });
       }
       mount.querySelectorAll("[data-recon-ep]").forEach((row) => {
-        row.addEventListener("click", () => {
+        const toggleEp = () => {
           const k = row.getAttribute("data-recon-ep");
           if (!k) return;
           state.reconExpandedEp = state.reconExpandedEp === k ? null : k;
           renderPreservingFocusAndScroll({ keepScroll: true });
+        };
+        row.addEventListener("click", () => {
+          if (hasActiveSelection()) return;
+          toggleEp();
+        });
+        row.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            toggleEp();
+          }
         });
       });
 
@@ -6452,16 +6451,6 @@
         dismissSaveErrBtn.addEventListener("click", () => {
           state.saveState = "";
           state.saveError = "";
-          renderPreservingFocusAndScroll();
-        });
-      }
-
-      const themeBtn = mount.querySelector("[data-action='theme']");
-      if (themeBtn) {
-        themeBtn.addEventListener("click", () => {
-          const next = isDark() ? "light" : "dark";
-          state.themeOverride = next;
-          document.documentElement.setAttribute("data-theme", next);
           renderPreservingFocusAndScroll();
         });
       }
@@ -6547,30 +6536,32 @@
               y
             );
           };
+          clearPieActive = () => setPieActive(null);
           [...pieSlices, ...pieRows].forEach((el) => {
             const idx = el.getAttribute("data-pie-idx");
             el.addEventListener("mouseenter", (ev) => {
+              isChartHovered = true;
               setPieActive(idx);
               showPieTip(idx, ev.clientX, ev.clientY);
             });
             el.addEventListener("mousemove", (ev) => {
+              isChartHovered = true;
               showPieTip(idx, ev.clientX, ev.clientY);
             });
             el.addEventListener("mouseleave", () => {
-              setPieActive(null);
-              hideTooltip();
+              if (hideTooltip()) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
             });
           });
           pieRows.forEach((row) => {
             const idx = row.getAttribute("data-pie-idx");
             row.addEventListener("focus", () => {
               const r = row.getBoundingClientRect();
+              isChartHovered = true;
               setPieActive(idx);
               showPieTip(idx, r.right, r.top);
             });
             row.addEventListener("blur", () => {
-              setPieActive(null);
-              hideTooltip();
+              if (hideTooltip()) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
             });
           });
         }
@@ -6578,6 +6569,7 @@
 
       mount.querySelectorAll("[data-heat-day]").forEach((cell) => {
         const showHeatTip = (x, y) => {
+          isChartHovered = true;
           const tr = t();
           const d = cell.getAttribute("data-heat-day");
           const rq = cell.getAttribute("data-heat-req");
@@ -6591,13 +6583,16 @@
             x, y
           );
         };
+        const dismissHeatTip = () => {
+          if (hideTooltip()) setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
+        };
         cell.addEventListener("mouseenter", (ev) => showHeatTip(ev.clientX, ev.clientY));
-        cell.addEventListener("mouseleave", hideTooltip);
+        cell.addEventListener("mouseleave", dismissHeatTip);
         cell.addEventListener("focus", () => {
           const r = cell.getBoundingClientRect();
           showHeatTip(r.right, r.top);
         });
-        cell.addEventListener("blur", hideTooltip);
+        cell.addEventListener("blur", dismissHeatTip);
         cell.addEventListener("click", () => {
           const d = cell.getAttribute("data-heat-day");
           if (!d) return;
@@ -6871,6 +6866,9 @@
     mount.addEventListener("pointerdown", (ev) => {
       // Only guard primary button (right-click contextmenu never fires pointerup or focus on macOS)
       if (ev.pointerType === "mouse" && ev.button !== 0) return;
+      if (ev.target && String(ev.target.tagName || "").toUpperCase() === "SELECT") {
+        selectInteracting = true;
+      }
       pointerDownInMount = true;
       if (!windowFocused && typeof document.hasFocus === "function" && document.hasFocus()) {
         windowFocused = true;
@@ -6880,6 +6878,21 @@
         syncBackgroundPollState({ fromResume: true, deferSilentRefresh: true });
       } else if (!windowFocused) {
         extendVisibleGrace();
+      }
+    }, true);
+    mount.addEventListener("keydown", (ev) => {
+      if (!ev.target || String(ev.target.tagName || "").toUpperCase() !== "SELECT") return;
+      if (ev.key === " " || ev.key === "Enter" || ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        selectInteracting = true;
+      } else if (ev.key === "Escape") {
+        selectInteracting = false;
+        setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
+      }
+    }, true);
+    mount.addEventListener("change", (ev) => {
+      if (ev.target && String(ev.target.tagName || "").toUpperCase() === "SELECT") {
+        selectInteracting = false;
+        setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
       }
     }, true);
     const bumpPassiveActivity = () => {
@@ -6936,6 +6949,7 @@
     window.addEventListener("contextmenu", onPointerRelease, true);
     window.addEventListener("dragstart", onPointerRelease, true);
     window.addEventListener("blur", () => {
+      selectInteracting = false;
       onPointerRelease();
       windowFocused = false;
       bgGraceUntil = !document.hidden && mountVisible ? Date.now() + BG_POLL_PAUSE_MS : 0;
@@ -6964,7 +6978,10 @@
         setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
       }
     });
-    mount.addEventListener("focusout", () => {
+    mount.addEventListener("focusout", (ev) => {
+      if (ev.target && String(ev.target.tagName || "").toUpperCase() === "SELECT") {
+        selectInteracting = false;
+      }
       setTimeout(() => { flushDeferredSilentRenderSoon(); }, 0);
     });
     window.addEventListener("scroll", () => {

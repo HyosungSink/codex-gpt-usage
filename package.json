@@ -1,6 +1,6 @@
 {
   "name": "codex-gpt-usage",
-  "version": "1.7.17",
+  "version": "1.8.0",
   "description": "Read-only Magpie page plugin for local Codex GPT TTFT (time-to-first-token), thinking latency, true decode speed, cost estimates, and official quota telemetry without proxying traffic",
   "type": "module",
   "main": "./index.mjs",

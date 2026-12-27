@@ -49,7 +49,7 @@ from typing import Any, Iterator
 from urllib.parse import quote as url_quote
 
 CACHE_VERSION = 3
-PARSER_REV = 5
+PARSER_REV = 6
 HEATMAP_WEEKS = 24
 HEATMAP_DAYS = HEATMAP_WEEKS * 7
 SERIES_BUCKET_THRESHOLD = 4000
@@ -79,7 +79,7 @@ BUFFERED_REASONING_FLUSH_MS = 100
 BUFFERED_REASONING_BURST_TPS = 150
 MIN_VALID_TS_SEC = 946_684_800  # 2000-01-01T00:00:00Z
 MAX_VALID_TS_SEC = 4_102_444_800  # 2100-01-01T00:00:00Z
-QUOTA_TIMELINE_CACHE_VERSION = 3
+QUOTA_TIMELINE_CACHE_VERSION = 4
 QUOTA_TIMELINE_SYNC_BUDGET_SEC = 3.0
 QUOTA_TIMELINE_FLUSH_SEC = 4.0
 QUOTA_TIMELINE_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
@@ -2330,15 +2330,20 @@ def _iter_zst_lines(
     yield from _iter_bounded_chunks_to_lines(_cli_chunks(), cancel_event)
 
 
-def _iter_plain_jsonl_lines(path: Path) -> Iterator[bytes]:
+def _iter_plain_jsonl_lines(
+    path: Path,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[bytes]:
     def _chunks() -> Iterator[bytes]:
         with path.open("rb") as fh:
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
                 b = fh.read(262_144)
                 if not b:
                     break
                 yield b
-    yield from _iter_bounded_chunks_to_lines(_chunks())
+    yield from _iter_bounded_chunks_to_lines(_chunks(), cancel_event)
 
 
 def parse_rollout_file(
@@ -2356,7 +2361,7 @@ def parse_rollout_file(
     """
     is_zst = path.name.endswith(".jsonl.zst")
     try:
-        line_iter = _iter_zst_lines(path, cancel_event) if is_zst else _iter_plain_jsonl_lines(path)
+        line_iter = _iter_zst_lines(path, cancel_event) if is_zst else _iter_plain_jsonl_lines(path, cancel_event)
         records, quotas = _parse_rollout_bytes_iter(line_iter, path, cancel_event=cancel_event)
     except (OSError, RuntimeError):
         if is_zst or raise_on_error:
@@ -2679,14 +2684,14 @@ def _parse_rollout_bytes_iter(
                     acc["has_message"] = True
                     if iid:
                         acc["item_ids"].append(iid)
-                    if ts_ms is not None:
+                    if ts_ms is not None and (acc["last_item_done_ms"] is None or ts_ms > acc["last_item_done_ms"]):
                         acc["last_item_done_ms"] = ts_ms
         elif ptype_s == "reasoning":
             for acc in (tur_acc, tc_acc):
                 acc["has_reasoning"] = True
                 if iid:
                     acc["item_ids"].append(iid)
-                if ts_ms is not None:
+                if ts_ms is not None and (acc["last_item_done_ms"] is None or ts_ms > acc["last_item_done_ms"]):
                     acc["last_item_done_ms"] = ts_ms
         elif ptype_s.endswith("_call"):
             tc_first_abort_candidate_ts = None
@@ -2694,7 +2699,7 @@ def _parse_rollout_bytes_iter(
                 acc["has_tool_call"] = True
                 if iid:
                     acc["item_ids"].append(iid)
-                if ts_ms is not None:
+                if ts_ms is not None and (acc["last_item_done_ms"] is None or ts_ms > acc["last_item_done_ms"]):
                     acc["last_item_done_ms"] = ts_ms
         elif ptype_s.endswith("_call_output"):
             _on_tool_output(ts_ms, ptype_s)
@@ -2733,7 +2738,7 @@ def _parse_rollout_bytes_iter(
                         if rkey not in acc["seen_reasoning_iids"]:
                             acc["seen_reasoning_iids"].add(rkey)
                             acc["reasoning_ms"] += (c_i - s_i)
-                if c_i is not None and c_i > 0:
+                if c_i is not None and c_i > 0 and (acc["last_item_done_ms"] is None or c_i > acc["last_item_done_ms"]):
                     acc["last_item_done_ms"] = c_i
         elif itype == "CommandExecution":
             b_ms = c_i if (c_i is not None and c_i > 0) else ts_ms
@@ -2754,7 +2759,8 @@ def _parse_rollout_bytes_iter(
                         and not last_r.get("has_message")
                         and last_r.get("rollout_first_item_ms") is None
                     ):
-                        last_r["is_compaction"] = True
+                        # Copy-on-write so memoized enrich_record cache (keyed by raw identity) never serves stale speed
+                        rec_list[-1] = {**last_r, "is_compaction": True}
         _set_boundary(ts_ms, "compacted", clear_items=True)
 
     for raw_line in lines_iter:
@@ -2775,10 +2781,14 @@ def _parse_rollout_bytes_iter(
         if m_head is not None:
             if fork_guard.burst_active or (ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand)):
                 ts_head = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
-                if fork_guard.burst_active:
-                    fork_guard.observe_line_ts(ts_head)
                 if ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand):
                     ts_tracker.observe_line_ts(ts_head)
+                    if ts_tracker.cand:
+                        # Flattened-timestamp files stamp every line to one export instant (dt_prev == 0);
+                        # never let ForkReplayGuard wipe legitimate turns/quotas in flattened rollouts.
+                        fork_guard.burst_active = False
+                if fork_guard.burst_active:
+                    fork_guard.observe_line_ts(ts_head)
             ev_b = m_head.group(2)
             if ev_b == b"compacted":
                 ts_fast = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
@@ -2896,10 +2906,12 @@ def _parse_rollout_bytes_iter(
 
         ts_ms = parse_iso_ms(obj.get("timestamp"))
         if m_head is None:
-            if fork_guard.burst_active:
-                fork_guard.observe_line_ts(ts_ms)
             if ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand):
                 ts_tracker.observe_line_ts(ts_ms)
+                if ts_tracker.cand:
+                    fork_guard.burst_active = False
+            if fork_guard.burst_active:
+                fork_guard.observe_line_ts(ts_ms)
         ev_type = obj.get("type")
         if ev_type == "compacted":
             _handle_compacted_event(ts_ms)
@@ -3230,6 +3242,13 @@ def _parse_rollout_bytes_iter(
                     last_item_done_ms=tur_acc["last_item_done_ms"],
                     has_tool_call=tur_acc["has_tool_call"],
                     has_message=tur_acc["has_message"],
+                    is_compaction=(
+                        tur_acc["prev_boundary_kind"] == "compacted"
+                        and tur_acc["prev_boundary_ms"] is not None
+                        and 0 <= (ts_ms - tur_acc["prev_boundary_ms"]) <= 2_000
+                        and not (tur_acc["has_tool_call"] or tur_acc["has_message"] or tur_acc["has_reasoning"])
+                        and tur_acc["first_item_ms"] is None
+                    ),
                     item_ids=list(dict.fromkeys(tur_acc["item_ids"])),
                 )
             )
@@ -3389,13 +3408,14 @@ def enrich_record(
             f_ms = _safe_finite_int(sq_span.get("first_item_ms"))
             sq_exec_ms = _safe_finite_int(sq_span.get("exec_ms"))
             fm_ms_raw = _safe_finite_int(sq_span.get("first_msg_ms"))
+            rl_done_ms = _safe_finite_int(raw.get("rollout_last_item_done_ms"))
             done_cands = [
                 iv
                 for iv in (
                     sq_exec_ms,
                     _safe_finite_int(sq_span.get("last_item_done_ms")),
                     _safe_finite_int(sq_span.get("done_ms")),
-                    _safe_finite_int(raw.get("rollout_last_item_done_ms")),
+                    rl_done_ms,
                 )
                 if iv is not None and s_ms <= iv <= ts_ms + 2000
             ]
@@ -3403,14 +3423,28 @@ def enrich_record(
             # If non-exec tool call only recorded item-added timestamp (sq_done == f_ms < ts_ms), use ts_ms!
             if f_ms is not None and sq_done <= f_ms and ts_ms > f_ms:
                 sq_done = ts_ms
-            # If no explicit completion (exec_ms / resp_id / rollout message or tool item) was recorded,
-            # sq_done only reflects an earlier Reasoning completion or OutputItemAdded start; when
-            # substantial non-reasoning output finished much later at ts_ms, trust ts_ms.
+            # If no explicit completion (exec_ms / resp_id / non-stale rollout item completion) was recorded,
+            # sq_done only reflects an earlier Reasoning completion or OutputItemAdded start (e.g. AgentMessage
+            # with completed_at_ms=null); when substantial non-reasoning output finished much later at ts_ms,
+            # trust ts_ms instead of truncating decode_ms.
+            sq_fi_type = _clean_str(sq_span.get("first_item_type") or "", 32)
+            sq_reas_ms = max(0, _safe_int(sq_span.get("reasoning_ms"), 0))
+            rl_reas_ms = max(0, _safe_int(raw.get("rollout_reasoning_ms"), 0))
+            is_stale_reas_done = (
+                f_ms is not None
+                and sq_fi_type == "reasoning"
+                and sq_done <= f_ms + max(sq_reas_ms, rl_reas_ms) + 50
+            )
             has_explicit_done = (
                 sq_exec_ms is not None
                 or bool(sq_span.get("resp_id"))
-                or has_tc
-                or has_msg
+                or (
+                    (has_tc or has_msg)
+                    and not is_stale_reas_done
+                    and rl_done_ms is not None
+                    and s_ms <= rl_done_ms <= ts_ms + 2000
+                    and (f_ms is None or rl_done_ms > f_ms)
+                )
             )
             if (
                 not has_explicit_done
@@ -3424,10 +3458,10 @@ def enrich_record(
                 send_ms = s_ms
                 done_ms = sq_done
                 first_item_ms = f_ms
-                first_item_type = _clean_str(sq_span.get("first_item_type") or "", 32)
+                first_item_type = sq_fi_type
                 if fm_ms_raw is not None and s_ms <= fm_ms_raw <= done_ms + 500:
                     first_msg_ms = fm_ms_raw
-                thinking_ms = max(0, _safe_int(sq_span.get("reasoning_ms"), 0))
+                thinking_ms = sq_reas_ms
                 timing_source = "sqlite_log"
 
     # Candidate 2: Rollout plaintext fallback (only used when SQLite exact span unavailable)
@@ -3441,23 +3475,27 @@ def enrich_record(
             done_ms = ts_ms
             d_cand = _safe_finite_int(raw.get("rollout_last_item_done_ms"))
             rm_ms = _safe_finite_int(raw.get("rollout_first_msg_ms"))
-            if d_cand is not None and prev_b <= d_cand <= ts_ms:
-                done_ms = d_cand
-            if (
-                not has_tc
-                and not has_msg
-                and ans_t >= 20
-                and done_ms < ts_ms - 500
-                and (rm_ms is None or done_ms <= rm_ms + 500)
-            ):
-                done_ms = ts_ms
+            thinking_ms = max(0, _safe_int(raw.get("rollout_reasoning_ms"), 0))
             if rf_ms is not None and prev_b <= rf_ms <= ts_ms:
                 first_item_ms = rf_ms
                 first_item_type = _clean_str(raw.get("rollout_first_item_type") or "", 32)
                 timing_source = "rollout"
             if rm_ms is not None and prev_b <= rm_ms <= ts_ms:
                 first_msg_ms = rm_ms
-            thinking_ms = max(0, _safe_int(raw.get("rollout_reasoning_ms"), 0))
+            if d_cand is not None and prev_b <= d_cand <= ts_ms:
+                done_ms = d_cand
+            is_stale_reas_done = (
+                first_item_ms is not None
+                and first_item_type == "reasoning"
+                and done_ms <= first_item_ms + thinking_ms + 50
+            )
+            if (
+                ((not has_tc and not has_msg) or is_stale_reas_done)
+                and ans_t >= 20
+                and done_ms < ts_ms - 500
+                and (rm_ms is None or done_ms <= rm_ms + 500)
+            ):
+                done_ms = ts_ms
             if timing_source == "none":
                 timing_source = "rollout_dur_only"
 
@@ -4263,25 +4301,29 @@ class HistColumnStore:
                     send_ms = prev_b
                     d_cand = row[20]
                     rm_ms = row[18]
-                    if d_cand is not None and prev_b <= d_cand <= ts_ms:
-                        done_ms = d_cand
-                    if (
-                        not has_tc
-                        and not has_msg
-                        and ans_t >= 20
-                        and done_ms < ts_ms - 500
-                        and (rm_ms is None or done_ms <= rm_ms + 500)
-                    ):
-                        done_ms = ts_ms
                     rf_ms = row[16]
+                    r_ms = row[19]
+                    thinking_ms = r_ms if r_ms > 0 else 0
                     if rf_ms is not None and prev_b <= rf_ms <= ts_ms:
                         first_item_ms = rf_ms
                         first_item_type = row[17]
                         tsrc_code = 1
                     if rm_ms is not None and prev_b <= rm_ms <= ts_ms:
                         first_msg_ms = rm_ms
-                    r_ms = row[19]
-                    thinking_ms = r_ms if r_ms > 0 else 0
+                    if d_cand is not None and prev_b <= d_cand <= ts_ms:
+                        done_ms = d_cand
+                    is_stale_reas_done = (
+                        first_item_ms is not None
+                        and first_item_type == "reasoning"
+                        and done_ms <= first_item_ms + thinking_ms + 50
+                    )
+                    if (
+                        ((not has_tc and not has_msg) or is_stale_reas_done)
+                        and ans_t >= 20
+                        and done_ms < ts_ms - 500
+                        and (rm_ms is None or done_ms <= rm_ms + 500)
+                    ):
+                        done_ms = ts_ms
                     if tsrc_code == 0:
                         tsrc_code = 2
 
@@ -5842,25 +5884,29 @@ def _enrich_packed_hist_rows(
                 send_ms = prev_b
                 d_cand = row[20]
                 rm_ms = row[18]
-                if d_cand is not None and prev_b <= d_cand <= ts_ms:
-                    done_ms = d_cand
-                if (
-                    not has_tc
-                    and not has_msg
-                    and ans_t >= 20
-                    and done_ms < ts_ms - 500
-                    and (rm_ms is None or done_ms <= rm_ms + 500)
-                ):
-                    done_ms = ts_ms
                 rf_ms = row[16]
+                r_ms = row[19]
+                thinking_ms = r_ms if r_ms > 0 else 0
                 if rf_ms is not None and prev_b <= rf_ms <= ts_ms:
                     first_item_ms = rf_ms
                     first_item_type = row[17]
                     timing_source = "rollout"
                 if rm_ms is not None and prev_b <= rm_ms <= ts_ms:
                     first_msg_ms = rm_ms
-                r_ms = row[19]
-                thinking_ms = r_ms if r_ms > 0 else 0
+                if d_cand is not None and prev_b <= d_cand <= ts_ms:
+                    done_ms = d_cand
+                is_stale_reas_done = (
+                    first_item_ms is not None
+                    and first_item_type == "reasoning"
+                    and done_ms <= first_item_ms + thinking_ms + 50
+                )
+                if (
+                    ((not has_tc and not has_msg) or is_stale_reas_done)
+                    and ans_t >= 20
+                    and done_ms < ts_ms - 500
+                    and (rm_ms is None or done_ms <= rm_ms + 500)
+                ):
+                    done_ms = ts_ms
                 if timing_source == "none":
                     timing_source = "rollout_dur_only"
 
@@ -6083,25 +6129,29 @@ def _enrich_packed_hist_row(
             send_ms = prev_b
             d_cand = row[20]
             rm_ms = row[18]
-            if d_cand is not None and prev_b <= d_cand <= ts_ms:
-                done_ms = d_cand
-            if (
-                not has_tc
-                and not has_msg
-                and ans_t >= 20
-                and done_ms < ts_ms - 500
-                and (rm_ms is None or done_ms <= rm_ms + 500)
-            ):
-                done_ms = ts_ms
             rf_ms = row[16]
+            r_ms = row[19]
+            thinking_ms = r_ms if r_ms > 0 else 0
             if rf_ms is not None and prev_b <= rf_ms <= ts_ms:
                 first_item_ms = rf_ms
                 first_item_type = row[17]
                 timing_source = "rollout"
             if rm_ms is not None and prev_b <= rm_ms <= ts_ms:
                 first_msg_ms = rm_ms
-            r_ms = row[19]
-            thinking_ms = r_ms if r_ms > 0 else 0
+            if d_cand is not None and prev_b <= d_cand <= ts_ms:
+                done_ms = d_cand
+            is_stale_reas_done = (
+                first_item_ms is not None
+                and first_item_type == "reasoning"
+                and done_ms <= first_item_ms + thinking_ms + 50
+            )
+            if (
+                ((not has_tc and not has_msg) or is_stale_reas_done)
+                and ans_t >= 20
+                and done_ms < ts_ms - 500
+                and (rm_ms is None or done_ms <= rm_ms + 500)
+            ):
+                done_ms = ts_ms
             if timing_source == "none":
                 timing_source = "rollout_dur_only"
 
@@ -6231,6 +6281,7 @@ def _unpack_raw_record_one(row: tuple[Any, ...] | list[Any]) -> dict[str, Any]:
         "rollout_last_item_done_ms": row[20],
         "has_tool_call": bool(flags & 1),
         "has_message": bool(flags & 2),
+        "is_compaction": bool(flags & 4),
         "item_ids": list(row[22]) if row[22] else [],
     }
 
@@ -6425,12 +6476,15 @@ class ZstRolloutCache:
             # Selective migration:
             # - rev < 4: re-parse older legacy token_count files (empty response_id)
             # - rev < 5: re-parse only files containing candidate server-side compaction records
+            # - rev 4..5: re-parse empty entries (flattened-ts forked rollouts previously wiped by ForkReplayGuard)
             if shard_rev < 4 and rows and not rows[0][3]:
                 continue
             if shard_rev < 5 and rows and any(
                 (r[21] & 3) == 0 and r[16] is None and r[13] == 0 and r[12] >= 1000 and r[9] >= 50_000
                 for r in rows
             ):
+                continue
+            if 4 <= shard_rev < 6 and not rows:
                 continue
             quotas = ent.get("quotas")
             if not isinstance(quotas, dict):
@@ -7729,7 +7783,7 @@ def _extract_quota_transitions_from_file(
         need_head_ts = (
             ts_tracker.first_ts is None
             or ts_tracker.cand
-            or (fork_guard.burst_active and (line_num <= 2 or fork_guard.is_forked or fork_guard.has_ancestor_meta))
+            or fork_guard.burst_active
         )
         if need_head_ts:
             m_head = _RE_LINE_HEAD_B.match(raw[:256])
@@ -7738,7 +7792,7 @@ def _extract_quota_transitions_from_file(
             if m_head is not None:
                 ts_fast = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
                 ev_fast = m_head.group(2)
-            elif line_num <= 2 and b'"timestamp"' in raw[:512] and len(raw) <= MAX_ROLLOUT_LINE_BYTES:
+            elif b'"timestamp"' in raw[:512] and len(raw) <= MAX_ROLLOUT_LINE_BYTES:
                 try:
                     head_obj = json.loads(raw)
                     if isinstance(head_obj, dict):
@@ -7749,7 +7803,11 @@ def _extract_quota_transitions_from_file(
                     pass
             if ts_tracker.first_ts is None or ts_tracker.cand:
                 ts_tracker.observe_line_ts(ts_fast)
-            if fork_guard.burst_active and (line_num <= 2 or fork_guard.is_forked or fork_guard.has_ancestor_meta):
+                if ts_tracker.cand:
+                    # Flattened-timestamp rollouts stamp every line to one export instant (dt_prev == 0);
+                    # disable ForkReplayGuard so legitimate quota transitions are never wiped.
+                    fork_guard.burst_active = False
+            if fork_guard.burst_active:
                 fork_guard.observe_line_ts(ts_fast)
                 if ev_fast == b"session_meta" and len(raw) <= MAX_ROLLOUT_LINE_BYTES:
                     try:
@@ -7762,9 +7820,6 @@ def _extract_quota_transitions_from_file(
                             )
                     except (ValueError, UnicodeDecodeError):
                         pass
-            elif line_num == 2 and not fork_guard.is_forked and not fork_guard.has_ancestor_meta:
-                # Non-forked file without an ancestor session_meta on L2: stop burst tracking for zero overhead
-                fork_guard.burst_active = False
         if b'"rate_limits"' not in raw:
             return
         if len(raw) > MAX_ROLLOUT_LINE_BYTES:
@@ -7853,11 +7908,10 @@ def _extract_quota_transitions_from_file(
                 return []
             _consume_line(raw)
     else:
-        with path.open("rb") as fh:
-            for raw in fh:
-                if cancel_event is not None and cancel_event.is_set():
-                    return []
-                _consume_line(raw)
+        for raw in _iter_plain_jsonl_lines(path, cancel_event=cancel_event):
+            if cancel_event is not None and cancel_event.is_set():
+                return []
+            _consume_line(raw)
 
     if cand_raw_rows:
         use_remap = ts_tracker.is_flattened and ts_tracker.fn_ms is not None
@@ -8104,7 +8158,7 @@ class QuotaTimelineCache:
     def _ensure_bg_thread_locked(self) -> None:
         if not self._allow_background or self._stop_event.is_set():
             return
-        if self._bg_thread is not None and self._bg_thread.is_alive():
+        if self._bg_running and self._bg_thread is not None and self._bg_thread.is_alive():
             self._wake_event.set()
             return
         self._bg_running = True
@@ -8155,6 +8209,10 @@ class QuotaTimelineCache:
                 self._save_disk()
             with self._lock:
                 self._bg_running = False
+                if self._bg_thread is threading.current_thread():
+                    self._bg_thread = None
+                if self._bg_queue and not self._stop_event.is_set() and not self._cancel_event.is_set():
+                    self._ensure_bg_thread_locked()
 
     def collect_events(
         self,
@@ -9142,6 +9200,7 @@ def build_codex_reconciliation(
         latest_bal_ts: int = credit_raw[-1][0]
         total_cred_spent = 0.0
         total_cred_cost = 0.0
+        total_cred_priced_cost = 0.0
         total_cred_priced_spent = 0.0
         total_cred_reqs = 0
         total_cred_toks = 0
@@ -9213,6 +9272,7 @@ def build_codex_reconciliation(
                 total_cred_toks += toks_n
                 total_cred_cost += cost_s
                 if fully_priced and cost_s > 0:
+                    total_cred_priced_cost += cost_s
                     total_cred_priced_spent += delta_c
                     if delta_c >= 0.05 and upc is not None:
                         upc_samples.append(upc)
@@ -9244,7 +9304,7 @@ def build_codex_reconciliation(
             c_pts.append([c_seq[-1][0], round(lwm_bal if lwm_bal is not None else latest_bal, 4), 0.0, 0.0, None, 0, 0, False])
 
         if total_cred_spent > 1e-6 or c_eps:
-            avg_upc = round(total_cred_cost / total_cred_priced_spent, 5) if (total_cred_priced_spent > 1e-4 and total_cred_cost > 0) else None
+            avg_upc = round(total_cred_priced_cost / total_cred_priced_spent, 5) if (total_cred_priced_spent > 1e-4 and total_cred_priced_cost > 0) else None
             med_upc = round(_percentile(sorted(upc_samples), 0.5), 5) if upc_samples else avg_upc
             eff_upc = med_upc or avg_upc
             if len(c_pts) > 400:
@@ -10989,6 +11049,8 @@ class CodexUsageStore:
         if use_sqlite and unique_recent:
             primary_sq_ok = sqlite_status.get("mode") != "missing"
             for idx, (src_id, raw) in enumerate(unique_recent):
+                if raw.get("is_compaction"):
+                    continue
                 sq_store = self._sqlite_store if (src_id == "primary" and primary_sq_ok) else self._extra_sqlite_stores.get(src_id)
                 if sq_store is None:
                     continue
@@ -11007,7 +11069,7 @@ class CodexUsageStore:
                     if sid is not None:
                         cons.add(sid)
             for idx, (src_id, raw) in enumerate(unique_recent):
-                if matched_spans[idx] is not None:
+                if matched_spans[idx] is not None or raw.get("is_compaction"):
                     continue
                 sq_store = self._sqlite_store if (src_id == "primary" and primary_sq_ok) else self._extra_sqlite_stores.get(src_id)
                 if sq_store is None:
