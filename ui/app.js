@@ -2651,7 +2651,6 @@
             <div class="kpi-perf-col">
               <div class="kpi-head">
                 <span class="kpi-label">${esc(tr.kpi.ttft)}</span>
-                <span class="kpi-pill num">${esc(covPct)}</span>
               </div>
               <div class="kpi-value accent num">${esc(fmtSec(tot.avg_ttft_ms, state.lang))}</div>
               <div class="kpi-sub kpi-sub-list num">${tr.kpi.ttftSub(tot.sqlite_ttft_count || 0, tot.rollout_ttft_count || 0, covPct).map((ln) => `<div class="kpi-sub-item">${esc(ln)}</div>`).join("")}</div>
@@ -2659,7 +2658,6 @@
             <div class="kpi-perf-col">
               <div class="kpi-head">
                 <span class="kpi-label">${esc(tr.kpi.speedTitle)}</span>
-                <span class="kpi-pill num">${esc(pct(tot.cache_hit || 0))}</span>
               </div>
               <div class="kpi-value num">${esc(fmtSpeed(tot.avg_speed, "decode", state.lang))}</div>
               <div class="kpi-sub kpi-sub-list num">${tr.kpi.speedSub(fmtSec(tot.avg_duration_ms, state.lang), pct(tot.cache_hit || 0), tot.speed_count || 0).map((ln) => `<div class="kpi-sub-item">${esc(ln)}</div>`).join("")}</div>
