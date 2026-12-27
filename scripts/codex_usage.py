@@ -50,7 +50,7 @@ from urllib.parse import quote as url_quote
 
 CACHE_VERSION = 3
 PARSER_REV = 5
-HEATMAP_WEEKS = 32
+HEATMAP_WEEKS = 24
 HEATMAP_DAYS = HEATMAP_WEEKS * 7
 SERIES_BUCKET_THRESHOLD = 4000
 SERIES_TARGET_TIME_SLOTS = 1200
@@ -13038,7 +13038,7 @@ def _build_heatmap(
     *,
     ts_list: list[int] | None = None,
 ) -> dict[str, Any]:
-    # Align 32-week calendar cleanly to today-ending 224 days, slicing via bisect when sorted ts_list is available
+    # Align 24-week calendar cleanly to today-ending 168 days, slicing via bisect when sorted ts_list is available
     end_d = now_local.date()
     start_d = end_d - timedelta(days=HEATMAP_DAYS - 1)
     start_ms = _local_midnight_ms(start_d.year, start_d.month, start_d.day)

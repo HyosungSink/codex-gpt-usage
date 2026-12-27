@@ -2875,19 +2875,19 @@ console.log("R5_ALL_OK");
                 self.assertEqual(saved_cache.get("parser_rev"), module.PARSER_REV)
             finally:
                 self._restore_env(old_env)
-        # Verify bucket-aware idleThresholdMs in ui/app.js (v1.3.11) and 32-week heatmap (v1.3.12)
+        # Verify bucket-aware idleThresholdMs in ui/app.js (v1.3.11) and 24-week heatmap (v1.7.9)
         app_src = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
         self.assertIn("dec.bucketed", app_src)
         self.assertIn("(rawSpanMs / 1200) * 3.0", app_src)
-        self.assertIn("近 32 周活跃", app_src)
-        self.assertIn("32W Activity", app_src)
+        self.assertIn("近 24 周活跃", app_src)
+        self.assertIn("24W Activity", app_src)
         now_dt = datetime.now().astimezone()
         hm_direct = module._build_heatmap([], now_dt)
         hm_merged = module._build_heatmap_merged({}, [], now_dt)
-        self.assertEqual(hm_direct["weeks"], 32)
-        self.assertEqual(len(hm_direct["days"]), 224)
-        self.assertEqual(hm_merged["weeks"], 32)
-        self.assertEqual(len(hm_merged["days"]), 224)
+        self.assertEqual(hm_direct["weeks"], 24)
+        self.assertEqual(len(hm_direct["days"]), 168)
+        self.assertEqual(hm_merged["weeks"], 24)
+        self.assertEqual(len(hm_merged["days"]), 168)
 
         # Verify v1.3.13 fused _aggregate_and_bucket_series exact equivalence vs _aggregate_records + _build_series
         base_ms = 1798000000_000

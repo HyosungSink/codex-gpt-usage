@@ -72,7 +72,7 @@
         quotaReset: (s) => `${s} 重置`,
         quotaExpired: "已重置",
         quotaUpdated: (s) => `本地快照 ${s}`,
-        heatmapTitle: "近 32 周活跃",
+        heatmapTitle: "近 24 周活跃",
         less: "少",
         more: "多",
       },
@@ -472,7 +472,7 @@
         quotaReset: (s) => `Resets ${s}`,
         quotaExpired: "Reset",
         quotaUpdated: (s) => `Snapshot ${s}`,
-        heatmapTitle: "32W Activity",
+        heatmapTitle: "24W Activity",
         less: "Less",
         more: "More",
       },
@@ -2712,7 +2712,7 @@
         quotaHtml = `<div class="quota-box">${rows}${updTxt}</div>`;
       }
 
-      const hmDays = data.heatmap?.days || [];
+      const hmDays = (data.heatmap?.days || []).slice(-168);
       const hmCols = Math.max(1, Math.ceil(hmDays.length / 7));
       const hmTotalReqs = hmDays.reduce((acc, d) => acc + (Number(d.requests) || 0), 0);
       const maxHm = hmDays.reduce((mx, d) => Math.max(mx, Number(d.tokens || 0)), 0);
