@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.8.3] - 2026-12-29
+
+### Round 7 全栈审查加固（30 项：SQLite/解析/四路一致、离线与后台缓存、对账引擎抗抖动、服务 IPC 与前端图表）
+- **SQLite 时序、解析器与四路一致性（`scripts/codex_usage.py`）**：
+  - 修复跨用户只读 WAL 的 `immutable=1` 安全回退因恒检测侧车而永远返回 `trust_snapshot=False` 的失效缺陷；
+  - 将 `trailing_reasoning` 持久化写入打包 `flags`（bit 3）并在 4 条富化路径与 SQLite 路径同步生效，修复 >15 天 `strip_old_item_ids=True`、长回合 `item_ids>=24` 及「先工具调用后中断」场景下 `done_ms` 恢复失效的问题；
+  - `SqliteTimingStore._ingest_rows` 禁止匿名或重复 `last_model_response_id` 劫持未吐首字的活跃 span，HTTP 重试保留 `pending_meta`，`_resp_index` 按质量优先级防残缺 span 覆写；
+  - `lookup_with_id` Step 1 校验 `thread_id`/`response_id`、Step 4 校验 OpenAI ID 前缀，多源重复 rollout 支持回退查已同步源的精确 SQLite 时序；
+  - `_ForkReplayGuard` 为无祖先 `session_meta` 的 `forked_from_id` 会话补齐 `token_usage_record` 开场回放剥离；
+  - 增量尾读解析器 `_parse_rollout_file_incremental` 增加 `_tainted` 标记与 `OSError` 清理，杜绝中途 I/O 失败留下半修改状态导致重复计数，并收紧半行偏移校验；
+  - Rollout 快路径正则 `_extract_pref_id_b` 严格优先提取 `"id"` 再回退 `"call_id"`，对齐 `json.loads`。
+- **缓存保活、后台索引与对账引擎（`scripts/codex_usage.py`）**：
+  - 扩展 `.codex` 目录暂时离线/未挂载及对账关闭 `include_zst` 时不再误删既有磁盘分片与时间线缓存；
+  - `QuotaTimelineCache._index_one_file` 捕获 `ZstdError` 等全部解压异常并隔离坏文件；`collect_events` 在后台索引运行中不再同步阻塞 IPC worker 3 秒并采用队列合并；
+  - `ZstRolloutCache` 新增 `_evict_gen` 使 `_zst_meta_val` 及时释放已驱逐的历史 `rows` 内存；后台索引期间不复用旧 `hist_summary_hash` 加载过期 `ReconHistStore`；
+  - 对账引擎支持按 `resets_at` 聚类防止多账号同套餐假重置与成本混算、`credits_ledger` 过滤 30 分钟瞬时回弹并采用前序 LWM 锚点、超 400 点折叠求和且按计价类别隔离、`query_reconcile` 生效 `source` 过滤、裁剪周期锚点视觉钳位并动态扩展 `30d`/老 Credit 用量回溯窗口；
+  - `_safe_error_text` 扩展覆盖无引号含空格路径与更多根目录，`_format_quota` 正确标注 `30d` 窗口。
+- **Node 服务与前端 UI（`service.mjs` / `ui/app.js`）**：
+  - `service.mjs` 写入 stdin 前校验 64 KB 上限（超限即时返回 HTTP 413）、处理 `id: null` worker 错误帧不再挂死 60s，并补齐 `POST /api/settings` `readJsonBody` 错误脱敏；
+  - `ui/app.js` 切断对账页对 `state.data.zst` 的 3 秒无限轮询（恢复空闲休眠）、对齐 Credits 累计曲线与缩放 KPI 纯计价口径、过期缩放自动清 `state.reconZoom`、保存设置时中止在途对账请求、修复「请求明细」Tab 重拉与单点底部曲线/折叠标记重叠及倒置自定义日期归一化。
+
+---
+
 ## [1.8.2] - 2026-12-28
 
 ### 解码测速三大根因加固（缓冲突发护栏 + 跨线程 SQLite 防串线 + 中断流耗时恢复）

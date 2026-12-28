@@ -1747,7 +1747,7 @@
         bgPauseTimer = null;
         if (!isForegroundActive()) {
           bgPaused = true;
-          const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+          const isZstIndexing = Boolean(state.activeTab !== "reconcile" && state.data?.zst?.indexing && state.data.zst.pending_files > 0);
           const isReconIndexing = Boolean(state.activeTab === "reconcile" && state.reconcileData?.timeline_status?.indexing && state.reconcileData.timeline_status.pending_files > 0);
           if (!isZstIndexing && !isReconIndexing) {
             clearTimeout(autoRefreshTimer);
@@ -1779,7 +1779,7 @@
         bgPaused = true;
         pointerDownInMount = false;
         pendingPointerResume = false;
-        const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+        const isZstIndexing = Boolean(state.activeTab !== "reconcile" && state.data?.zst?.indexing && state.data.zst.pending_files > 0);
         const isReconIndexing = Boolean(state.activeTab === "reconcile" && state.reconcileData?.timeline_status?.indexing && state.reconcileData.timeline_status.pending_files > 0);
         if (!isZstIndexing && !isReconIndexing) {
           clearTimeout(autoRefreshTimer);
@@ -1847,7 +1847,7 @@
     function scheduleAutoRefresh() {
       clearTimeout(autoRefreshTimer);
       autoRefreshTimer = null;
-      const isZstIndexing = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+      const isZstIndexing = Boolean(state.activeTab !== "reconcile" && state.data?.zst?.indexing && state.data.zst.pending_files > 0);
       const isReconIndexing = Boolean(state.activeTab === "reconcile" && state.reconcileData?.timeline_status?.indexing && state.reconcileData.timeline_status.pending_files > 0);
       const anyIndexing = isZstIndexing || isReconIndexing;
       if ((document.hidden || bgPaused) && !anyIndexing) return;
@@ -1856,7 +1856,7 @@
       const effectiveSec = anyIndexing ? (sec > 0 ? Math.min(sec, 3) : 3) : sec;
       autoRefreshTimer = setTimeout(() => {
         autoRefreshTimer = null;
-        const stillZst = Boolean(state.data?.zst?.indexing && state.data.zst.pending_files > 0);
+        const stillZst = Boolean(state.activeTab !== "reconcile" && state.data?.zst?.indexing && state.data.zst.pending_files > 0);
         const stillRecon = Boolean(state.activeTab === "reconcile" && state.reconcileData?.timeline_status?.indexing && state.reconcileData.timeline_status.pending_files > 0);
         const stillIndexing = stillZst || stillRecon;
         if ((document.hidden || bgPaused) && !stillIndexing) return;
@@ -2248,6 +2248,11 @@
         }
         state.reconcileData = payload;
         state.reconcileKey = reqKey;
+        if (payload.period) state.period = payload.period;
+        if (payload.period === "custom") {
+          if (payload.start_date) state.customStart = payload.start_date;
+          if (payload.end_date) state.customEnd = payload.end_date;
+        }
         lastReconcileFp = nextFp;
         state.reconcileLoading = false;
         reconcileSilentInFlight = false;
@@ -2453,6 +2458,13 @@
         const canRenderNow = !isEditableFocused() && !searchComposing && !pointerDownInMount;
         let triggeredReload = false;
         if (batchNeedsReload) {
+          reconcileFetchSeq += 1;
+          if (activeReconcileCtrl) {
+            try { activeReconcileCtrl.abort(); } catch {}
+            activeReconcileCtrl = null;
+          }
+          state.reconcileLoading = false;
+          reconcileSilentInFlight = false;
           reconcileCache.clear();
           state.reconcileKey = "";
           state.reconcileData = null;
@@ -4423,7 +4435,7 @@
             deductCnt: Number(credits.deduction_count || 0),
           };
         }
-        let spent = 0, cost = 0, pricedSpent = 0, reqs = 0, toks = 0, deductCnt = 0;
+        let spent = 0, cost = 0, pricedSpent = 0, pricedCost = 0, reqs = 0, toks = 0, deductCnt = 0;
         const upcs = [];
         for (const p of pts) {
           const ts = p[0];
@@ -4438,12 +4450,13 @@
             toks += Number(p[6] || 0);
             if (p[4] != null && c > 0) {
               pricedSpent += dc;
+              pricedCost += c;
               if (dc >= 0.05) upcs.push(Number(p[4]));
             }
           }
         }
         upcs.sort((a, b) => a - b);
-        const avgUpc = pricedSpent > 1e-4 && cost > 0 ? cost / pricedSpent : null;
+        const avgUpc = pricedSpent > 1e-4 && pricedCost > 0 ? pricedCost / pricedSpent : null;
         const medUpc = upcs.length ? upcs[Math.floor(upcs.length / 2)] : avgUpc;
         const effUpc = medUpc || avgUpc;
         return {
@@ -4642,6 +4655,19 @@
         const active = w === selWin;
         return `<button class="seg-btn${active ? " active" : ""}" data-recon-win="${esc(w)}" aria-pressed="${active ? "true" : "false"}" type="button">${esc(r.winLabel(w))}</button>`;
       }).join("");
+
+      const activePts = isCredits ? (credits?.points || []) : (activeSeries?.points || []);
+      if (state.reconZoom && activePts.length >= 2) {
+        const fs0 = activePts[0][0];
+        const fe0 = activePts[activePts.length - 1][0];
+        const d0 = Math.max(fs0, state.reconZoom.start);
+        const d1 = Math.min(fe0, state.reconZoom.end);
+        if (d1 <= d0 + 1000) {
+          state.reconZoom = null;
+        }
+      } else if (state.reconZoom && activePts.length < 2) {
+        state.reconZoom = null;
+      }
 
       const stats = computeReconRangeStats(activeSeries, credits, selWin, state.reconZoom);
       const kpiHtml = stats ? `<div class="recon-kpi-grid" id="recon-kpi-strip">${renderReconKpiStripInner(stats, tr)}</div>` : "";
@@ -5030,6 +5056,11 @@
       if (viewState.domEnd <= viewState.domStart + 1000) {
         viewState.domStart = fullStart;
         viewState.domEnd = fullEnd;
+        if (state.reconZoom) {
+          state.reconZoom = null;
+          const pill = mount.querySelector("#recon-zoom-pill");
+          if (pill) pill.hidden = true;
+        }
       }
 
       const drawBrush = () => {
@@ -5315,15 +5346,17 @@
           for (const p of vis) {
             if (p[0] < domStart || p[0] > domEnd) continue;
             if (p[2] > 0) {
-              cumCr += Number(p[2]);
-              cumC += Number(p[3] || 0);
-              if (cumCr >= 0.2 && cumC > 0) {
-                const cumRate = cumC / cumCr;
-                botSeriesPts.push({ ts: p[0], val: cumRate, winId: 0 });
-                viewState.cumUpcByTs.set(p[0], cumRate);
-              }
-              if (p[4] != null && p[2] >= 0.05) {
-                diamondPts.push({ ts: p[0], val: Number(p[4]) });
+              if (p[4] != null && Number(p[3] || 0) > 0) {
+                cumCr += Number(p[2]);
+                cumC += Number(p[3]);
+                if (cumCr >= 0.2 && cumC > 0) {
+                  const cumRate = cumC / cumCr;
+                  botSeriesPts.push({ ts: p[0], val: cumRate, winId: 0 });
+                  viewState.cumUpcByTs.set(p[0], cumRate);
+                }
+                if (p[2] >= 0.05) {
+                  diamondPts.push({ ts: p[0], val: Number(p[4]) });
+                }
               }
             }
           }
@@ -5412,27 +5445,53 @@
           ctx.restore();
         }
 
-        // Cumulative implied curve (segmented cleanly per window!)
+        // Cumulative implied curve (segmented cleanly per window; render visible dot for 1-point windows!)
         if (botSeriesPts.length >= 1) {
           ctx.strokeStyle = colImplied;
           ctx.lineWidth = 2;
           let prevWin = null;
           ctx.beginPath();
           let openPath = false;
+          let segCount = 0;
+          let lastBx = 0;
+          let lastBy = 0;
+          const flushBotSeg = () => {
+            if (!openPath) return;
+            if (segCount === 1) {
+              ctx.beginPath();
+              ctx.arc(lastBx, lastBy, 3.4, 0, Math.PI * 2);
+              ctx.fillStyle = colImplied;
+              ctx.fill();
+              ctx.strokeStyle = colSurface;
+              ctx.lineWidth = 1.2;
+              ctx.stroke();
+              ctx.strokeStyle = colImplied;
+              ctx.lineWidth = 2;
+            } else {
+              ctx.stroke();
+            }
+          };
           for (let i = 0; i < botSeriesPts.length; i++) {
             const bp = botSeriesPts[i];
             const bx = xOf(bp.ts);
             const by = yBot(bp.val);
             if (prevWin !== bp.winId || bp.isReset) {
-              if (openPath) { ctx.stroke(); ctx.beginPath(); }
+              flushBotSeg();
+              ctx.beginPath();
               ctx.moveTo(bx, by);
               openPath = true;
+              segCount = 1;
+              lastBx = bx;
+              lastBy = by;
               prevWin = bp.winId;
             } else {
               ctx.lineTo(bx, by);
+              segCount += 1;
+              lastBx = bx;
+              lastBy = by;
             }
           }
-          if (openPath) ctx.stroke();
+          flushBotSeg();
         }
 
         // Settled segment diamond markers
@@ -5472,9 +5531,16 @@
           ctx.font = "600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
           ctx.fillStyle = colAxis;
           ctx.textAlign = "center";
-          for (const br of breaks) {
+          const topBreaks = breaks.length > 10
+            ? [...breaks].sort((a, b) => (b.x1 - b.x0) - (a.x1 - a.x0)).slice(0, 10).sort((a, b) => a.x0 - b.x0)
+            : breaks;
+          let lastBrX = -Infinity;
+          for (const br of topBreaks) {
             const cx = (br.x0 + br.x1) / 2;
+            if (cx - lastBrX < 28) continue;
+            if (tickCenters.some((tc) => Math.abs(tc - cx) < 28)) continue;
             ctx.fillText("//", cx, botY1 + 10);
+            lastBrX = cx;
           }
           ctx.restore();
         }
@@ -6313,9 +6379,16 @@
               }
             }
             if (next === "requests" && needsServerRefetch(state.data)) {
+              const sourceDrift = Boolean(state.data && (state.data.source_filter || "") !== (state.selectedSource || ""));
+              const refKey = `refetch|${state.period}|${state.customStart}|${state.customEnd}|${state.selectedSource}|${state.selectedModel || ""}|${state.search.trim()}`;
+              lastWindowFetchKey = refKey;
               state.page = 1;
               state.fetchOffset = 0;
-              void refresh({ keepScroll: false, kind: "filter" });
+              state.loading = true;
+              deferredSilentRender = false;
+              deferredSettingsRender = false;
+              renderPreservingFocusAndScroll({ keepScroll: false });
+              void refresh({ keepScroll: false, kind: sourceDrift ? "period" : "filter" });
               return;
             }
             deferredSilentRender = false;
@@ -6384,8 +6457,9 @@
         const rawS = mount.querySelector("#custom-start")?.value?.trim() || "";
         const rawE = mount.querySelector("#custom-end")?.value?.trim() || "";
         if (!rawS && !rawE) return;
-        const s = rawS || rawE;
-        const e = rawE || rawS;
+        const s0 = rawS || rawE;
+        const e0 = rawE || rawS;
+        const [s, e] = s0 <= e0 ? [s0, e0] : [e0, s0];
         state.period = "custom";
         state.customStart = s;
         state.customEnd = e;

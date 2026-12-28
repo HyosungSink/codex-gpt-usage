@@ -227,9 +227,9 @@ _RE_LOGS_DB_NAME = re.compile(r"^logs_(\d+)\.sqlite$")
 _RE_ISO_PARTS = re.compile(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$")
 _RE_TZ_COMPACT = re.compile(r"^([+-]\d{2})(\d{2})$")
 _RE_TZ_HOUR = re.compile(r"^([+-]\d{2})$")
-_ABS_PATH_PREFIX = r"(?:/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library)/|[A-Za-z]:[/\\])"
+_ABS_PATH_PREFIX = r"(?:/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|root|srv|Library|usr|data|media|proc|sys|dev|bin|sbin|Applications|System|nix|run)/|[A-Za-z]:[/\\])"
 _RE_ABS_PATH = re.compile(
-    rf"""(?:'{_ABS_PATH_PREFIX}(?:\\.|[^'\r\n])*'?|"{_ABS_PATH_PREFIX}(?:\\.|[^"\r\n])*"?|{_ABS_PATH_PREFIX}[^\s:'",)]+)"""
+    rf"""(?:'{_ABS_PATH_PREFIX}(?:\\.|[^'\r\n])*'?|"{_ABS_PATH_PREFIX}(?:\\.|[^"\r\n])*"?|{_ABS_PATH_PREFIX}[^\s:'",)]+(?:(?:[ \t][^\s:'",)/\\]+){{1,4}}(?=[/\\][^\s:'",)]+)|[/\\][^\s:'",)]+)*)"""
 )
 _RE_ROLLOUT_MONTH = re.compile(r"(20\d{2})[-/](\d{2})(?:[-/](\d{2}))?")
 _RE_ROLLOUT_FILENAME_TS = re.compile(r"rollout-(20\d{2})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-|$)")
@@ -244,11 +244,41 @@ _RE_LINE_HEAD_B = re.compile(
 )
 _RE_PTYPE_B = re.compile(rb'"payload"\s*:\s*\{\s*"type"\s*:\s*"([^"]{2,48})"')
 _RE_ROLE_B = re.compile(rb'"role"\s*:\s*"([^"]{1,24})"')
-_RE_ID_B = re.compile(rb'"(?:id|call_id)"\s*:\s*"([^"]{1,96})"')
+_RE_ID_ONLY_B = re.compile(rb'"id"\s*:\s*"([^"]{1,96})"')
+_RE_CALL_ID_B = re.compile(rb'"call_id"\s*:\s*"([^"]{1,96})"')
 _RE_STARTED_MS_OPT_B = re.compile(rb'"started_at_ms"\s*:\s*(\d+|null)')
 _RE_COMPLETED_MS_OPT_B = re.compile(rb'"completed_at_ms"\s*:\s*(\d+|null)')
 _RE_ITEM_TYPE_B = re.compile(rb'"item"\s*:\s*\{[^{}]{0,256}"type"\s*:\s*"([^"]{1,48})"')
-_RE_ITEM_ID_B = re.compile(rb'"item"\s*:\s*\{[^{}]{0,256}"(?:id|call_id)"\s*:\s*"([^"]{1,96})"')
+_RE_ITEM_ID_ONLY_B = re.compile(rb'"item"\s*:\s*\{[^{}]{0,256}"id"\s*:\s*"([^"]{1,96})"')
+_RE_ITEM_CALL_ID_B = re.compile(rb'"item"\s*:\s*\{[^{}]{0,256}"call_id"\s*:\s*"([^"]{1,96})"')
+
+
+def _extract_pref_id_b(buf: bytes, *, last: bool = False) -> str:
+    """Extract preferred item id matching json.loads ('id' strictly before 'call_id')."""
+    if not buf:
+        return ""
+    if last:
+        ms = _RE_ID_ONLY_B.findall(buf)
+        if ms:
+            return _clean_str(ms[-1].decode("utf-8", "ignore"), 96).strip()
+        mc = _RE_CALL_ID_B.findall(buf)
+        return _clean_str(mc[-1].decode("utf-8", "ignore"), 96).strip() if mc else ""
+    m = _RE_ID_ONLY_B.search(buf)
+    if m is not None:
+        return _clean_str(m.group(1).decode("utf-8", "ignore"), 96).strip()
+    m = _RE_CALL_ID_B.search(buf)
+    return _clean_str(m.group(1).decode("utf-8", "ignore"), 96).strip() if m is not None else ""
+
+
+def _extract_pref_item_id_b(buf: bytes) -> str:
+    """Extract preferred nested item id matching json.loads ('id' strictly before 'call_id')."""
+    if not buf:
+        return ""
+    m = _RE_ITEM_ID_ONLY_B.search(buf)
+    if m is not None:
+        return _clean_str(m.group(1).decode("utf-8", "ignore"), 96).strip()
+    m = _RE_ITEM_CALL_ID_B.search(buf)
+    return _clean_str(m.group(1).decode("utf-8", "ignore"), 96).strip() if m is not None else ""
 _RE_NESTED_PAYLOAD_KEY_B = re.compile(rb'"(?:encrypted_content|content|summary|input|arguments|output|action)"\s*:')
 
 
@@ -1115,6 +1145,15 @@ class SqliteTimingStore:
             "last_error": "",
         }
 
+    @staticmethod
+    def _span_resp_rank(sp: dict[str, Any], rid: str) -> int:
+        """Quality rank for _resp_index binding: 2=started+prefix-ok, 1=unstarted+prefix-ok, 0=prefix-mismatch."""
+        rp = _openai_id_prefix(rid)
+        sp_ips = {p for x in (sp.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
+        if rp and sp_ips and rp not in sp_ips:
+            return 0
+        return 2 if sp.get("first_item_ms") is not None else 1
+
     def _rebuild_indices(self) -> None:
         self._item_index.clear()
         self._resp_index.clear()
@@ -1134,7 +1173,9 @@ class SqliteTimingStore:
                         self._item_index[iid] = idx
             rid = sp.get("resp_id")
             if isinstance(rid, str) and rid:
-                self._resp_index[rid] = idx
+                prev_idx = self._resp_index.get(rid)
+                if prev_idx is None or self._span_resp_rank(sp, rid) >= self._span_resp_rank(clean_spans[prev_idx], rid):
+                    self._resp_index[rid] = idx
             tid = sp.get("thread_id")
             if isinstance(tid, str) and tid:
                 ref_v = sp.get("done_ms") or sp.get("last_item_done_ms") or sp.get("first_item_ms")
@@ -1319,7 +1360,15 @@ class SqliteTimingStore:
         for iid in rec["item_ids"]:
             self._item_index[iid] = idx
         if rec["resp_id"]:
-            self._resp_index[rec["resp_id"]] = idx
+            rid = rec["resp_id"]
+            prev_idx = self._resp_index.get(rid)
+            spans_arr = self._state["spans"]
+            if (
+                prev_idx is None
+                or not (0 <= prev_idx < len(spans_arr))
+                or self._span_resp_rank(rec, rid) >= self._span_resp_rank(spans_arr[prev_idx], rid)
+            ):
+                self._resp_index[rid] = idx
         if rec["thread_id"]:
             tid = rec["thread_id"]
             ref_v = rec.get("done_ms") or rec.get("last_item_done_ms") or rec.get("first_item_ms")
@@ -1339,6 +1388,7 @@ class SqliteTimingStore:
         use_immutable: bool,
         last_id: int,
         cold_cutoff_sec: int,
+        allow_existing_sidecars: bool = False,
     ) -> tuple[int, int, list[tuple[Any, ...]], bool]:
         """Execute one short read-only transaction and close SQLite immediately before returning.
 
@@ -1397,12 +1447,12 @@ class SqliteTimingStore:
                 except sqlite3.Error:
                     pass
 
-        # Post-read TOCTOU verification for immutable=1: if DB changed or any sidecar appeared, discard!
+        # Post-read TOCTOU verification for immutable=1: if DB changed (or unexpected sidecars appeared), discard!
         trust_snapshot = True
         if use_immutable:
             try:
                 post_stat = _stat_tuple(resolved_db)
-                if post_stat != pre_stat or _sqlite_sidecars_exist(resolved_db):
+                if post_stat != pre_stat or (not allow_existing_sidecars and _sqlite_sidecars_exist(resolved_db)):
                     trust_snapshot = False
             except OSError:
                 trust_snapshot = False
@@ -1504,6 +1554,7 @@ class SqliteTimingStore:
                             use_immutable=True,
                             last_id=cur_last_id,
                             cold_cutoff_sec=cold_cutoff_sec,
+                            allow_existing_sidecars=True,
                         )
                         if not trust_fb:
                             break
@@ -1592,8 +1643,10 @@ class SqliteTimingStore:
                             self._commit_span(prev)
                         elif 0 <= ts_ms - _safe_int(prev.get("send_ms"), 0) <= 30_000:
                             kept_open.append(prev)
-                    meta = pending_meta.pop(tid, None) or {}
+                    # Keep pending_meta across rapid HTTP retries (<=15s) until stream starts or commits
+                    meta = pending_meta.get(tid) or {}
                     if not isinstance(meta, dict) or ts_ms - _safe_int(meta.get("ts_ms"), 0) > 15_000:
+                        pending_meta.pop(tid, None)
                         meta = {}
                     kept_open.append(
                         {
@@ -1645,9 +1698,10 @@ class SqliteTimingStore:
                                 sp = vlist[match_idx]
                                 rem = vlist[match_idx + 1 :]
                             else:
-                                # Only bind fallback to last unstarted span if it does not contradict resp_id prefix
+                                # Only bind fallback to last unstarted span if resp_id is not a duplicate/late
+                                # re-emission for an already-committed span and does not contradict resp_id prefix.
                                 tail_ips = {p for x in (vlist[-1].get("item_ids") or ()) if (p := _openai_id_prefix(x))}
-                                if not (rp and tail_ips and rp not in tail_ips):
+                                if resp_id not in self._resp_index and not (rp and tail_ips and rp not in tail_ips):
                                     sp = vlist[-1]
                                     rem = []
                                 else:
@@ -1658,8 +1712,8 @@ class SqliteTimingStore:
                             else:
                                 active.pop(tid, None)
                         elif not tid:
-                            # Bind only when uniquely matching a single active thread's recent span (<= 15s)
-                            # and never bind across contradicting OpenAI response/item family prefixes!
+                            # Bind only to a STARTED active span (first_item_ms or exec_ms present) within <=15s,
+                            # never hijacking an unstarted span waiting for TTFT or contradicting OpenAI prefixes!
                             rp = _openai_id_prefix(resp_id)
                             cands = []
                             prefix_cands = []
@@ -1680,7 +1734,9 @@ class SqliteTimingStore:
                                         if cand.get("first_item_ms") is not None or cand.get("exec_ms") is not None:
                                             m_idx = c_idx
                                             break
-                                v = vlist[m_idx] if m_idx is not None else vlist[-1]
+                                if m_idx is None:
+                                    continue
+                                v = vlist[m_idx]
                                 v_ips = {p for x in (v.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
                                 if rp and v_ips and rp not in v_ips:
                                     continue
@@ -1701,6 +1757,9 @@ class SqliteTimingStore:
                         if sp is not None:
                             sp["resp_id"] = resp_id
                             sp["done_ms"] = ts_ms
+                            sp_tid_c = sp.get("thread_id") or ""
+                            if sp_tid_c:
+                                pending_meta.pop(sp_tid_c, None)
                             self._commit_span(sp)
                             mutated = True
                     continue
@@ -1754,6 +1813,7 @@ class SqliteTimingStore:
                     if sp.get("first_item_ms") is None:
                         sp["first_item_ms"] = ts_ms
                         sp["first_item_type"] = itype
+                        pending_meta.pop(tid, None)
                     if itype == "message" and sp.get("first_msg_ms") is None:
                         sp["first_msg_ms"] = ts_ms
                     if itype == "reasoning" and iid:
@@ -1807,11 +1867,18 @@ class SqliteTimingStore:
         spans = self._state["spans"]
         used = consumed_spans if consumed_spans is not None else set()
 
-        # 1. Exact item_id match (highest precision: globally unique rs_/msg_/ctc_/fc_ IDs)
+        # 1. Exact item_id match (highest precision: globally unique rs_/msg_/ctc_/fc_ IDs; guard thread & resp_id)
         for iid in item_ids:
             idx = self._item_index.get(iid)
             if idx is not None and 0 <= idx < len(spans) and idx not in used:
-                return spans[idx], idx
+                sp = spans[idx]
+                sp_tid = sp.get("thread_id") or ""
+                if thread_id and sp_tid and sp_tid != thread_id:
+                    continue
+                sp_rid = sp.get("resp_id") or ""
+                if response_id and sp_rid and sp_rid != response_id:
+                    continue
+                return sp, idx
 
         # 2. Check active unclosed spans by item_id (live in-flight turns)
         active = self._state.get("active_by_thread") or {}
@@ -1848,6 +1915,7 @@ class SqliteTimingStore:
             t_idxs = self._thread_index[thread_id]
             t_refs = self._thread_ref_ts[thread_id]
             n_spans = len(spans)
+            rec_ips = {p for x in (response_id, *item_ids) if (p := _openai_id_prefix(x))}
             best = None
             best_idx = None
             best_diff = 3501
@@ -1869,9 +1937,13 @@ class SqliteTimingStore:
                     continue
                 sp = spans[idx]
                 sp_rid = sp.get("resp_id") or ""
-                # Never steal a span whose known response_id contradicts this record's response_id
+                # Never steal a span whose known response_id or OpenAI item/resp prefix contradicts this record
                 if response_id and sp_rid and sp_rid != response_id:
                     continue
+                if rec_ips:
+                    sp_ips = {p for x in (sp_rid, *(sp.get("item_ids") or ())) if (p := _openai_id_prefix(x))}
+                    if sp_ips and rec_ips.isdisjoint(sp_ips):
+                        continue
                 s_ms = sp.get("send_ms")
                 if s_ms is not None and (type(s_ms) is int or isinstance(s_ms, (int, float))):
                     if s_ms > end_ms:
@@ -2026,6 +2098,8 @@ class _ForkReplayGuard:
         "burst_active",
         "burst_tc_count",
         "_first_tc_emitted",
+        "burst_tur_count",
+        "_first_tur_emitted",
         "_meta_seen_count",
     )
 
@@ -2038,6 +2112,8 @@ class _ForkReplayGuard:
         self.burst_active: bool = True
         self.burst_tc_count: int = 0
         self._first_tc_emitted: bool = False
+        self.burst_tur_count: int = 0
+        self._first_tur_emitted: bool = False
         self._meta_seen_count: int = 0
 
     def observe_line_ts(self, ts_ms: int | None) -> None:
@@ -2088,6 +2164,26 @@ class _ForkReplayGuard:
             self._first_tc_emitted = False
             return True, pop_prev
         self._first_tc_emitted = True
+        return False, False
+
+    def check_token_usage_record(self, ts_ms: int | None) -> tuple[bool, bool]:
+        """Return (skip_current, pop_speculative_first) for a token_usage_record event."""
+        if not self.is_candidate or ts_ms is None or self.first_ts is None:
+            return False, False
+        self.burst_tur_count += 1
+        if self.has_ancestor_meta:
+            pop_prev = bool(self._first_tur_emitted)
+            self._first_tur_emitted = False
+            return True, pop_prev
+        if 0 <= (ts_ms - self.first_ts) <= _FORK_REPLAY_INSTANT_TC_MS:
+            pop_prev = bool(self._first_tur_emitted)
+            self._first_tur_emitted = False
+            return True, pop_prev
+        if self.burst_tur_count >= 2:
+            pop_prev = bool(self.burst_tur_count == 2 and self._first_tur_emitted)
+            self._first_tur_emitted = False
+            return True, pop_prev
+        self._first_tur_emitted = True
         return False, False
 
 
@@ -2493,7 +2589,7 @@ def _parse_rollout_file_incremental(
         state_obj: dict[str, Any] | None = None
         if prev_tail is not None:
             p_ino, p_off, p_tail64, p_state = prev_tail
-            if st_fd.st_ino == p_ino and st_fd.st_size >= p_off:
+            if st_fd.st_ino == p_ino and st_fd.st_size >= p_off and not (isinstance(p_state, dict) and p_state.get("_tainted")):
                 if p_off == 0:
                     resumed = True
                     start_off = 0
@@ -2554,7 +2650,9 @@ def _parse_rollout_file_incremental(
             line_iter = _iter_bounded_chunks_to_lines(_stream_chunks())
             if state_obj is None:
                 state_obj = {}
+            state_obj["_tainted"] = True
             recs, quotas = _parse_rollout_bytes_iter(line_iter, path, resume_state=state_obj)
+            state_obj.pop("_tainted", None)
             new_tail = (
                 (st_fd.st_ino, consumed_end, bytes(tail64_buf), state_obj)
                 if (ends_with_nl and consumed_end == file_size and consumed_end > 0 and tail64_buf.endswith(b"\n"))
@@ -2604,8 +2702,15 @@ def _parse_rollout_file_incremental(
                     yield b
 
             line_iter = _iter_bounded_chunks_to_lines(_stream_complete_chunks())
+            assert state_obj is not None
+            state_obj["_tainted"] = True
             recs, quotas = _parse_rollout_bytes_iter(line_iter, path, resume_state=state_obj)
-            new_tail = (st_fd.st_ino, consumed_end, bytes(tail64_buf), state_obj)
+            state_obj.pop("_tainted", None)
+            new_tail = (
+                (st_fd.st_ino, consumed_end, bytes(tail64_buf), state_obj)
+                if (consumed_end == start_off + complete_len and consumed_end > 0 and tail64_buf.endswith(b"\n"))
+                else None
+            )
             return list(recs), dict(quotas), new_tail
 
 
@@ -2699,6 +2804,7 @@ def _parse_rollout_bytes_iter(
             "has_tool_call": False,
             "has_message": False,
             "has_reasoning": False,
+            "last_item_type": "",
             "last_item_done_ms": None,
         }
 
@@ -2765,6 +2871,7 @@ def _parse_rollout_bytes_iter(
         acc["has_tool_call"] = False
         acc["has_message"] = False
         acc["has_reasoning"] = False
+        acc["last_item_type"] = ""
         acc["last_item_done_ms"] = None
 
     def _set_boundary(ms: int | None, kind: str, *, clear_items: bool = True) -> None:
@@ -2809,6 +2916,7 @@ def _parse_rollout_bytes_iter(
                 tc_first_abort_candidate_ts = None
                 for acc in (tur_acc, tc_acc):
                     acc["has_message"] = True
+                    acc["last_item_type"] = "message"
                     if iid:
                         acc["item_ids"].append(iid)
                     if ts_ms is not None and (acc["last_item_done_ms"] is None or ts_ms > acc["last_item_done_ms"]):
@@ -2816,6 +2924,7 @@ def _parse_rollout_bytes_iter(
         elif ptype_s == "reasoning":
             for acc in (tur_acc, tc_acc):
                 acc["has_reasoning"] = True
+                acc["last_item_type"] = "reasoning"
                 if iid:
                     acc["item_ids"].append(iid)
                 if ts_ms is not None and (acc["last_item_done_ms"] is None or ts_ms > acc["last_item_done_ms"]):
@@ -2824,6 +2933,7 @@ def _parse_rollout_bytes_iter(
             tc_first_abort_candidate_ts = None
             for acc in (tur_acc, tc_acc):
                 acc["has_tool_call"] = True
+                acc["last_item_type"] = "tool_call"
                 if iid:
                     acc["item_ids"].append(iid)
                 if ts_ms is not None and (acc["last_item_done_ms"] is None or ts_ms > acc["last_item_done_ms"]):
@@ -2852,8 +2962,10 @@ def _parse_rollout_bytes_iter(
                     acc["item_ids"].append(iid)
                 if norm_it == "message":
                     acc["has_message"] = True
+                    acc["last_item_type"] = "message"
                 else:
                     acc["has_reasoning"] = True
+                    acc["last_item_type"] = "reasoning"
                 if s_i is not None and s_i > 0:
                     if acc["first_item_ms"] is None or s_i < acc["first_item_ms"]:
                         acc["first_item_ms"] = s_i
@@ -2954,25 +3066,21 @@ def _parse_rollout_bytes_iter(
                         if not role_s and not is_overflow:
                             pass  # fall through to json.loads when role is beyond top-level prefix
                         else:
-                            mi = _RE_ID_B.search(top_slice)
-                            iid_s = _clean_str(mi.group(1).decode("utf-8", "ignore"), 96).strip() if mi else ""
+                            iid_s = _extract_pref_id_b(top_slice, last=False)
                             if not iid_s and tail_d2 and (is_overflow or ln_len > 262_144):
-                                mi_matches = _RE_ID_B.findall(tail_d2)
-                                iid_s = _clean_str(mi_matches[-1].decode("utf-8", "ignore"), 96).strip() if mi_matches else ""
+                                iid_s = _extract_pref_id_b(tail_d2, last=True)
                             if iid_s or is_overflow or ln_len > 262_144:
                                 _handle_response_item_fields(ts_fast, ptype_s, role_s, iid_s)
                                 continue
                     elif ptype_s == "reasoning" or ptype_s.endswith("_call"):
-                        mi = _RE_ID_B.search(top_slice)
-                        if mi is not None:
-                            iid_s = _clean_str(mi.group(1).decode("utf-8", "ignore"), 96).strip()
+                        iid_s = _extract_pref_id_b(top_slice, last=False)
+                        if iid_s:
                             _handle_response_item_fields(ts_fast, ptype_s, "", iid_s)
                             continue
                         if is_overflow or ln_len > 262_144:
                             tail_scan = tail_part if is_overflow else tail_part[-4096:]
                             tail_d2, _tail_d3, _ = _extract_json_tail_depths(tail_scan)
-                            mi_matches = _RE_ID_B.findall(tail_d2) if tail_d2 else []
-                            iid_s = _clean_str(mi_matches[-1].decode("utf-8", "ignore"), 96).strip() if mi_matches else ""
+                            iid_s = _extract_pref_id_b(tail_d2, last=True) if tail_d2 else ""
                             _handle_response_item_fields(ts_fast, ptype_s, "", iid_s)
                             continue
                         # Medium-sized (4KB..256KB) encrypted_content/tool call: fall back to exact json.loads
@@ -2997,15 +3105,12 @@ def _parse_rollout_bytes_iter(
                         mit = _RE_ITEM_TYPE_B.search(head_ic)
                         if mit is not None:
                             itype_s = mit.group(1).decode("ascii", "ignore")
-                            mid = _RE_ITEM_ID_B.search(head_ic)
-                            iid_s = _clean_str(mid.group(1).decode("utf-8", "ignore"), 96).strip() if mid else ""
+                            iid_s = _extract_pref_item_id_b(head_ic)
                             # Structural reverse scan isolates depth-2 payload fields (timestamps) and depth-3 item tail (id)
                             head_before_item = head_ic[: mit.start()]
                             outer_d2, item_d3, reached_item = _extract_json_tail_depths(tail_ic)
                             if not iid_s and item_d3:
-                                mi_item = _RE_ID_B.findall(item_d3)
-                                if mi_item:
-                                    iid_s = _clean_str(mi_item[-1].decode("utf-8", "ignore"), 96).strip()
+                                iid_s = _extract_pref_id_b(item_d3, last=True)
                             outer_scan = head_before_item + b" " + outer_d2
                             ms_matches = _RE_STARTED_MS_OPT_B.findall(outer_scan)
                             mc_matches = _RE_COMPLETED_MS_OPT_B.findall(outer_scan)
@@ -3300,6 +3405,7 @@ def _parse_rollout_bytes_iter(
                             last_item_done_ms=tc_acc["last_item_done_ms"],
                             has_tool_call=tc_acc["has_tool_call"],
                             has_message=tc_acc["has_message"],
+                            trailing_reasoning=(tc_acc.get("last_item_type") == "reasoning"),
                             is_compaction=(
                                 tc_acc["prev_boundary_kind"] == "compacted"
                                 and tc_acc["prev_boundary_ms"] is not None
@@ -3320,7 +3426,16 @@ def _parse_rollout_bytes_iter(
             continue
 
         if ev_type == "token_usage_record" and ts_ms is not None:
-            if fork_guard.burst_active and fork_guard.has_ancestor_meta:
+            skip_tur, pop_tur_prev = fork_guard.check_token_usage_record(ts_ms)
+            if pop_tur_prev and tur_records:
+                popped_tur = tur_records.pop()
+                if tur_cand_offs:
+                    tur_cand_offs.pop()
+                popped_rid = popped_tur.get("response_id")
+                if popped_rid:
+                    seen_resp_ids.discard(popped_rid)
+                tur_step_seq = max(0, tur_step_seq - 1)
+            if skip_tur:
                 _reset_turn_items(tur_acc)
                 continue
             usage = payload.get("usage")
@@ -3369,6 +3484,7 @@ def _parse_rollout_bytes_iter(
                     last_item_done_ms=tur_acc["last_item_done_ms"],
                     has_tool_call=tur_acc["has_tool_call"],
                     has_message=tur_acc["has_message"],
+                    trailing_reasoning=(tur_acc.get("last_item_type") == "reasoning"),
                     is_compaction=(
                         tur_acc["prev_boundary_kind"] == "compacted"
                         and tur_acc["prev_boundary_ms"] is not None
@@ -3462,7 +3578,13 @@ def _make_raw_record(
     has_message: bool,
     item_ids: list[str],
     is_compaction: bool = False,
+    trailing_reasoning: bool | None = None,
 ) -> dict[str, Any]:
+    clean_iids = [x for x in item_ids if isinstance(x, str) and x]
+    if trailing_reasoning is None:
+        tr_flag = bool(clean_iids and clean_iids[-1].startswith("rs_"))
+    else:
+        tr_flag = bool(trailing_reasoning)
     return {
         "thread_id": _clean_str(thread_id, 96),
         "step": int(step),
@@ -3488,7 +3610,8 @@ def _make_raw_record(
         "has_tool_call": bool(has_tool_call),
         "has_message": bool(has_message),
         "is_compaction": bool(is_compaction),
-        "item_ids": [x for x in item_ids if isinstance(x, str) and x][:24],
+        "trailing_reasoning": tr_flag,
+        "item_ids": clean_iids[:24],
     }
 
 
@@ -3515,14 +3638,15 @@ def enrich_record(
     is_compaction = bool(raw.get("is_compaction"))
     has_tc = bool(raw.get("has_tool_call"))
     has_msg = bool(raw.get("has_message"))
+    raw_rid = _clean_str(raw.get("response_id") or "", 96)
     raw_iids = raw.get("item_ids") or ()
-    is_trailing_reas_done = bool(
-        not has_tc
-        and isinstance(raw_iids, (tuple, list))
+    has_trailing_reas = bool(raw.get("trailing_reasoning")) or (
+        isinstance(raw_iids, (tuple, list))
         and 0 < len(raw_iids) < 24
         and isinstance(raw_iids[-1], str)
         and raw_iids[-1].startswith("rs_")
     )
+    is_trailing_reas_done = bool(has_trailing_reas and (not has_tc or bool(raw_rid)))
     raw_tid = _clean_str(raw.get("thread_id") or "", 64)
     if isinstance(sq_span, dict):
         sq_tid = _clean_str(sq_span.get("thread_id") or "", 64)
@@ -3580,7 +3704,12 @@ def enrich_record(
                     or (fm_ms_raw is not None and sq_done < fm_ms_raw)
                 )
             )
-            sq_exec_valid = sq_exec_ms is not None and s_ms <= sq_exec_ms <= ts_ms + 2000
+            sq_last_item_ms = _safe_finite_int(sq_span.get("last_item_done_ms"))
+            sq_exec_valid = (
+                sq_exec_ms is not None
+                and s_ms <= sq_exec_ms <= ts_ms + 2000
+                and (sq_last_item_ms is None or sq_exec_ms >= sq_last_item_ms - 50)
+            )
             sq_resp_done_valid = (
                 bool(sq_span.get("resp_id"))
                 and sq_resp_done_ms is not None
@@ -3589,10 +3718,12 @@ def enrich_record(
             sq_iids = sq_span.get("item_ids") or ()
             has_unfinished_sq_item = bool(
                 sq_iids
-                and len(raw_iids) < 24
                 and not sq_exec_valid
                 and not sq_resp_done_valid
-                and any(isinstance(x, str) and x and x not in raw_iids for x in sq_iids)
+                and (
+                    (len(raw_iids) < 24 and any(isinstance(x, str) and x and x not in raw_iids for x in sq_iids))
+                    or (len(sq_iids) > len(raw_iids) and has_trailing_reas)
+                )
             )
             is_interrupted_done = (
                 (is_trailing_reas_done or has_unfinished_sq_item)
@@ -3911,7 +4042,22 @@ def _pack_raw_records(recs: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
             _safe_finite_int(r.get("rollout_last_item_done_ms")),
             (1 if r.get("has_tool_call") else 0)
             | (2 if r.get("has_message") else 0)
-            | (4 if r.get("is_compaction") else 0),
+            | (4 if r.get("is_compaction") else 0)
+            | (
+                8
+                if (
+                    r.get("trailing_reasoning")
+                    if "trailing_reasoning" in r
+                    else bool(
+                        (iids := r.get("item_ids") or ())
+                        and isinstance(iids, (tuple, list))
+                        and 0 < len(iids) < 24
+                        and isinstance(iids[-1], str)
+                        and iids[-1].startswith("rs_")
+                    )
+                )
+                else 0
+            ),
             tuple(x for x in (r.get("item_ids") or ()) if isinstance(x, str) and x)[:24],
         )
         for r in recs
@@ -4520,13 +4666,13 @@ class HistColumnStore:
                         )
                     )
                     row_iids = row[22]
-                    is_trailing_reas_done = bool(
-                        not has_tc
-                        and isinstance(row_iids, (tuple, list))
+                    has_trailing_reas = bool(rflags & 8) or (
+                        isinstance(row_iids, (tuple, list))
                         and 0 < len(row_iids) < 24
                         and isinstance(row_iids[-1], str)
                         and row_iids[-1].startswith("rs_")
                     )
+                    is_trailing_reas_done = bool(has_trailing_reas and (not has_tc or bool(row[3])))
                     if (
                         (
                             (((not has_tc and not has_msg) or is_stale_reas_done) and (rm_ms is None or done_ms <= rm_ms + 500))
@@ -6134,13 +6280,13 @@ def _enrich_packed_hist_rows(
                     )
                 )
                 row_iids = row[22]
-                is_trailing_reas_done = bool(
-                    not has_tc
-                    and isinstance(row_iids, (tuple, list))
+                has_trailing_reas = bool(flags & 8) or (
+                    isinstance(row_iids, (tuple, list))
                     and 0 < len(row_iids) < 24
                     and isinstance(row_iids[-1], str)
                     and row_iids[-1].startswith("rs_")
                 )
+                is_trailing_reas_done = bool(has_trailing_reas and (not has_tc or bool(row[3])))
                 if (
                     (
                         (((not has_tc and not has_msg) or is_stale_reas_done) and (rm_ms is None or done_ms <= rm_ms + 500))
@@ -6405,13 +6551,13 @@ def _enrich_packed_hist_row(
                 )
             )
             row_iids = row[22]
-            is_trailing_reas_done = bool(
-                not has_tc
-                and isinstance(row_iids, (tuple, list))
+            has_trailing_reas = bool(flags & 8) or (
+                isinstance(row_iids, (tuple, list))
                 and 0 < len(row_iids) < 24
                 and isinstance(row_iids[-1], str)
                 and row_iids[-1].startswith("rs_")
             )
+            is_trailing_reas_done = bool(has_trailing_reas and (not has_tc or bool(row[3])))
             if (
                 (
                     (((not has_tc and not has_msg) or is_stale_reas_done) and (rm_ms is None or done_ms <= rm_ms + 500))
@@ -6570,6 +6716,7 @@ def _unpack_raw_record_one(row: tuple[Any, ...] | list[Any]) -> dict[str, Any]:
         "has_tool_call": bool(flags & 1),
         "has_message": bool(flags & 2),
         "is_compaction": bool(flags & 4),
+        "trailing_reasoning": bool(flags & 8),
         "item_ids": list(row[22]) if row[22] else [],
     }
 
@@ -6605,6 +6752,7 @@ class ZstRolloutCache:
         self._retain_rows_since_ms = 0
         self._unloaded_months: set[str] = set()
         self._enabled_epoch = 0
+        self._evict_gen = 0
         self._home_sig = ""
         # rel_key -> {"sig", "month", "max_ts", "rows": list[tuple], "quotas": dict}
         self._entries: dict[str, dict[str, Any]] = {}
@@ -7365,6 +7513,7 @@ class ZstRolloutCache:
                             pass
                         if retain_ms > 0:
                             with self._lock:
+                                evicted_any = False
                                 for k, m_ent in month_meta.items():
                                     ent_live = self._entries.get(k)
                                     # Copy-on-evict + sig verification: never mutate dicts already handed to foreground readers!
@@ -7375,6 +7524,9 @@ class ZstRolloutCache:
                                         and _safe_int(ent_live.get("max_ts"), 0) < retain_ms
                                     ):
                                         self._entries[k] = {**ent_live, "rows": None}
+                                        evicted_any = True
+                                if evicted_any:
+                                    self._evict_gen += 1
                     elif shard_path.is_file():
                         shard_path.unlink()
                         manifest_removals.add(shard_path.name)
@@ -7497,8 +7649,8 @@ class ZstRolloutCache:
                 return False
             sid = _key_source_id(k)
             shome = src_homes.get(sid)
-            if shome is None:
-                # Extra source temporarily disabled -> preserve warm disk shards!
+            if shome is None or not shome.is_dir():
+                # Extra source temporarily disabled or offline/unmounted -> preserve warm disk shards!
                 return False
             rel = _key_rel_within_source(k)
             if not rel.startswith("ext:") and (shome / rel).is_file():
@@ -8480,14 +8632,15 @@ class QuotaTimelineCache:
                     return False
                 self._unreadable_sigs[rel_key] = sig
             return False
-        except (ValueError, RuntimeError, zlib.error, EOFError):
+        except OSError:
+            return False
+        except Exception:
+            # Isolate corrupt/truncated .jsonl.zst (including stdlib compression.zstd.ZstdError & zstandard.ZstdError)
             with self._lock:
                 if cancel_event is not None and cancel_event.is_set():
                     return False
                 self._failed_sigs[rel_key] = sig
                 self._dirty = True
-            return False
-        except OSError:
             return False
         min_ts = ev[0][0] if ev else 0
         max_ts = ev[-1][0] if ev else 0
@@ -8565,7 +8718,7 @@ class QuotaTimelineCache:
         cutoff_ms: int | None,
         end_ms_excl: int | None,
         sync_budget_sec: float = QUOTA_TIMELINE_SYNC_BUDGET_SEC,
-        prune_scope: tuple[set[str], bool] | None = None,
+        prune_scope: tuple[Any, ...] | None = None,
     ) -> tuple[list[tuple[Any, ...]], dict[str, Any], int]:
         """Collect quota transition events overlapping [cutoff_ms, end_ms_excl] without blocking on huge archives."""
         self._reset_if_home_changed(codex_home)
@@ -8574,7 +8727,9 @@ class QuotaTimelineCache:
             cancel_ev = self._cancel_event
 
         if prune_scope is not None:
-            enabled_sids, include_arch = prune_scope
+            mounted_sids = prune_scope[0]
+            include_arch = bool(prune_scope[1])
+            include_zst_p = bool(prune_scope[2]) if len(prune_scope) >= 3 else True
             live_all = {item[0] for item in files}
             pruned_any = False
             with self._lock:
@@ -8588,7 +8743,9 @@ class QuotaTimelineCache:
                             continue
                         if not include_arch and _is_archived_key(dead_k):
                             continue
-                        if _key_source_id(dead_k) not in enabled_sids:
+                        if not include_zst_p and dead_k.endswith(".jsonl.zst"):
+                            continue
+                        if _key_source_id(dead_k) not in mounted_sids:
                             continue
                         map_obj.pop(dead_k, None)
                         if marks_dirty:
@@ -8635,25 +8792,40 @@ class QuotaTimelineCache:
                     for rk in recovered_keys:
                         self._unreadable_sigs.pop(rk, None)
 
-        # Index newest files first so recent windows are complete immediately
+        # Index newest files first so recent windows are complete immediately.
+        # When the background indexer is already running, hand off uncached files to _bg_queue without
+        # stalling the single-threaded IPC worker for 3s or duplicating decompression on the same newest files.
         uncached.sort(key=lambda x: x[5], reverse=True)
-        deadline = time.monotonic() + max(0.1, sync_budget_sec)
+        with self._lock:
+            bg_already_active = bool(
+                self._allow_background
+                and self._bg_running
+                and self._bg_thread is not None
+                and self._bg_thread.is_alive()
+            )
         synced = 0
         remaining: list[tuple[str, Path, str, str, bool]] = []
-        for idx, (rel_key, fp, sig, sid, is_zst, _mt) in enumerate(uncached):
-            if synced > 0 and time.monotonic() >= deadline:
-                remaining = [(x[0], x[1], x[2], x[3], x[4]) for x in uncached[idx:]]
-                break
-            self._index_one_file(rel_key, fp, sig, sid, is_zst, cancel_event=cancel_ev)
-            synced += 1
+        if uncached and bg_already_active:
+            remaining = [(x[0], x[1], x[2], x[3], x[4]) for x in uncached]
+        else:
+            deadline = time.monotonic() + max(0.1, sync_budget_sec)
+            for idx, (rel_key, fp, sig, sid, is_zst, _mt) in enumerate(uncached):
+                if synced > 0 and time.monotonic() >= deadline:
+                    remaining = [(x[0], x[1], x[2], x[3], x[4]) for x in uncached[idx:]]
+                    break
+                self._index_one_file(rel_key, fp, sig, sid, is_zst, cancel_event=cancel_ev)
+                synced += 1
 
         if synced > 0:
             self._save_disk()
 
         if remaining and self._allow_background:
             with self._lock:
-                self._bg_queue = deque(remaining)
-                self._bg_total = len(relevant)
+                # Merge newly-needed items ahead of existing queued items without dropping older queued work
+                rem_keys = {item[0] for item in remaining}
+                preserved = [item for item in self._bg_queue if item[0] not in rem_keys]
+                self._bg_queue = deque(remaining + preserved)
+                self._bg_total = max(self._bg_total, len(relevant))
                 self._ensure_bg_thread_locked()
 
         # Gather all cached transitions from relevant files
@@ -8846,11 +9018,19 @@ def _resolve_codex_unknown_plans(
 
 
 def _downsample_recon_points(pts: list[list[Any]], max_points: int = 400) -> list[list[Any]]:
-    """Preserve exact curtain-brush sums when downsampling >max_points step points."""
+    """Preserve exact curtain-brush sums and pricing-class separation when downsampling >max_points step points."""
     n = len(pts)
     if n <= max_points:
         return pts
-    # Never merge across reset boundaries or different windows; fold interior non-reset steps within the same window
+
+    def _step_cls(pt: list[Any]) -> int:
+        reqs_p = int(pt[4])
+        priced_p = int(pt[6])
+        if reqs_p <= 0:
+            return 0  # unaccounted / zero-call
+        return 2 if priced_p == reqs_p else 1  # 2=fully priced, 1=partial priced
+
+    # Never merge across reset boundaries, different windows, or mismatched pricing/unaccounted classes
     out: list[list[Any]] = []
     stride = max(2, math.ceil(n / (max_points - 40)))
     i = 0
@@ -8861,8 +9041,8 @@ def _downsample_recon_points(pts: list[list[Any]], max_points: int = 400) -> lis
             out.append(p)
             i += 1
             continue
-        # Accumulate up to `stride` consecutive non-reset steps inside the same window
         win_id = p[7]
+        p_cls = _step_cls(p)
         acc_drop = float(p[2])
         acc_cost = float(p[3])
         acc_reqs = int(p[4])
@@ -8871,7 +9051,13 @@ def _downsample_recon_points(pts: list[list[Any]], max_points: int = 400) -> lis
         acc_fast = float(p[12])
         last_p = p
         j = i + 1
-        while j < n - 1 and (j - i) < stride and not bool(pts[j][11]) and pts[j][7] == win_id:
+        while (
+            j < n - 1
+            and (j - i) < stride
+            and not bool(pts[j][11])
+            and pts[j][7] == win_id
+            and _step_cls(pts[j]) == p_cls
+        ):
             q = pts[j]
             acc_drop += float(q[2])
             acc_cost += float(q[3])
@@ -8895,6 +9081,64 @@ def _downsample_recon_points(pts: list[list[Any]], max_points: int = 400) -> lis
             last_p[10],
             False,
             round(acc_fast, 6),
+        ])
+        i = j
+    return out
+
+
+def _downsample_credit_points(pts: list[list[Any]], max_points: int = 400) -> list[list[Any]]:
+    """Preserve exact credit spend, cost, request/token sums, and top-up boundaries when >max_points."""
+    n = len(pts)
+    if n <= max_points:
+        return pts
+
+    def _cred_cls(pt: list[Any]) -> int:
+        dc = float(pt[2] or 0.0)
+        if dc <= 0.0:
+            return 0  # flat anchor/tail
+        if pt[4] is not None and float(pt[3] or 0.0) > 0.0:
+            return 2  # fully priced deduction
+        return 1  # unpriced / unaccounted deduction
+
+    out: list[list[Any]] = []
+    stride = max(2, math.ceil(n / (max_points - 40)))
+    i = 0
+    while i < n:
+        p = pts[i]
+        if i == 0 or i == n - 1 or bool(p[7]):
+            out.append(p)
+            i += 1
+            continue
+        p_cls = _cred_cls(p)
+        acc_dc = float(p[2] or 0.0)
+        acc_cost = float(p[3] or 0.0)
+        acc_reqs = int(p[5] or 0)
+        acc_toks = int(p[6] or 0)
+        last_p = p
+        j = i + 1
+        while (
+            j < n - 1
+            and (j - i) < stride
+            and not bool(pts[j][7])
+            and _cred_cls(pts[j]) == p_cls
+        ):
+            q = pts[j]
+            acc_dc += float(q[2] or 0.0)
+            acc_cost += float(q[3] or 0.0)
+            acc_reqs += int(q[5] or 0)
+            acc_toks += int(q[6] or 0)
+            last_p = q
+            j += 1
+        eff_upc = round(acc_cost / acc_dc, 5) if (p_cls == 2 and acc_dc > 1e-4 and acc_cost > 0.0) else None
+        out.append([
+            last_p[0],
+            last_p[1],
+            round(acc_dc, 4),
+            round(acc_cost, 5),
+            eff_upc,
+            acc_reqs,
+            acc_toks,
+            False,
         ])
         i = j
     return out
@@ -9173,27 +9417,50 @@ class ReconHistStore:
         # Unify Codex & Spark historical rows so all Codex models reconcile together without a split pool
         return _RECON_POOL_NAMES
 
-    def query_range(self, lid: str, t0: int, t1: int) -> tuple[int, float, int, int, int, float]:
+    def query_range(
+        self,
+        lid: str,
+        t0: int,
+        t1: int,
+        *,
+        allowed_sources: set[str] | None = None,
+    ) -> tuple[int, float, int, int, int, float]:
         reqs = 0
         cost = 0.0
         priced = 0
         toks = 0
         out_t = 0
         fast_c = 0.0
+        allowed_idx: set[int] | None = None
+        if allowed_sources is not None:
+            allowed_idx = {i for i, s in enumerate(self.sources) if s in allowed_sources}
+            if not allowed_idx:
+                return 0, 0.0, 0, 0, 0, 0.0
         for pk in self._pool_keys_for_lid(lid):
             tup = self.pools.get(pk)
             if not tup:
                 continue
-            ts_a, pc, pp, pt, po, pf, _mi, _si = tup
+            ts_a, pc, pp, pt, po, pf, _mi, si_a = tup
             lo = bisect.bisect_right(ts_a, t0)
             hi = bisect.bisect_right(ts_a, t1)
-            if hi > lo:
+            if hi <= lo:
+                continue
+            if allowed_idx is None:
                 reqs += hi - lo
                 cost += pc[hi] - pc[lo]
                 priced += pp[hi] - pp[lo]
                 toks += pt[hi] - pt[lo]
                 out_t += po[hi] - po[lo]
                 fast_c += pf[hi] - pf[lo]
+            else:
+                for idx in range(lo, hi):
+                    if si_a[idx] in allowed_idx:
+                        reqs += 1
+                        cost += pc[idx + 1] - pc[idx]
+                        priced += pp[idx + 1] - pp[idx]
+                        toks += pt[idx + 1] - pt[idx]
+                        out_t += po[idx + 1] - po[idx]
+                        fast_c += pf[idx + 1] - pf[idx]
         return reqs, cost, priced, toks, out_t, fast_c
 
     def accumulate_slice(
@@ -9203,9 +9470,16 @@ class ReconHistStore:
         t1: int,
         by_m: dict[str, list[Any]],
         by_s: dict[str, list[Any]],
+        *,
+        allowed_sources: set[str] | None = None,
     ) -> None:
         mods = self.models
         srcs = self.sources
+        allowed_idx: set[int] | None = None
+        if allowed_sources is not None:
+            allowed_idx = {i for i, s in enumerate(srcs) if s in allowed_sources}
+            if not allowed_idx:
+                return
         for pk in self._pool_keys_for_lid(lid):
             tup = self.pools.get(pk)
             if not tup:
@@ -9216,6 +9490,8 @@ class ReconHistStore:
             if hi <= lo:
                 continue
             for idx in range(lo, hi):
+                if allowed_idx is not None and si_a[idx] not in allowed_idx:
+                    continue
                 m_name = mods[mi_a[idx]]
                 s_id = srcs[si_a[idx]]
                 c = pc[idx + 1] - pc[idx]
@@ -9332,10 +9608,28 @@ def _denoise_quota_series_points(
                 dropped_any = True
                 continue
 
-            # (c) Superseded old-window stale flush sandwiched between the same newer active window
+            # (c) Superseded old-window stale flush sandwiched between the same newer active window.
+            # Never drop an unexpired parallel window that recurs later OR progressed on a disjoint source!
+            cur_sids = {str(x[5] or "primary") for x in p_cur}
+            flank_sids = {str(x[5] or "primary") for x in p_prev} | {str(x[5] or "primary") for x in p_next}
+            is_disjoint_source = bool(cur_sids and flank_sids and cur_sids.isdisjoint(flank_sids))
+            unexpired_parallel_acct = (
+                r_cur * 1000 > p_cur[-1][0]
+                and (
+                    any(abs(r_k - r_cur) <= jitter for r_k, _p_k in runs[i + 1 :])
+                    or (
+                        is_disjoint_source
+                        and any(
+                            abs(r_k - r_cur) <= jitter and max(x[1] for x in p_k) < cur_max_u
+                            for r_k, p_k in runs[:i]
+                        )
+                    )
+                )
+            )
             if (
                 same_flank
                 and r_cur < r_prev - jitter
+                and not unexpired_parallel_acct
                 and len(p_cur) <= 3
                 and cur_span_ms <= 15 * 60_000
                 and (p_next[0][0] - p_prev[-1][0]) <= 8 * 3600_000
@@ -9360,8 +9654,10 @@ def build_codex_reconciliation(
     end_ms_excl: int | None,
     now_ms: int,
     hist_store: ReconHistStore | None = None,
+    source_filter: str = "",
 ) -> dict[str, Any]:
     """Reconcile read-only Codex historical rate_limits & credits transitions against local usage records."""
+    base_allowed_sources: set[str] | None = {source_filter} if source_filter else None
     # Pre-build O(log N) prefix-sum index per limit_id on recent/compact records
     pool_index_cache: dict[str, tuple[list[tuple[Any, ...]], list[int], list[float], list[int], list[int], list[int], list[float]]] = {}
 
@@ -9414,8 +9710,15 @@ def build_codex_reconciliation(
         pool_index_cache[lid] = res
         return res
 
-    def _query_range(lid: str, t0: int, t1: int) -> tuple[int, float, int, int, int, float]:
-        _recs, ts_arr, pc, pp, pt, po, pf = _get_pool_index(lid)
+    def _query_range(
+        lid: str,
+        t0: int,
+        t1: int,
+        *,
+        allowed_sources: set[str] | None = None,
+    ) -> tuple[int, float, int, int, int, float]:
+        eff_sources = allowed_sources if allowed_sources is not None else base_allowed_sources
+        recs, ts_arr, pc, pp, pt, po, pf = _get_pool_index(lid)
         reqs_n = 0
         cost_s = 0.0
         priced_n = 0
@@ -9426,14 +9729,28 @@ def build_codex_reconciliation(
             lo = bisect.bisect_right(ts_arr, t0)
             hi = bisect.bisect_right(ts_arr, t1)
             if hi > lo:
-                reqs_n = hi - lo
-                cost_s = pc[hi] - pc[lo]
-                priced_n = pp[hi] - pp[lo]
-                toks_n = pt[hi] - pt[lo]
-                out_n = po[hi] - po[lo]
-                fast_s = pf[hi] - pf[lo]
+                if allowed_sources is None:
+                    reqs_n = hi - lo
+                    cost_s = pc[hi] - pc[lo]
+                    priced_n = pp[hi] - pp[lo]
+                    toks_n = pt[hi] - pt[lo]
+                    out_n = po[hi] - po[lo]
+                    fast_s = pf[hi] - pf[lo]
+                else:
+                    for i_r in range(lo, hi):
+                        rr = recs[i_r]
+                        if rr[5] in allowed_sources:
+                            reqs_n += 1
+                            c_r = rr[1]
+                            if c_r is not None:
+                                cost_s += c_r
+                                priced_n += 1
+                                if rr[6]:
+                                    fast_s += c_r
+                            toks_n += rr[2]
+                            out_n += rr[3]
         if hist_store is not None:
-            hr, hc, hp, ht, ho, hf = hist_store.query_range(lid, t0, t1)
+            hr, hc, hp, ht, ho, hf = hist_store.query_range(lid, t0, t1, allowed_sources=eff_sources)
             reqs_n += hr
             cost_s += hc
             priced_n += hp
@@ -9442,19 +9759,28 @@ def build_codex_reconciliation(
             fast_s += hf
         return reqs_n, cost_s, priced_n, toks_n, out_n, fast_s
 
-    def _summarize_range(lid: str, t0: int, t1: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _summarize_range(
+        lid: str,
+        t0: int,
+        t1: int,
+        *,
+        allowed_sources: set[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        eff_sources = allowed_sources if allowed_sources is not None else base_allowed_sources
         by_m: dict[str, list[Any]] = {}
         by_s: dict[str, list[Any]] = {}
         if hist_store is not None:
-            hist_store.accumulate_slice(lid, t0, t1, by_m, by_s)
+            hist_store.accumulate_slice(lid, t0, t1, by_m, by_s, allowed_sources=eff_sources)
         recs, ts_arr, _pc, _pp, _pt, _po, _pf = _get_pool_index(lid)
         if ts_arr:
             lo = bisect.bisect_right(ts_arr, t0)
             hi = bisect.bisect_right(ts_arr, t1)
             for i in range(lo, hi):
                 r = recs[i]
-                m_name = r[4]
                 s_id = r[5]
+                if allowed_sources is not None and s_id not in allowed_sources:
+                    continue
+                m_name = r[4]
                 c = r[1] or 0.0
                 tok = r[2]
                 bm = by_m.get(m_name)
@@ -9611,27 +9937,64 @@ def build_codex_reconciliation(
         total_cred_toks = 0
         upc_samples: list[float] = []
 
-        # Include one pre-cutoff baseline point if period is clipped
+        # Build pre-cutoff LWM baseline (immune to lagging concurrent-session stale high snapshots)
+        # and filter transient upward balance bounces that snap back <= lwm + 0.5 within <= 30m.
+        def _is_transient_credit_bounce(seq: list[tuple[int, float, str, str, str]], idx_b: int, base_lwm: float) -> bool:
+            t_b = seq[idx_b][0]
+            end_k = min(len(seq), idx_b + 5)
+            for k_b in range(idx_b + 1, end_k):
+                if seq[k_b][0] - t_b > 30 * 60_000:
+                    break
+                if seq[k_b][1] <= base_lwm + 0.5:
+                    return True
+            return False
+
         pre_cut_pt: tuple[int, float, str, str, str] | None = None
         c_filtered: list[tuple[int, float, str, str, str]] = []
-        for pt in credit_raw:
-            if cutoff_ms is not None and pt[0] < cutoff_ms:
-                pre_cut_pt = pt
-            else:
-                c_filtered.append(pt)
+        if cutoff_ms is not None:
+            pre_raw = [pt for pt in credit_raw if pt[0] < cutoff_ms]
+            c_filtered = [pt for pt in credit_raw if pt[0] >= cutoff_ms]
+            if pre_raw:
+                pre_lwm: float | None = None
+                pre_anchor: tuple[int, float, str, str, str] | None = None
+                for p_i, pt in enumerate(pre_raw):
+                    pt_ts, pt_bal = pt[0], pt[1]
+                    if pre_lwm is None:
+                        pre_lwm = pt_bal
+                        pre_anchor = pt
+                    elif pt_bal > pre_lwm + 1.0:
+                        if not _is_transient_credit_bounce(pre_raw, p_i, pre_lwm):
+                            # Check across cutoff boundary too so pre-cutoff stale spikes don't fake top-up
+                            snap_after = any(
+                                (fp[0] - pt_ts) <= 30 * 60_000 and fp[1] <= pre_lwm + 0.5
+                                for fp in c_filtered[:4]
+                            )
+                            if not snap_after:
+                                pre_lwm = pt_bal
+                                pre_anchor = pt
+                    elif pt_bal <= pre_lwm + 1e-6:
+                        pre_lwm = pt_bal
+                        pre_anchor = pt
+                pre_cut_pt = pre_anchor
+        else:
+            c_filtered = list(credit_raw)
+
         if pre_cut_pt is not None and c_filtered:
             c_seq = [pre_cut_pt] + c_filtered
         else:
             c_seq = c_filtered
 
-        for ts_ms, bal, plan_eff, _lid, _sid in c_seq:
+        for c_idx, (ts_ms, bal, plan_eff, _lid, _sid) in enumerate(c_seq):
             if lwm_bal is None:
                 lwm_bal = bal
                 last_anchor_ts = ts_ms
                 last_anchor_bal = bal
-                c_pts.append([ts_ms, round(bal, 4), 0.0, 0.0, None, 0, 0, False])
+                plot_ts0 = max(ts_ms, cutoff_ms) if (cutoff_ms is not None and ts_ms < cutoff_ms) else ts_ms
+                c_pts.append([plot_ts0, round(bal, 4), 0.0, 0.0, None, 0, 0, False])
                 continue
             if bal > lwm_bal + 1.0:
+                if _is_transient_credit_bounce(c_seq, c_idx, lwm_bal):
+                    continue
                 # Top-up detected
                 delta_up = round(bal - lwm_bal, 4)
                 c_pts.append([ts_ms, round(bal, 4), round(-delta_up, 4), 0.0, None, 0, 0, True])
@@ -9714,23 +10077,7 @@ def build_codex_reconciliation(
             eff_upc = med_upc or avg_upc
             eff_latest_bal = lwm_bal if lwm_bal is not None else latest_bal
             if len(c_pts) > 400:
-                must_idx = {0, len(c_pts) - 1}
-                for idx_c, pt_c in enumerate(c_pts):
-                    if pt_c[7]:
-                        must_idx.add(idx_c)
-                if len(must_idx) >= 400:
-                    keep_sorted = sorted(must_idx)
-                    c_pts = [c_pts[0]] + [c_pts[i] for i in keep_sorted[1:-1][-398:]] + [c_pts[-1]]
-                else:
-                    rem_slots = 400 - len(must_idx)
-                    mid_cands = [i for i in range(1, len(c_pts) - 1) if i not in must_idx]
-                    if len(mid_cands) > rem_slots and rem_slots > 0:
-                        step_f = len(mid_cands) / float(rem_slots)
-                        picked = {mid_cands[min(len(mid_cands) - 1, int(k * step_f))] for k in range(rem_slots)}
-                    else:
-                        picked = set(mid_cands)
-                    keep_all = sorted(must_idx | picked)
-                    c_pts = [c_pts[i] for i in keep_all]
+                c_pts = _downsample_credit_points(c_pts, max_points=400)
             c_eps_rev = list(reversed(c_eps[-200:]))
             for ep_c in c_eps_rev:
                 if ep_c.pop("_needs_summary", False):
@@ -9783,11 +10130,23 @@ def build_codex_reconciliation(
             continue
 
         win_dur_ms = (raw_pts[-1][3] or (10080 if w_key == "weekly" else 300)) * 60_000
-        # Partition into logical windows using resets_at cluster tolerance (absorbs +-1..35s server drift!)
+        # Partition into logical windows using resets_at cluster matching across open windows
+        # so alternating concurrent accounts on the same plan do not shatter each other with fake resets!
         windows: list[dict[str, Any]] = []
         for ts_ms, used_v, rst_s, win_m, c_bal, sid in raw_pts:
             if not windows:
                 windows.append({"rst": rst_s, "win_m": win_m, "pts": [(ts_ms, used_v, rst_s, c_bal, sid)]})
+                continue
+            matched_win: dict[str, Any] | None = None
+            if rst_s > 0:
+                for cand_w in reversed(windows):
+                    w_rst = cand_w["rst"]
+                    if w_rst > 0 and abs(rst_s - w_rst) <= QUOTA_RESET_JITTER_SEC:
+                        if (ts_ms - cand_w["pts"][-1][0]) <= int(win_dur_ms * 1.1):
+                            matched_win = cand_w
+                            break
+            if matched_win is not None:
+                matched_win["pts"].append((ts_ms, used_v, rst_s, c_bal, sid))
                 continue
             cur_w = windows[-1]
             prev_ts, prev_used, prev_rst, _pb, _ps = cur_w["pts"][-1]
@@ -9806,6 +10165,24 @@ def build_codex_reconciliation(
                 if cur_w["rst"] == 0 and rst_s > 0:
                     cur_w["rst"] = rst_s
                 cur_w["pts"].append((ts_ms, used_v, rst_s, c_bal, sid))
+
+        # Detect concurrent time-overlapping windows from disjoint sources (multi-account same-plan)
+        # so overlapping accounts attribute only their own source's API cost without affecting single-account multi-device merges.
+        win_scoped_sids: list[set[str] | None] = [None] * len(windows)
+        if len(windows) > 1 and not source_filter:
+            win_spans_sids = [
+                (w["pts"][0][0], w["pts"][-1][0], {str(p[4] or "primary") for p in w["pts"]})
+                for w in windows
+            ]
+            for wi in range(len(windows)):
+                s0_i, s1_i, sids_i = win_spans_sids[wi]
+                for wj in range(len(windows)):
+                    if wi == wj:
+                        continue
+                    s0_j, s1_j, sids_j = win_spans_sids[wj]
+                    if s0_i <= s1_j and s1_i >= s0_j and sids_i.isdisjoint(sids_j):
+                        win_scoped_sids[wi] = sids_i
+                        break
 
         # Reconcile each logical window using monotonic high-water mark (eliminates concurrent-session stale dips)
         step_points: list[list[Any]] = []
@@ -9833,6 +10210,7 @@ def build_codex_reconciliation(
             w_pts = win["pts"]
             if not w_pts:
                 continue
+            win_allowed_sids = win_scoped_sids[win_id]
             # Check if this window intersects [cutoff_ms, end_ms_excl]
             if cutoff_ms is not None and w_pts[-1][0] < cutoff_ms:
                 prev_win_end_rem = round(max(0.0, 100.0 - max(p[1] for p in w_pts)), 2)
@@ -9908,11 +10286,13 @@ def build_codex_reconciliation(
                     else:
                         break
 
-            # Emit starting anchor point of this window (or pre-cutoff anchor)
+            # Emit starting anchor point of this window (clamp visual timestamp to cutoff_ms on clipped periods
+            # while keeping true a0_ts in mono_steps[start_idx] for exact usage attribution)
             a0_ts, a0_u = mono_steps[start_idx]
+            a0_plot_ts = max(a0_ts, cutoff_ms) if (cutoff_ms is not None and a0_ts < cutoff_ms) else a0_ts
             a0_rem = round(max(0.0, 100.0 - a0_u), 2)
             step_points.append([
-                a0_ts,
+                a0_plot_ts,
                 a0_rem,
                 0.0,
                 0.0,
@@ -9968,6 +10348,7 @@ def build_codex_reconciliation(
                     "implied_full": imp_full,
                     "status": status,
                     "_needs_summary": True,
+                    "_allowed_sids": win_allowed_sids,
                     "models": [],
                     "sources": [],
                     "sub_intervals": acc["subs"],
@@ -9984,7 +10365,9 @@ def build_codex_reconciliation(
                     reqs_n = priced_n = toks_n = out_n = 0
                     cost_s = fast_s = 0.0
                 else:
-                    reqs_n, cost_s, priced_n, toks_n, out_n, fast_s = _query_range(lid, prev_ts, curr_ts)
+                    reqs_n, cost_s, priced_n, toks_n, out_n, fast_s = _query_range(
+                        lid, prev_ts, curr_ts, allowed_sources=win_allowed_sids
+                    )
 
                 fully_priced = reqs_n > 0 and priced_n == reqs_n
                 cum_win_drop += step_drop
@@ -10141,8 +10524,9 @@ def build_codex_reconciliation(
         # Bound sub_intervals on older episodes and summarize models/sources ONLY for retained <=200 episodes
         eps_rev = list(reversed(episodes[-200:]))
         for ei, ep_obj in enumerate(eps_rev):
+            ep_allowed_sids = ep_obj.pop("_allowed_sids", None)
             if ep_obj.pop("_needs_summary", False):
-                mods, srcs = _summarize_range(lid, ep_obj["t0"], ep_obj["t1"])
+                mods, srcs = _summarize_range(lid, ep_obj["t0"], ep_obj["t1"], allowed_sources=ep_allowed_sids)
                 ep_obj["models"] = mods
                 ep_obj["sources"] = srcs
             subs = ep_obj.get("sub_intervals")
@@ -10781,7 +11165,8 @@ class CodexUsageStore:
                         recs, qmap = parse_rollout_file(p, raise_on_error=True)
                         self._plain_tail_state.pop(key, None)
                 except OSError:
-                    # Transient read error: skip caching empty records so recovery doesn't require mtime change
+                    # Transient read error: drop possibly half-mutated tail state and skip caching empty records
+                    self._plain_tail_state.pop(key, None)
                     continue
                 self._file_entries[key] = {"sig": sig, "records": recs, "quotas": qmap}
                 dirty = True
@@ -10800,13 +11185,14 @@ class CodexUsageStore:
                     if prev_sq is None or qv_ts > _safe_int(prev_sq.get("ts_ms"), 0):
                         sq_map[lid] = qv
 
-        # Evict files that disappeared from disk or moved to cold shard cache; keep archived/disabled-source entries warm!
+        # Evict files that disappeared from disk or moved to cold shard cache; keep archived/disabled/offline-source entries warm!
         for dead in list(self._file_entries.keys()):
             if dead in active_keys:
                 continue
             if not include_archived and _is_archived_key(dead):
                 continue
-            if _key_source_id(dead) not in enabled_src_ids:
+            dead_sid = _key_source_id(dead)
+            if dead_sid not in enabled_src_ids or not source_exists.get(dead_sid, False):
                 continue
             self._file_entries.pop(dead, None)
             self._plain_tail_state.pop(dead, None)
@@ -10870,9 +11256,10 @@ class CodexUsageStore:
         if not include_zst and not archive_cold_plain and (self._hist_col is not None or self._hist_summary_data is not None):
             self._clear_hist_state()
 
-        # Cache per-zst_gen sorted entries, pre-parsed source_ids, quotas, and recent extra-source set
-        # so warm polls never re-sort 2,800+ entries or call _key_source_id() 8,000+ times!
-        zst_meta_key = (zst_gen, len(zst_entries), sources_sig, include_zst, include_archived, sq_cutoff_ms)
+        # Cache per-(zst_gen, evict_gen) sorted entries, pre-parsed source_ids, quotas, and recent extra-source set
+        # so warm polls never re-sort 2,800+ entries AND evicted historical rows are released immediately after shard flush!
+        zst_evict_gen = self._zst_cache._evict_gen
+        zst_meta_key = (zst_gen, zst_evict_gen, len(zst_entries), sources_sig, include_zst, include_archived, sq_cutoff_ms)
         if self._zst_meta_key == zst_meta_key and self._zst_meta_val is not None:
             zst_entries_tagged, zst_q_all, zst_q_by_src, zst_recent_extra_sids = self._zst_meta_val
         else:
@@ -11353,6 +11740,7 @@ class CodexUsageStore:
             summary_hash = hashlib.sha256(key_blob).hexdigest()
 
             loaded_summary = None
+            hist_summary_is_stale = False
             if not need_hist:
                 loaded_summary = self._try_load_hist_summary(summary_hash)
                 if loaded_summary is not None:
@@ -11366,6 +11754,7 @@ class CodexUsageStore:
                     and self._hist_summary_scope == summary_scope
                 ):
                     loaded_summary = self._hist_summary_data
+                    hist_summary_is_stale = True
             if loaded_summary is not None:
                 # Lazy fast-path: zero full historical scan (~18KB summary + surgical bisect overlap check!)
                 self._hist_col = None
@@ -11521,26 +11910,51 @@ class CodexUsageStore:
         consumed_by_src: dict[str, set[int | tuple[str, int]]] = defaultdict(set)
         if use_sqlite and unique_recent:
             primary_sq_ok = sqlite_status.get("mode") != "missing"
+            all_sq_stores: list[tuple[str, SqliteTimingStore]] = []
+            if primary_sq_ok:
+                all_sq_stores.append(("primary", self._sqlite_store))
+            for esid, estore in self._extra_sqlite_stores.items():
+                if estore is not None:
+                    all_sq_stores.append((esid, estore))
             for idx, (src_id, raw) in enumerate(unique_recent):
                 if raw.get("is_compaction"):
                     continue
                 sq_store = self._sqlite_store if (src_id == "primary" and primary_sq_ok) else self._extra_sqlite_stores.get(src_id)
-                if sq_store is None:
-                    continue
-                cons = consumed_by_src[src_id]
-                sp, sid = sq_store.lookup_with_id(
-                    item_ids=raw.get("item_ids") or [],
-                    response_id=str(raw.get("response_id") or ""),
-                    thread_id=str(raw.get("thread_id") or ""),
-                    end_ms=_safe_int(raw.get("ts_ms"), 0),
-                    consumed_spans=cons,
-                    allow_ts_fallback=False,
-                )
+                sp = None
+                sid = None
+                matched_store_src = src_id
+                if sq_store is not None:
+                    cons = consumed_by_src[src_id]
+                    sp, sid = sq_store.lookup_with_id(
+                        item_ids=raw.get("item_ids") or [],
+                        response_id=str(raw.get("response_id") or ""),
+                        thread_id=str(raw.get("thread_id") or ""),
+                        end_ms=_safe_int(raw.get("ts_ms"), 0),
+                        consumed_spans=cons,
+                        allow_ts_fallback=False,
+                    )
+                if sp is None and len(all_sq_stores) > 1:
+                    # Cross-home exact fallback (item_id/response_id + matching thread_id only) for copied rollouts
+                    for fb_sid, fb_store in all_sq_stores:
+                        if fb_sid == src_id:
+                            continue
+                        fb_cons = consumed_by_src[fb_sid]
+                        sp, sid = fb_store.lookup_with_id(
+                            item_ids=raw.get("item_ids") or [],
+                            response_id=str(raw.get("response_id") or ""),
+                            thread_id=str(raw.get("thread_id") or ""),
+                            end_ms=_safe_int(raw.get("ts_ms"), 0),
+                            consumed_spans=fb_cons,
+                            allow_ts_fallback=False,
+                        )
+                        if sp is not None:
+                            matched_store_src = fb_sid
+                            break
                 if sp is not None:
                     matched_spans[idx] = sp
                     matched_sids[idx] = sid
                     if sid is not None:
-                        cons.add(sid)
+                        consumed_by_src[matched_store_src].add(sid)
             for idx, (src_id, raw) in enumerate(unique_recent):
                 if matched_spans[idx] is not None or raw.get("is_compaction"):
                     continue
@@ -11549,7 +11963,7 @@ class CodexUsageStore:
                     continue
                 cons = consumed_by_src[src_id]
                 sp, sid = sq_store.lookup_with_id(
-                    item_ids=[],
+                    item_ids=raw.get("item_ids") or [],
                     response_id=str(raw.get("response_id") or ""),
                     thread_id=str(raw.get("thread_id") or ""),
                     end_ms=_safe_int(raw.get("ts_ms"), 0),
@@ -11604,7 +12018,7 @@ class CodexUsageStore:
             "excluded_day_deltas_by_src": excluded_day_deltas_by_src,
             "excluded_src_counts": excluded_src_counts,
             "hist_summary": hist_summary_data,
-            "hist_summary_hash": self._hist_summary_hash,
+            "hist_summary_hash": "" if (hist_tagged and hist_summary_is_stale) else self._hist_summary_hash,
             "has_hist_candidates": bool(hist_tagged),
             "recent_enriched": recent_enriched,
         }
@@ -12201,7 +12615,73 @@ class CodexUsageStore:
             end_next = datetime(parsed_end[0], parsed_end[1], parsed_end[2]).date() + timedelta(days=1)
             end_ms_excl = _local_midnight_ms(end_next.year, end_next.month, end_next.day)
 
+        codex_home = _codex_home()
+        all_sources = _configured_codex_sources(settings)
+        enabled_sources = [s for s in all_sources if s["enabled"]]
+        enabled_src_ids = {s["id"] for s in enabled_sources}
+        mounted_src_ids = {s["id"] for s in enabled_sources if s["path"].is_dir()}
+        raw_src_arg = (source or "").strip()
+        source_filter = raw_src_arg if (raw_src_arg and raw_src_arg != "all" and raw_src_arg in enabled_src_ids) else ""
+        scan_sources = [s for s in enabled_sources if s["id"] == source_filter] if source_filter else enabled_sources
+        include_zst = bool(settings.get("include_zst", True))
+        include_archived = bool(settings.get("include_archived", False))
+
+        cold_cutoff_sec = int(time.time() // 86400) * 86400 - COLD_JSONL_AGE_SEC
+        cand_files: list[tuple[str, Path, str, str, bool, float]] = []
+        seen_keys: set[str] = set()
+        for src in scan_sources:
+            if not src["path"].is_dir():
+                continue
+            for rel_key, fp, sig, sid, mt in self._scan_source_plain_jsonl(src, include_archived, cold_cutoff_sec):
+                if rel_key not in seen_keys:
+                    seen_keys.add(rel_key)
+                    cand_files.append((rel_key, fp, sig, sid, False, mt))
+        if include_zst:
+            zst_disc, _ = self._zst_cache._discover_zst(
+                codex_home,
+                include_archived,
+                sources=tuple((s["id"], s["path"], s["resolved"]) for s in scan_sources),
+                include_zst=True,
+                cold_cutoff_sec=None,
+            )
+            for rel_key, fp, sig, sid, is_z in zst_disc:
+                if not is_z or rel_key in seen_keys:
+                    continue
+                seen_keys.add(rel_key)
+                try:
+                    mt = float(int(sig.split(":", 1)[1])) / 1e9
+                except (ValueError, IndexError):
+                    mt = 0.0
+                cand_files.append((rel_key, fp, sig, sid, True, mt))
+
+        quota_events, q_status, q_gen = self._quota_cache.collect_events(
+            codex_home,
+            cand_files,
+            cutoff_ms=cutoff_ms,
+            end_ms_excl=end_ms_excl,
+            sync_budget_sec=QUOTA_TIMELINE_SYNC_BUDGET_SEC,
+            prune_scope=None if source_filter else (mounted_src_ids, include_archived, include_zst),
+        )
+
+        # Dynamically extend usage lookback beyond 8d when a clipped period contains an active 30d window
+        # or a pre-cutoff credit baseline older than cutoff_ms - 8d.
         recon_usage_cutoff_ms = (cutoff_ms - 8 * 86400_000) if cutoff_ms is not None else None
+        if cutoff_ms is not None and recon_usage_cutoff_ms is not None and quota_events:
+            has_30d_win = False
+            latest_pre_cred_ts = 0
+            for qev in quota_events:
+                q_ts = qev[0]
+                if end_ms_excl is not None and q_ts >= end_ms_excl:
+                    continue
+                if qev[4] >= 40000 or qev[7] >= 40000:
+                    has_30d_win = True
+                if qev[9] is not None and q_ts < cutoff_ms and q_ts > latest_pre_cred_ts:
+                    latest_pre_cred_ts = q_ts
+            if has_30d_win:
+                recon_usage_cutoff_ms = min(recon_usage_cutoff_ms, cutoff_ms - 35 * 86400_000)
+            if latest_pre_cred_ts > 0 and latest_pre_cred_ts < recon_usage_cutoff_ms:
+                recon_usage_cutoff_ms = max(latest_pre_cred_ts, cutoff_ms - 90 * 86400_000)
+
         sq_cutoff_ms = (int(time.time() // 86400) * 86400 - (SQLITE_SPAN_RETENTION_SEC + 86400)) * 1000
         need_hist = (recon_usage_cutoff_ms is None) or (recon_usage_cutoff_ms < sq_cutoff_ms)
         # Always start with lazy load(need_hist=False) so cached ReconHistStore binary arrays (~65ms) skip
@@ -12220,7 +12700,7 @@ class CodexUsageStore:
         recon_mem_key = (stable_memo_pre, hist_summary_hash, hist_clean)
 
         if need_hist and has_hist_cands:
-            if self._recon_hist_mem_key == recon_mem_key and self._recon_hist_mem_store is not None:
+            if self._recon_hist_mem_key == recon_mem_key and self._recon_hist_mem_store is not None and hist_summary_hash:
                 recon_hist = self._recon_hist_mem_store
             elif self._hist_col is not None and len(self._hist_col) > 0:
                 excluded_hist_pre: set[int] = meta.get("excluded_hist") or set()
@@ -12238,7 +12718,7 @@ class CodexUsageStore:
                 recon_hist = self._try_load_recon_hist(hist_summary_hash)
 
             if recon_hist is None:
-                # First-time binary cache build (or rare cross-boundary overlap): materialize once, save binary/RAM cache,
+                # First-time binary cache build (or mid-indexing / cross-boundary overlap): materialize once, save binary/RAM cache,
                 # and release full HistColumnStore immediately if it wasn't loaded before this reconcile call!
                 recent_all, recent_ts_all, _latest_quota, meta = self.load(
                     settings, need_hist=True, sq_cutoff_ms=sq_cutoff_ms
@@ -12270,55 +12750,12 @@ class CodexUsageStore:
                         self._enriched_cache = None
                         gc.collect()
                         _release_freed_os_memory()
-            if recon_hist is not None:
+            if recon_hist is not None and hist_summary_hash:
                 self._recon_hist_mem_key = recon_mem_key
                 self._recon_hist_mem_store = recon_hist
 
-        codex_home = _codex_home()
-        all_sources = _configured_codex_sources(settings)
-        enabled_sources = [s for s in all_sources if s["enabled"]]
-        enabled_src_ids = {s["id"] for s in enabled_sources}
-        include_zst = bool(settings.get("include_zst", True))
-        include_archived = bool(settings.get("include_archived", False))
         sources_meta: list[dict[str, Any]] = meta.get("sources_meta") or []
         source_labels = {s["id"]: (s.get("label") or s["id"]) for s in sources_meta}
-
-        cold_cutoff_sec = int(time.time() // 86400) * 86400 - COLD_JSONL_AGE_SEC
-        cand_files: list[tuple[str, Path, str, str, bool, float]] = []
-        seen_keys: set[str] = set()
-        for src in enabled_sources:
-            if not src["path"].is_dir():
-                continue
-            for rel_key, fp, sig, sid, mt in self._scan_source_plain_jsonl(src, include_archived, cold_cutoff_sec):
-                if rel_key not in seen_keys:
-                    seen_keys.add(rel_key)
-                    cand_files.append((rel_key, fp, sig, sid, False, mt))
-        if include_zst:
-            zst_disc, _ = self._zst_cache._discover_zst(
-                codex_home,
-                include_archived,
-                sources=tuple((s["id"], s["path"], s["resolved"]) for s in enabled_sources),
-                include_zst=True,
-                cold_cutoff_sec=None,
-            )
-            for rel_key, fp, sig, sid, is_z in zst_disc:
-                if not is_z or rel_key in seen_keys:
-                    continue
-                seen_keys.add(rel_key)
-                try:
-                    mt = float(int(sig.split(":", 1)[1])) / 1e9
-                except (ValueError, IndexError):
-                    mt = 0.0
-                cand_files.append((rel_key, fp, sig, sid, True, mt))
-
-        quota_events, q_status, q_gen = self._quota_cache.collect_events(
-            codex_home,
-            cand_files,
-            cutoff_ms=cutoff_ms,
-            end_ms_excl=end_ms_excl,
-            sync_budget_sec=QUOTA_TIMELINE_SYNC_BUDGET_SEC,
-            prune_scope=(enabled_src_ids, include_archived),
-        )
 
         data_memo = meta.get("memo_key")
         stable_data_memo = data_memo[:-1] if isinstance(data_memo, tuple) else data_memo
@@ -12327,6 +12764,7 @@ class CodexUsageStore:
             eff_period,
             start_date,
             end_date,
+            source_filter,
             rolling_bucket,
             stable_data_memo,
             hist_summary_hash if recon_hist is not None else "",
@@ -12344,13 +12782,16 @@ class CodexUsageStore:
         rc_append = records_compact.append
         for idx in range(r_lo, r_hi):
             r = recent_all[idx]
+            r_sid = r.get("source_id", "primary")
+            if source_filter and r_sid != source_filter:
+                continue
             rc_append((
                 r["ts_ms"],
                 r["cost"],
                 r["tokens"],
                 r["output"],
                 r["model"],
-                r.get("source_id", "primary"),
+                r_sid,
                 r.get("service_tier", "") in ("priority", "fast", "ultrafast"),
             ))
 
@@ -12362,6 +12803,7 @@ class CodexUsageStore:
             end_ms_excl=end_ms_excl,
             now_ms=int(now_local.timestamp() * 1000),
             hist_store=recon_hist,
+            source_filter=source_filter,
         )
 
         enabled_src_out = [
@@ -12381,6 +12823,7 @@ class CodexUsageStore:
             "period": eff_period,
             "start_date": start_date,
             "end_date": end_date,
+            "source_filter": source_filter,
             "sources": enabled_src_out,
             "timeline_status": q_status,
             **recon_body,
@@ -13618,7 +14061,7 @@ def _format_quota(q: dict[str, Any], *, now_sec: float | None = None) -> dict[st
         used = max(0.0, min(100.0, raw_used))
         rem = max(0.0, min(100.0, 100.0 - used))
         win_m = max(0, _safe_int(b.get("window_minutes"), 0))
-        win_label = "weekly" if win_m >= 10000 else ("5h" if 240 <= win_m <= 360 else (f"{win_m}m" if win_m > 0 else key))
+        win_label = "30d" if win_m >= 40000 else ("weekly" if win_m >= 10000 else ("5h" if 240 <= win_m <= 360 else (f"{win_m}m" if win_m > 0 else key)))
         resets_at = max(0, _safe_int(b.get("resets_at"), 0))
         # Normalize millisecond epoch if Codex ever emits ms instead of sec
         if resets_at > 100_000_000_000:

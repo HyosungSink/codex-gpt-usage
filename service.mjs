@@ -17,6 +17,7 @@ const MAX_STDERR_CHARS = 2048;
 const BODY_READ_TIMEOUT_MS = 5000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const SETTINGS_MAX_BODY_BYTES = 32 * 1024;
+const MAX_WORKER_STDIN_BYTES = 65_536;
 const SETTINGS_HARD_CUTOFF_BYTES = 128 * 1024;
 
 function parseIdleMs(raw, defaultMs) {
@@ -597,7 +598,28 @@ function ensureWorker() {
       return;
     }
     const entry = pending.get(msg.id);
-    if (!entry) return;
+    if (!entry) {
+      // Never drop worker error frames with id: null (e.g. stdin framing/size error): fail the oldest pending call for this proc!
+      if ((msg.id === null || msg.id === undefined) && msg.ok === false) {
+        let targetId = null;
+        let targetEntry = null;
+        for (const [pid, pentry] of pending.entries()) {
+          if (pentry.proc === proc) {
+            targetId = pid;
+            targetEntry = pentry;
+            break;
+          }
+        }
+        if (targetEntry !== null) {
+          pending.delete(targetId);
+          clearTimeout(targetEntry.timer);
+          const appErr = new Error(typeof msg.error === "string" && msg.error ? msg.error : "codex worker error");
+          appErr.isWorkerAppError = true;
+          targetEntry.reject(appErr);
+        }
+      }
+      return;
+    }
     pending.delete(msg.id);
     clearTimeout(entry.timer);
     if (msg.ok) {
@@ -771,6 +793,14 @@ async function sendWorkerRequest(payload, timeoutMs = 60000, { touchIdle = true 
       }
       reject(err);
     };
+    const frame = `${JSON.stringify({ id, ...payload })}\n`;
+    if (Buffer.byteLength(frame, "utf8") > MAX_WORKER_STDIN_BYTES) {
+      const sizeErr = new Error("request payload too large for codex worker");
+      sizeErr.isWorkerAppError = true;
+      sizeErr.statusCode = 413;
+      settleReject(sizeErr);
+      return;
+    }
     const timer = setTimeout(() => {
       pending.delete(id);
       const err = new Error("codex telemetry query timed out");
@@ -781,7 +811,7 @@ async function sendWorkerRequest(payload, timeoutMs = 60000, { touchIdle = true 
     if (typeof timer.unref === "function") timer.unref();
     pending.set(id, { resolve: settleResolve, reject: settleReject, timer, proc });
     try {
-      proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+      proc.stdin.write(frame);
     } catch (err) {
       pending.delete(id);
       clearTimeout(timer);
@@ -1465,7 +1495,7 @@ export async function startServer({ port = 3499 } = {}) {
             sendJson(
               res,
               status,
-              { error: error?.message || String(error) },
+              { error: sanitizeErrorPaths(error?.message || String(error)) },
               reqOrigin,
               false,
               status === 413 || status === 408 ? { Connection: "close" } : null
@@ -1483,7 +1513,10 @@ export async function startServer({ port = 3499 } = {}) {
             const saved = await saveSettings(body, body.reset === true);
             sendJson(res, 200, saved, reqOrigin);
           } catch (error) {
-            sendJson(res, 500, { error: sanitizeErrorPaths(error?.message || String(error)) }, reqOrigin);
+            const errStatus = Number.isInteger(error?.statusCode) && error.statusCode >= 400 && error.statusCode < 600
+              ? error.statusCode
+              : 500;
+            sendJson(res, errStatus, { error: sanitizeErrorPaths(error?.message || String(error)) }, reqOrigin);
           }
           return;
         }
