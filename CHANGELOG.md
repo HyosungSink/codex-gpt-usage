@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.8.2] - 2026-12-28
+
+### 解码测速三大根因加固（缓冲突发护栏 + 跨线程 SQLite 防串线 + 中断流耗时恢复）
+- **四条富化路径 100% 同步新增 `is_buffered_burst` 护栏（`scripts/codex_usage.py`）**：
+  - 首字占比 `ttft / duration >= 90%`（解码窗口不足 10%）；或
+  - 首字占比 `ttft / duration >= 78%` 且解码尾段 `< 2500ms`（服务端/网络憋包后的短尾集中吐出）；或
+  - 首项为 `reasoning` 伴随 `<= 100ms` 瞬时刷出、`ttft / duration >= 70%` 且（解码尾段 `< 2500ms` 或长停顿 `ttft >= 10s`）；
+  - 命中护栏的样本自动降级为 `e2e`（端到端速度），过滤 125–231 tok/s 憋包假尖峰，同时完整保留 Fast（`priority`）档正常首字占比与长解码段的真实 100–116 tok/s 样本。
+- **修复多会话并发下的 SQLite `last_model_response_id` 跨线程串线（`SqliteTimingStore` + `enrich_record`）**：
+  - 按 OpenAI 16 位十六进制 ID 前缀校验 `resp_*` 与 `rs_`/`msg_`/`ctc_*` 的归属，禁止将无 `thread_id` 日志中的 `last_model_response_id` 错绑到其他并发会话；
+  - `lookup_with_id` 与 `enrich_record` 同步拒绝跨线程或前缀冲突的 SQLite span，彻底消除并发会话互借耗时导致的 168–218 tok/s 假尖峰。
+- **修复流式中途被打断（`response.output_item.interrupted`）导致的旧 `done_ms` 截断（四条富化路径 + SQLite 路径）**：
+  - 当无已完成工具调用且最后一个已完成 item 为 `rs_*`（或 SQLite span 存在未落盘的流式中断项）且 `ts_ms` 在其后 `> 500ms` 到达并含实质正文/工具输出时，自动恢复为 `ts_ms`，将误算为 324 tok/s 的中断流精确还原为真实 50 tok/s 稳态速度。
+
+---
+
 ## [1.8.1] - 2026-12-27
 
 ### 深度稳定性、性能与对账图表加固

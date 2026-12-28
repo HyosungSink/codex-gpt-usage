@@ -77,6 +77,11 @@ MIN_STEADY_DECODE_TOKENS = 30
 BUFFERED_REASONING_MAX_DECODE_MS = 1500
 BUFFERED_REASONING_FLUSH_MS = 100
 BUFFERED_REASONING_BURST_TPS = 150
+MAX_TTFT_RATIO_PCT = 90
+BUFFERED_BURST_MAX_DECODE_MS = 2500
+BUFFERED_BURST_TTFT_RATIO_PCT = 78
+BUFFERED_REAS_TTFT_RATIO_PCT = 70
+BUFFERED_STALL_MIN_TTFT_MS = 10000
 MIN_VALID_TS_SEC = 946_684_800  # 2000-01-01T00:00:00Z
 MAX_VALID_TS_SEC = 4_102_444_800  # 2100-01-01T00:00:00Z
 QUOTA_TIMELINE_CACHE_VERSION = 4
@@ -205,6 +210,15 @@ _RE_UUID_IN_STEM = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0
 _RE_THREAD_IN_BODY = re.compile(r"thread_id=([0-9a-fA-F-]{36})")
 _RE_OUTPUT_ITEM = re.compile(r'Output item item_type="([^"]+)" item_id="([^"]+)"')
 _RE_LAST_RESP_ID = re.compile(r'last_model_response_id="([^"]+)"')
+_RE_OPENAI_ID_PREFIX = re.compile(r"^[a-z]{2,8}_([0-9a-fA-F]{16})[0-9a-fA-F]{8,}$")
+
+
+def _openai_id_prefix(val: Any) -> str:
+    """Return the 16-hex OpenAI response/item family prefix, or '' for non-OpenAI / synthetic IDs."""
+    if not isinstance(val, str) or "_" not in val:
+        return ""
+    m = _RE_OPENAI_ID_PREFIX.match(val)
+    return m.group(1).lower() if m else ""
 _RE_LOG_MODEL = re.compile(r'\bmodel="([^"]+)"')
 _RE_LOG_EFFORT = re.compile(r'\beffort=Some\(([^)]+)\)')
 _RE_LOG_TIER = re.compile(r'(?:"service_tier"\s*:\s*"([^"]+)"|\bservice_tier=Some\("?([A-Za-z0-9_-]+)"?\))')
@@ -1609,41 +1623,76 @@ class SqliteTimingStore:
                         resp_id = _clean_str(m_resp.group(1), 96)
                         sp = None
                         if tid and tid in active and active[tid]:
-                            # Prefer the oldest span that actually received stream output (discarding unstarted dead retry spans)
+                            # Prefer a span whose item_ids share resp_id's OpenAI prefix, else the oldest started span
                             vlist = active[tid]
+                            rp = _openai_id_prefix(resp_id)
                             match_idx = None
-                            for c_idx, cand in enumerate(vlist):
-                                if cand.get("first_item_ms") is not None or cand.get("exec_ms") is not None:
-                                    match_idx = c_idx
-                                    break
+                            if rp:
+                                for c_idx, cand in enumerate(vlist):
+                                    c_ips = {p for x in (cand.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
+                                    if rp in c_ips:
+                                        match_idx = c_idx
+                                        break
+                            if match_idx is None:
+                                for c_idx, cand in enumerate(vlist):
+                                    if cand.get("first_item_ms") is not None or cand.get("exec_ms") is not None:
+                                        c_ips = {p for x in (cand.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
+                                        if rp and c_ips and rp not in c_ips:
+                                            continue
+                                        match_idx = c_idx
+                                        break
                             if match_idx is not None:
                                 sp = vlist[match_idx]
                                 rem = vlist[match_idx + 1 :]
                             else:
-                                # All earlier spans in vlist are unstarted dead retry attempts; drop them too
-                                sp = vlist[-1]
-                                rem = []
+                                # Only bind fallback to last unstarted span if it does not contradict resp_id prefix
+                                tail_ips = {p for x in (vlist[-1].get("item_ids") or ()) if (p := _openai_id_prefix(x))}
+                                if not (rp and tail_ips and rp not in tail_ips):
+                                    sp = vlist[-1]
+                                    rem = []
+                                else:
+                                    sp = None
+                                    rem = vlist
                             if rem:
                                 active[tid] = rem
                             else:
                                 active.pop(tid, None)
                         elif not tid:
                             # Bind only when uniquely matching a single active thread's recent span (<= 15s)
+                            # and never bind across contradicting OpenAI response/item family prefixes!
+                            rp = _openai_id_prefix(resp_id)
                             cands = []
+                            prefix_cands = []
                             for k, vlist in active.items():
                                 if not vlist:
                                     continue
                                 m_idx = None
-                                for c_idx, cand in enumerate(vlist):
-                                    if cand.get("first_item_ms") is not None or cand.get("exec_ms") is not None:
-                                        m_idx = c_idx
-                                        break
+                                matched_prefix = False
+                                if rp:
+                                    for c_idx, cand in enumerate(vlist):
+                                        c_ips = {p for x in (cand.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
+                                        if rp in c_ips:
+                                            m_idx = c_idx
+                                            matched_prefix = True
+                                            break
+                                if m_idx is None:
+                                    for c_idx, cand in enumerate(vlist):
+                                        if cand.get("first_item_ms") is not None or cand.get("exec_ms") is not None:
+                                            m_idx = c_idx
+                                            break
                                 v = vlist[m_idx] if m_idx is not None else vlist[-1]
+                                v_ips = {p for x in (v.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
+                                if rp and v_ips and rp not in v_ips:
+                                    continue
                                 ref_t = _safe_int(v.get("last_item_done_ms") or v.get("send_ms"), 0)
                                 if 0 <= ts_ms - ref_t <= 15_000:
-                                    cands.append((k, m_idx, v))
-                            if len(cands) == 1:
-                                k, m_idx, sp = cands[0]
+                                    entry = (k, m_idx, v)
+                                    cands.append(entry)
+                                    if matched_prefix:
+                                        prefix_cands.append(entry)
+                            chosen = prefix_cands if len(prefix_cands) == 1 else (cands if len(cands) == 1 else [])
+                            if len(chosen) == 1:
+                                k, m_idx, sp = chosen[0]
                                 rem = active[k][m_idx + 1 :] if m_idx is not None else []
                                 if rem:
                                     active[k] = rem
@@ -1782,11 +1831,17 @@ class SqliteTimingStore:
                             live_sp["reasoning_ms"] = self._compute_reasoning_ms(live_sp)
                         return live_sp, active_key
 
-        # 3. Exact response_id match
+        # 3. Exact response_id match (reject cross-thread or contradicting OpenAI item-prefix spans)
         if response_id:
             idx = self._resp_index.get(response_id)
             if idx is not None and 0 <= idx < len(spans) and idx not in used:
-                return spans[idx], idx
+                sp = spans[idx]
+                sp_tid = sp.get("thread_id") or ""
+                if not (thread_id and sp_tid and sp_tid != thread_id):
+                    rp = _openai_id_prefix(response_id)
+                    sp_ips = {p for x in (sp.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
+                    if not (rp and sp_ips and rp not in sp_ips):
+                        return sp, idx
 
         # 4. Same thread_id + nearest valid end/done timestamp within ±3.5s (O(log K) bisect when sorted)
         if allow_ts_fallback and thread_id and thread_id in self._thread_index:
@@ -3460,6 +3515,19 @@ def enrich_record(
     is_compaction = bool(raw.get("is_compaction"))
     has_tc = bool(raw.get("has_tool_call"))
     has_msg = bool(raw.get("has_message"))
+    raw_iids = raw.get("item_ids") or ()
+    is_trailing_reas_done = bool(
+        not has_tc
+        and isinstance(raw_iids, (tuple, list))
+        and 0 < len(raw_iids) < 24
+        and isinstance(raw_iids[-1], str)
+        and raw_iids[-1].startswith("rs_")
+    )
+    raw_tid = _clean_str(raw.get("thread_id") or "", 64)
+    if isinstance(sq_span, dict):
+        sq_tid = _clean_str(sq_span.get("thread_id") or "", 64)
+        if raw_tid and sq_tid and raw_tid != sq_tid:
+            sq_span = None
     send_ms: int | None = None
     first_item_ms: int | None = None
     first_item_type = ""
@@ -3518,6 +3586,19 @@ def enrich_record(
                 and sq_resp_done_ms is not None
                 and s_ms <= sq_resp_done_ms <= ts_ms + 2000
             )
+            sq_iids = sq_span.get("item_ids") or ()
+            has_unfinished_sq_item = bool(
+                sq_iids
+                and len(raw_iids) < 24
+                and not sq_exec_valid
+                and not sq_resp_done_valid
+                and any(isinstance(x, str) and x and x not in raw_iids for x in sq_iids)
+            )
+            is_interrupted_done = (
+                (is_trailing_reas_done or has_unfinished_sq_item)
+                and not sq_exec_valid
+                and not sq_resp_done_valid
+            )
             has_explicit_done = (
                 sq_exec_valid
                 or sq_resp_done_valid
@@ -3530,10 +3611,12 @@ def enrich_record(
                 )
             )
             if (
-                not has_explicit_done
+                (
+                    (not has_explicit_done and (fm_ms_raw is None or sq_done <= fm_ms_raw + 500))
+                    or is_interrupted_done
+                )
                 and ans_t >= 20
                 and sq_done < ts_ms - 500
-                and (fm_ms_raw is None or sq_done <= fm_ms_raw + 500)
             ):
                 sq_done = ts_ms
 
@@ -3578,10 +3661,12 @@ def enrich_record(
                 )
             )
             if (
-                ((not has_tc and not has_msg) or is_stale_reas_done)
+                (
+                    (((not has_tc and not has_msg) or is_stale_reas_done) and (rm_ms is None or done_ms <= rm_ms + 500))
+                    or is_trailing_reas_done
+                )
                 and ans_t >= 20
                 and done_ms < ts_ms - 500
-                and (rm_ms is None or done_ms <= rm_ms + 500)
             ):
                 done_ms = ts_ms
             if timing_source == "none":
@@ -3623,7 +3708,26 @@ def enrich_record(
                     or reas_t * 1000 > thinking_ms * BUFFERED_REASONING_BURST_TPS
                 )
             )
-            if decode_ms >= MIN_STEADY_DECODE_MS and out_t >= MIN_STEADY_DECODE_TOKENS and not is_buffered_reasoning:
+            is_buffered_burst = (
+                ttft_ms * 100 >= duration_ms * MAX_TTFT_RATIO_PCT
+                or (
+                    decode_ms < BUFFERED_BURST_MAX_DECODE_MS
+                    and ttft_ms * 100 >= duration_ms * BUFFERED_BURST_TTFT_RATIO_PCT
+                )
+                or (
+                    first_item_type == "reasoning"
+                    and reas_t > 0
+                    and thinking_ms <= BUFFERED_REASONING_FLUSH_MS
+                    and ttft_ms * 100 >= duration_ms * BUFFERED_REAS_TTFT_RATIO_PCT
+                    and (decode_ms < BUFFERED_BURST_MAX_DECODE_MS or ttft_ms >= BUFFERED_STALL_MIN_TTFT_MS)
+                )
+            )
+            if (
+                decode_ms >= MIN_STEADY_DECODE_MS
+                and out_t >= MIN_STEADY_DECODE_TOKENS
+                and not is_buffered_reasoning
+                and not is_buffered_burst
+            ):
                 cand_sp = round(out_t / (decode_ms / 1000.0), 1)
                 if cand_sp <= MAX_DECODE_SPEED_TPS:
                     speed = cand_sp
@@ -4196,6 +4300,11 @@ class HistColumnStore:
         buf_max_dec = BUFFERED_REASONING_MAX_DECODE_MS
         buf_flush_ms = BUFFERED_REASONING_FLUSH_MS
         buf_burst_tps = BUFFERED_REASONING_BURST_TPS
+        max_ttft_pct = MAX_TTFT_RATIO_PCT
+        buf_burst_dec = BUFFERED_BURST_MAX_DECODE_MS
+        buf_burst_pct = BUFFERED_BURST_TTFT_RATIO_PCT
+        buf_reas_pct = BUFFERED_REAS_TTFT_RATIO_PCT
+        buf_stall_ttft = BUFFERED_STALL_MIN_TTFT_MS
         san_tier = _sanitize_tier
         san_eff = _sanitize_effort
         res_pm = _resolve_price_mult
@@ -4410,11 +4519,21 @@ class HistColumnStore:
                             or (first_msg_ms is not None and done_ms < first_msg_ms)
                         )
                     )
+                    row_iids = row[22]
+                    is_trailing_reas_done = bool(
+                        not has_tc
+                        and isinstance(row_iids, (tuple, list))
+                        and 0 < len(row_iids) < 24
+                        and isinstance(row_iids[-1], str)
+                        and row_iids[-1].startswith("rs_")
+                    )
                     if (
-                        ((not has_tc and not has_msg) or is_stale_reas_done)
+                        (
+                            (((not has_tc and not has_msg) or is_stale_reas_done) and (rm_ms is None or done_ms <= rm_ms + 500))
+                            or is_trailing_reas_done
+                        )
                         and ans_t >= 20
                         and done_ms < ts_ms - 500
-                        and (rm_ms is None or done_ms <= rm_ms + 500)
                     ):
                         done_ms = ts_ms
                     if tsrc_code == 0:
@@ -4453,7 +4572,18 @@ class HistColumnStore:
                         and reas_t * 20 >= out_t * 3
                         and (thinking_ms <= buf_flush_ms or reas_t * 1000 > thinking_ms * buf_burst_tps)
                     )
-                    if decode_ms >= min_dec_ms and out_t >= min_dec_tok and not is_buf_reas:
+                    is_buf_burst = (
+                        ttft_ms * 100 >= duration_ms * max_ttft_pct
+                        or (decode_ms < buf_burst_dec and ttft_ms * 100 >= duration_ms * buf_burst_pct)
+                        or (
+                            first_item_type == "reasoning"
+                            and reas_t > 0
+                            and thinking_ms <= buf_flush_ms
+                            and ttft_ms * 100 >= duration_ms * buf_reas_pct
+                            and (decode_ms < buf_burst_dec or ttft_ms >= buf_stall_ttft)
+                        )
+                    )
+                    if decode_ms >= min_dec_ms and out_t >= min_dec_tok and not is_buf_reas and not is_buf_burst:
                         if out_t * 1000.0 <= max_speed * decode_ms or round(out_t / (decode_ms / 1000.0), 1) <= max_speed:
                             sk_code = 1
                         elif duration_ms >= 500 and (
@@ -5865,6 +5995,11 @@ def _enrich_packed_hist_rows(
     buf_max_dec = BUFFERED_REASONING_MAX_DECODE_MS
     buf_flush_ms = BUFFERED_REASONING_FLUSH_MS
     buf_burst_tps = BUFFERED_REASONING_BURST_TPS
+    max_ttft_pct = MAX_TTFT_RATIO_PCT
+    buf_burst_dec = BUFFERED_BURST_MAX_DECODE_MS
+    buf_burst_pct = BUFFERED_BURST_TTFT_RATIO_PCT
+    buf_reas_pct = BUFFERED_REAS_TTFT_RATIO_PCT
+    buf_stall_ttft = BUFFERED_STALL_MIN_TTFT_MS
     san_tier = _sanitize_tier
     san_eff = _sanitize_effort
     res_pm = _resolve_price_mult
@@ -5998,11 +6133,21 @@ def _enrich_packed_hist_rows(
                         or (first_msg_ms is not None and done_ms < first_msg_ms)
                     )
                 )
+                row_iids = row[22]
+                is_trailing_reas_done = bool(
+                    not has_tc
+                    and isinstance(row_iids, (tuple, list))
+                    and 0 < len(row_iids) < 24
+                    and isinstance(row_iids[-1], str)
+                    and row_iids[-1].startswith("rs_")
+                )
                 if (
-                    ((not has_tc and not has_msg) or is_stale_reas_done)
+                    (
+                        (((not has_tc and not has_msg) or is_stale_reas_done) and (rm_ms is None or done_ms <= rm_ms + 500))
+                        or is_trailing_reas_done
+                    )
                     and ans_t >= 20
                     and done_ms < ts_ms - 500
-                    and (rm_ms is None or done_ms <= rm_ms + 500)
                 ):
                     done_ms = ts_ms
                 if timing_source == "none":
@@ -6042,7 +6187,18 @@ def _enrich_packed_hist_rows(
                     and reas_t * 20 >= out_t * 3
                     and (thinking_ms <= buf_flush_ms or reas_t * 1000 > thinking_ms * buf_burst_tps)
                 )
-                if decode_ms >= min_dec_ms and out_t >= min_dec_tok and not is_buf_reas:
+                is_buf_burst = (
+                    ttft_ms * 100 >= duration_ms * max_ttft_pct
+                    or (decode_ms < buf_burst_dec and ttft_ms * 100 >= duration_ms * buf_burst_pct)
+                    or (
+                        first_item_type == "reasoning"
+                        and reas_t > 0
+                        and thinking_ms <= buf_flush_ms
+                        and ttft_ms * 100 >= duration_ms * buf_reas_pct
+                        and (decode_ms < buf_burst_dec or ttft_ms >= buf_stall_ttft)
+                    )
+                )
+                if decode_ms >= min_dec_ms and out_t >= min_dec_tok and not is_buf_reas and not is_buf_burst:
                     if lazy_display:
                         if out_t * 1000.0 <= max_speed * decode_ms or round(out_t / (decode_ms / 1000.0), 1) <= max_speed:
                             speed_kind = "decode"
@@ -6248,11 +6404,21 @@ def _enrich_packed_hist_row(
                     or (first_msg_ms is not None and done_ms < first_msg_ms)
                 )
             )
+            row_iids = row[22]
+            is_trailing_reas_done = bool(
+                not has_tc
+                and isinstance(row_iids, (tuple, list))
+                and 0 < len(row_iids) < 24
+                and isinstance(row_iids[-1], str)
+                and row_iids[-1].startswith("rs_")
+            )
             if (
-                ((not has_tc and not has_msg) or is_stale_reas_done)
+                (
+                    (((not has_tc and not has_msg) or is_stale_reas_done) and (rm_ms is None or done_ms <= rm_ms + 500))
+                    or is_trailing_reas_done
+                )
                 and ans_t >= 20
                 and done_ms < ts_ms - 500
-                and (rm_ms is None or done_ms <= rm_ms + 500)
             ):
                 done_ms = ts_ms
             if timing_source == "none":
@@ -6295,7 +6461,26 @@ def _enrich_packed_hist_row(
                     or reas_t * 1000 > thinking_ms * BUFFERED_REASONING_BURST_TPS
                 )
             )
-            if decode_ms >= MIN_STEADY_DECODE_MS and out_t >= MIN_STEADY_DECODE_TOKENS and not is_buf_reas:
+            is_buf_burst = (
+                ttft_ms * 100 >= duration_ms * MAX_TTFT_RATIO_PCT
+                or (
+                    decode_ms < BUFFERED_BURST_MAX_DECODE_MS
+                    and ttft_ms * 100 >= duration_ms * BUFFERED_BURST_TTFT_RATIO_PCT
+                )
+                or (
+                    first_item_type == "reasoning"
+                    and reas_t > 0
+                    and thinking_ms <= BUFFERED_REASONING_FLUSH_MS
+                    and ttft_ms * 100 >= duration_ms * BUFFERED_REAS_TTFT_RATIO_PCT
+                    and (decode_ms < BUFFERED_BURST_MAX_DECODE_MS or ttft_ms >= BUFFERED_STALL_MIN_TTFT_MS)
+                )
+            )
+            if (
+                decode_ms >= MIN_STEADY_DECODE_MS
+                and out_t >= MIN_STEADY_DECODE_TOKENS
+                and not is_buf_reas
+                and not is_buf_burst
+            ):
                 cand_sp = round(out_t / (decode_ms / 1000.0), 1)
                 if cand_sp <= MAX_DECODE_SPEED_TPS:
                     speed = cand_sp

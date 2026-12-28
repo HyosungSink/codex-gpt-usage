@@ -5565,6 +5565,198 @@ console.log("CODEX_V160_RECON_ALL_OK");
             finally:
                 self._restore_env(old_env)
 
+    def test_v182_buffered_burst_decode_guard_and_4way_parity(self) -> None:
+        """Verify high-TTFT-ratio / buffered-burst decode spikes downgrade cleanly to e2e across all 4 enrichment paths while preserving genuine Fast-mode steady bursts."""
+        tz_sig = module._current_tz_sig()
+        t0 = int(datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+        # Case 1: High-TTFT short burst (ttft=7385ms [89.3%], dec=886ms, out=189 -> 213.3 tps fake spike -> must downgrade to e2e 22.9)
+        t1 = t0
+        raw_burst = module._make_raw_record(
+            thread_id="t-b1", step=1, ts_ms=t1 + 8271, response_id="resp_b1",
+            model="gpt-6.3-astra", effort="high", service_tier="default", originator="Codex",
+            inp=340000, cr=339000, cw=0, out_t=189, reas_t=0,
+            prev_boundary_ms=t1, prev_boundary_kind="tool_output",
+            first_item_ms=t1 + 7385, first_item_type="custom_tool_call",
+            first_msg_ms=None, reasoning_ms=0, last_item_done_ms=t1 + 8271,
+            has_tool_call=True, has_message=False, item_ids=[],
+        )
+        # Case 2: Extreme TTFT ratio >= 90% even with dec=3000ms (ttft=27000ms [90.0%], dec=3000ms, out=401 -> must downgrade to e2e 13.4)
+        t2 = t0 + 60_000
+        raw_ttft90 = module._make_raw_record(
+            thread_id="t-b2", step=2, ts_ms=t2 + 30000, response_id="resp_b2",
+            model="gpt-6.2-sol", effort="high", service_tier="priority", originator="Codex",
+            inp=200000, cr=10000, cw=0, out_t=401, reas_t=289,
+            prev_boundary_ms=t2, prev_boundary_kind="user",
+            first_item_ms=t2 + 27000, first_item_type="reasoning",
+            first_msg_ms=t2 + 29950, reasoning_ms=2900, last_item_done_ms=t2 + 30000,
+            has_tool_call=False, has_message=True, item_ids=[],
+        )
+        # Case 3: Long >=10s stall + >=78% TTFT + instant 0ms reasoning dump (ttft=18735ms [81.5%], dec=4241ms -> must downgrade to e2e 30.9)
+        t3 = t0 + 120_000
+        raw_stall = module._make_raw_record(
+            thread_id="t-b3", step=3, ts_ms=t3 + 22976, response_id="resp_b3",
+            model="gpt-6.3-astra", effort="high", service_tier="default", originator="Codex",
+            inp=32000, cr=28000, cw=0, out_t=711, reas_t=14,
+            prev_boundary_ms=t3, prev_boundary_kind="tool_output",
+            first_item_ms=t3 + 18735, first_item_type="reasoning",
+            first_msg_ms=t3 + 18736, reasoning_ms=0, last_item_done_ms=t3 + 22976,
+            has_tool_call=True, has_message=True, item_ids=[],
+        )
+        # Case 4: Buffered 0ms-flush reasoning burst at 74% TTFT & dec=1036ms (ttft=2920ms [73.8%], out=147, reas=16 -> must downgrade to e2e 37.2)
+        t4 = t0 + 180_000
+        raw_reas_burst = module._make_raw_record(
+            thread_id="t-b4", step=4, ts_ms=t4 + 3956, response_id="resp_b4",
+            model="gpt-6.3-astra", effort="high", service_tier="priority", originator="Codex",
+            inp=250000, cr=249000, cw=0, out_t=147, reas_t=16,
+            prev_boundary_ms=t4, prev_boundary_kind="tool_output",
+            first_item_ms=t4 + 2920, first_item_type="reasoning",
+            first_msg_ms=None, reasoning_ms=0, last_item_done_ms=t4 + 3956,
+            has_tool_call=True, has_message=False, item_ids=[],
+        )
+        # Case 5: Interrupted mid-stream tool call after [rs_1, msg_1, rs_2] (stale done_ms 30.6s early -> must recover ts_ms -> 50.0 tok/s!)
+        t5 = t0 + 240_000
+        raw_interrupted = module._make_raw_record(
+            thread_id="t-b5", step=5, ts_ms=t5 + 38507, response_id="resp_b5",
+            model="gpt-6.3-astra", effort="ultra", service_tier="default", originator="Codex",
+            inp=320000, cr=319600, cw=0, out_t=1808, reas_t=121,
+            prev_boundary_ms=t5, prev_boundary_kind="tool_output",
+            first_item_ms=t5 + 2331, first_item_type="reasoning",
+            first_msg_ms=t5 + 2635, reasoning_ms=4075, last_item_done_ms=t5 + 7886,
+            has_tool_call=False, has_message=True,
+            item_ids=["rs_aaa1", "msg_aaa2", "rs_aaa3"],
+        )
+        # Case 6: Genuine Fast-mode 109.1 tok/s long steady decode (ttft=2414ms [45.4%], dec=2905ms, out=317 -> MUST remain decode!)
+        t6 = t0 + 300_000
+        raw_real_fast = module._make_raw_record(
+            thread_id="t-b6", step=6, ts_ms=t6 + 5319, response_id="resp_b6",
+            model="gpt-6.3-astra", effort="high", service_tier="priority", originator="Codex",
+            inp=290000, cr=288000, cw=0, out_t=317, reas_t=96,
+            prev_boundary_ms=t6, prev_boundary_kind="tool_output",
+            first_item_ms=t6 + 2414, first_item_type="reasoning",
+            first_msg_ms=None, reasoning_ms=307, last_item_done_ms=t6 + 5319,
+            has_tool_call=True, has_message=False, item_ids=[],
+        )
+
+        raws = [raw_burst, raw_ttft90, raw_stall, raw_reas_burst, raw_interrupted, raw_real_fast]
+        refs = [module.enrich_record(r, None, tz_sig=tz_sig) for r in raws]
+        self.assertEqual(refs[0]["speed_kind"], "e2e")
+        self.assertAlmostEqual(refs[0]["speed"], 22.9, places=1)
+        self.assertEqual(refs[1]["speed_kind"], "e2e")
+        self.assertAlmostEqual(refs[1]["speed"], 13.4, places=1)
+        self.assertEqual(refs[2]["speed_kind"], "e2e")
+        self.assertAlmostEqual(refs[2]["speed"], 30.9, places=1)
+        self.assertEqual(refs[3]["speed_kind"], "e2e")
+        self.assertAlmostEqual(refs[3]["speed"], 37.2, places=1)
+        self.assertEqual(refs[4]["speed_kind"], "decode")
+        self.assertEqual(refs[4]["decode_ms"], 36176)
+        self.assertAlmostEqual(refs[4]["speed"], 50.0, places=1)
+        self.assertEqual(refs[5]["speed_kind"], "decode")
+        self.assertAlmostEqual(refs[5]["speed"], 109.1, places=1)
+
+        # Also verify SQLite exact timing path hits the exact same guard & interrupted-item recovery
+        sq_burst = {
+            "thread_id": "t-b1",
+            "send_ms": t1,
+            "first_item_ms": t1 + 7385,
+            "first_item_type": "custom_tool_call",
+            "first_msg_ms": None,
+            "reasoning_ms": 0,
+            "last_item_done_ms": t1 + 8271,
+            "exec_ms": t1 + 8271,
+            "done_ms": t1 + 8271,
+            "resp_id": "resp_b1",
+        }
+        sq_ref = module.enrich_record(raw_burst, sq_burst, tz_sig=tz_sig)
+        self.assertEqual(sq_ref["timing_source"], "sqlite_log")
+        self.assertEqual(sq_ref["speed_kind"], "e2e")
+        self.assertAlmostEqual(sq_ref["speed"], 22.9, places=1)
+
+        sq_interrupted = {
+            "thread_id": "t-b5",
+            "send_ms": t5,
+            "first_item_ms": t5 + 2331,
+            "first_item_type": "reasoning",
+            "first_msg_ms": t5 + 2635,
+            "reasoning_ms": 4075,
+            "last_item_done_ms": t5 + 7907,
+            "exec_ms": None,
+            "done_ms": t5 + 7907,
+            "resp_id": "",
+            "item_ids": ["rs_aaa1", "msg_aaa2", "rs_aaa3", "ctc_interrupted"],
+        }
+        sq_int_ref = module.enrich_record(raw_interrupted, sq_interrupted, tz_sig=tz_sig)
+        self.assertEqual(sq_int_ref["timing_source"], "sqlite_log")
+        self.assertEqual(sq_int_ref["speed_kind"], "decode")
+        self.assertEqual(sq_int_ref["decode_ms"], 36176)
+        self.assertAlmostEqual(sq_int_ref["speed"], 50.0, places=1)
+
+        # Verify cross-thread SQLite span hijack protection in enrich_record AND SqliteTimingStore
+        sq_wrong_thread = dict(sq_burst, thread_id="t-other-session", send_ms=t6 + 3000, first_item_ms=t6 + 4000, done_ms=t6 + 5319)
+        cross_ref = module.enrich_record(raw_real_fast, sq_wrong_thread, tz_sig=tz_sig)
+        self.assertEqual(cross_ref["timing_source"], "rollout")
+        self.assertAlmostEqual(cross_ref["speed"], 109.1, places=1)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            st = module.SqliteTimingStore()
+            st._cache_path = Path(tmpdir) / "sq.json"
+            st._loaded = True
+            st._state = st._empty_state()
+            base_sec = t0 // 1000
+            # Two concurrent threads; anonymous last_model_response_id for thread A must NOT bind to thread B!
+            rows = [
+                (1, base_sec, 0, "tid-A", "feedback_tags", 'endpoint="/responses"'),
+                (2, base_sec + 1, 0, "tid-A", "codex_core::stream_events_utils", 'Output item item_type="reasoning" item_id="rs_aaaaaaaaaaaaaaaa111111111111"'),
+                (3, base_sec + 2, 0, "tid-B", "feedback_tags", 'endpoint="/responses"'),
+                (4, base_sec + 3, 0, "tid-B", "codex_core::stream_events_utils", 'Output item item_type="reasoning" item_id="rs_bbbbbbbbbbbbbbbb222222222222"'),
+                (5, base_sec + 4, 0, "", "feedback_tags", 'last_model_response_id="resp_aaaaaaaaaaaaaaaa999999999999"'),
+                # Also an unrelated resp_id with no matching active thread must NOT hijack tid-B
+                (6, base_sec + 5, 0, "", "feedback_tags", 'last_model_response_id="resp_cccccccccccccccc333333333333"'),
+            ]
+            st._ingest_rows(rows)
+            sp_a, _ = st.lookup_with_id(
+                item_ids=[],
+                response_id="resp_aaaaaaaaaaaaaaaa999999999999",
+                thread_id="tid-A",
+                end_ms=(base_sec + 4) * 1000,
+                allow_ts_fallback=False,
+            )
+            self.assertIsNotNone(sp_a)
+            assert sp_a is not None
+            self.assertEqual(sp_a["thread_id"], "tid-A")
+            # Cross-thread lookup for tid-B with tid-A's resp_id must be rejected
+            sp_cross, _ = st.lookup_with_id(
+                item_ids=[],
+                response_id="resp_aaaaaaaaaaaaaaaa999999999999",
+                thread_id="tid-B",
+                end_ms=(base_sec + 4) * 1000,
+                allow_ts_fallback=False,
+            )
+            self.assertIsNone(sp_cross)
+            # Unrelated resp_cccc must not have been bound to tid-B
+            sp_c, _ = st.lookup_with_id(
+                item_ids=[],
+                response_id="resp_cccccccccccccccc333333333333",
+                thread_id="tid-B",
+                end_ms=(base_sec + 5) * 1000,
+                allow_ts_fallback=False,
+            )
+            self.assertIsNone(sp_c)
+
+        # Verify 100% 4-way exact parity across packed single, packed batch, and HistColumnStore
+        packed = module._validate_packed_rows(module._pack_raw_records(raws))
+        assert packed is not None
+        batch_out = module._enrich_packed_hist_rows(packed, tz_sig=tz_sig, lazy_display=False)
+        hc = module.HistColumnStore()
+        sr: set[str] = set()
+        sf: dict[int, int | list[int]] = {}
+        hc.append_packed_rows(packed, tz_sig, "primary", sr, sf, tier_cache={}, eff_cache={}, price_cache={})
+        hc.finalize(sr, sf)
+        for idx, ref in enumerate(refs):
+            self.assertEqual(module._enrich_packed_hist_row(packed[idx], tz_sig=tz_sig), ref)
+            self.assertEqual(batch_out[idx], ref)
+            self.assertEqual(hc.materialize_row(idx, tz_sig), ref)
+
 
 if __name__ == "__main__":
     unittest.main()
