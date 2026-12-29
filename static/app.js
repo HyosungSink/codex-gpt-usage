@@ -934,6 +934,32 @@
     return `${prefix}${Math.round(n)}${unit}`;
   }
 
+  function fmtModelSpeedSplit(m, lang, { compactMode = false } = {}) {
+    if (!m) return "—";
+    const fCnt = Number(m.speed_count_fast || 0);
+    const sCnt = Number(m.speed_count_std || 0);
+    const fSp = Number(m.avg_speed_fast || 0);
+    const sSp = Number(m.avg_speed_std || 0);
+    const unit = lang === "zh" ? (compactMode ? " tok/s" : " token/秒") : " tok/s";
+    if (fCnt > 0 && sCnt > 0 && fSp > 0 && sSp > 0) {
+      if (compactMode) {
+        return lang === "zh"
+          ? `标准 ${Math.round(sSp)} / Fast ${Math.round(fSp)}${unit}`
+          : `Std ${Math.round(sSp)} / Fast ${Math.round(fSp)}${unit}`;
+      }
+      return lang === "zh"
+        ? `标准 ${Math.round(sSp)} · Fast ${Math.round(fSp)}${unit}`
+        : `Std ${Math.round(sSp)} · Fast ${Math.round(fSp)}${unit}`;
+    }
+    if (fCnt > 0 && fSp > 0) {
+      return `Fast ${Math.round(fSp)}${unit}`;
+    }
+    if (sCnt > 0 && sSp > 0) {
+      return `${Math.round(sSp)}${unit}`;
+    }
+    return fmtSpeed(m.avg_speed, "decode", lang);
+  }
+
   function fmtUpdatedTime(iso) {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return String(iso || "").slice(11, 19);
@@ -1341,6 +1367,7 @@
     let pendingSearchRender = false;
     let pointerDownInMount = false;
     let selectInteracting = false;
+    let selectInteractAt = 0;
     let selectInteractTimer = null;
     function clearSelectInteracting(shouldFlush = true) {
       if (selectInteractTimer) {
@@ -1588,7 +1615,8 @@
       return JSON.stringify([
         d.period, d.start_date, d.end_date, d.source_filter || "", d.requests_total, d.requests_matched, d.requests_offset,
         d.requests_filter?.model, d.requests_filter?.q,
-        tot.requests, tot.tokens, tot.avg_ttft_ms, tot.p95_ttft_ms, tot.avg_duration_ms, tot.avg_speed,
+        tot.requests, tot.tokens, tot.avg_ttft_ms, tot.p95_ttft_ms, tot.avg_duration_ms,
+        tot.avg_speed, tot.avg_speed_fast, tot.avg_speed_std, tot.speed_count_fast, tot.speed_count_std,
         tot.cache_hit, tot.cost, tot.sqlite_ttft_count,
         d.sqlite?.mode, d.sqlite?.last_id, d.sqlite?.last_error, d.sqlite?.spans_cached,
         d.data_bounds?.min_day, d.data_bounds?.max_day,
@@ -2238,21 +2266,26 @@
         if (seq !== reconcileFetchSeq) return;
         const nextFp = computeReconcileFingerprint(payload);
         const unchanged = silent && !deferredSilentRender && !state.reconcileError && Boolean(state.reconcileData) && nextFp === lastReconcileFp;
-        const keyChanged = state.reconcileKey !== reqKey;
+        if (payload.period) state.period = payload.period;
+        if (payload.period === "custom") {
+          if (payload.start_date) state.customStart = payload.start_date;
+          if (payload.end_date) state.customEnd = payload.end_date;
+        }
+        const normKey = currentReconcileReqKey();
+        const keyChanged = state.reconcileKey !== normKey;
         if (reconcileCache.has(reqKey)) reconcileCache.delete(reqKey);
         reconcileCache.set(reqKey, { data: payload, ts: Date.now() });
+        if (normKey !== reqKey) {
+          if (reconcileCache.has(normKey)) reconcileCache.delete(normKey);
+          reconcileCache.set(normKey, { data: payload, ts: Date.now() });
+        }
         while (reconcileCache.size > RECONCILE_CACHE_MAX) {
           const oldest = reconcileCache.keys().next().value;
           if (oldest === undefined) break;
           reconcileCache.delete(oldest);
         }
         state.reconcileData = payload;
-        state.reconcileKey = reqKey;
-        if (payload.period) state.period = payload.period;
-        if (payload.period === "custom") {
-          if (payload.start_date) state.customStart = payload.start_date;
-          if (payload.end_date) state.customEnd = payload.end_date;
-        }
+        state.reconcileKey = normKey;
         lastReconcileFp = nextFp;
         state.reconcileLoading = false;
         reconcileSilentInFlight = false;
@@ -2603,7 +2636,7 @@
           </span>
           <span class="model-mini-metrics num">
             <span>TTFT ${esc(fmtSec(m.avg_ttft_ms, state.lang))}</span>
-            <span>${esc(fmtSpeed(m.avg_speed, "decode", state.lang))}</span>
+            <span>${esc(fmtModelSpeedSplit(m, state.lang, { compactMode: true }))}</span>
           </span>
         </button>`).join("");
 
@@ -2680,6 +2713,21 @@
         </div>`;
       }).join("");
 
+      const totFastCnt = Number(tot.speed_count_fast || 0);
+      const totStdCnt = Number(tot.speed_count_std || 0);
+      const totFastSp = Number(tot.avg_speed_fast || 0);
+      const totStdSp = Number(tot.avg_speed_std || 0);
+      const speedSubLines = tr.kpi.speedSub(fmtSec(tot.avg_duration_ms, state.lang), pct(tot.cache_hit || 0), tot.speed_count || 0);
+      if (totFastCnt > 0 && totStdCnt > 0 && totFastSp > 0 && totStdSp > 0) {
+        speedSubLines.unshift(
+          state.lang === "zh"
+            ? `标准 ${Math.round(totStdSp)} · Fast ${Math.round(totFastSp)} token/秒`
+            : `Std ${Math.round(totStdSp)} · Fast ${Math.round(totFastSp)} tok/s`
+        );
+      } else if (totFastCnt > 0 && totFastSp > 0 && totStdCnt === 0) {
+        speedSubLines.unshift(`Fast ${Math.round(totFastSp)}${state.lang === "zh" ? " token/秒" : " tok/s"}`);
+      }
+
       const perfCard = `
         <div class="kpi-cell kpi-perf-cell">
           <div class="kpi-perf-row">
@@ -2695,7 +2743,7 @@
                 <span class="kpi-label">${esc(tr.kpi.speedTitle)}</span>
               </div>
               <div class="kpi-value num">${esc(fmtSpeed(tot.avg_speed, "decode", state.lang))}</div>
-              <div class="kpi-sub kpi-sub-list num">${tr.kpi.speedSub(fmtSec(tot.avg_duration_ms, state.lang), pct(tot.cache_hit || 0), tot.speed_count || 0).map((ln) => `<div class="kpi-sub-item">${esc(ln)}</div>`).join("")}</div>
+              <div class="kpi-sub kpi-sub-list num">${speedSubLines.map((ln) => `<div class="kpi-sub-item">${esc(ln)}</div>`).join("")}</div>
             </div>
           </div>
           <div class="model-mini-list">${miniModels || `<div class="kpi-sub">${esc(tr.noData)}</div>`}</div>
@@ -2819,12 +2867,13 @@
                   <span class="num">${esc(fmtSec(m.avg_ttft_ms, state.lang))}</span>
                 </div>
                 <div class="breakdown-bar"><div class="breakdown-bar-fill" style="width:${share}%;background:${hashColor(m.model)}"></div></div>
-                <div class="breakdown-meta num">${esc(`${m.requests} ${tr.reqUnit}`)} · ${esc(compact(m.tokens))} · ${esc(fmtSpeed(m.avg_speed, "decode", state.lang))} · ${esc(pct(m.cache_hit))} · ${esc(fmtAggCost(m))}</div>
+                <div class="breakdown-meta num">${esc(`${m.requests} ${tr.reqUnit}`)} · ${esc(compact(m.tokens))} · ${esc(fmtModelSpeedSplit(m, state.lang))} · ${esc(pct(m.cache_hit))} · ${esc(fmtAggCost(m))}</div>
               </button>`;
           }).join("")
         : `<div class="kpi-sub">${esc(tr.noData)}</div>`;
 
-      const modeBadge = getSqliteBadgeInfo(sq, tr);
+      const isInitInst = state.metric === "ttft" || state.metric === "speed" || state.metric === "cache_hit";
+      const initPtsCnt = state.metric === "speed" ? Number(tot.speed_count || 0) : Number(tot.requests || 0);
       const ovFilterChip = state.selectedModel
         ? `<button class="filter-chip" data-clear-model="1" aria-label="${esc(tr.clearModelFilter(state.selectedModel))}" type="button"><span class="model-dot" style="background:${hashColor(state.selectedModel)}"></span><span>${esc(state.selectedModel)}</span><span aria-hidden="true">×</span></button>`
         : "";
@@ -2843,7 +2892,7 @@
               ${ovFilterChip}
             </div>
             <div class="toolbar-right">
-              <span class="chart-meta-pill num" id="chart-meta-pill"><span class="chart-meta-dot" aria-hidden="true"></span>${esc(modeBadge.label)}</span>
+              <span class="chart-meta-pill num" id="chart-meta-pill"><span class="chart-meta-dot${isInitInst ? " inst" : ""}" aria-hidden="true"></span>${esc(`${initPtsCnt} ${tr.ptsUnit}`)}</span>
               <button class="icon-btn${state.loading ? " spinning" : ""}" id="toolbar-refresh-btn" data-action="refresh" data-refresh-scope="data" type="button">${ICONS.refresh}<span>${esc(tr.refresh)}</span></button>
             </div>
           </div>
@@ -5532,7 +5581,7 @@
           ctx.fillStyle = colAxis;
           ctx.textAlign = "center";
           const topBreaks = breaks.length > 10
-            ? [...breaks].sort((a, b) => (b.x1 - b.x0) - (a.x1 - a.x0)).slice(0, 10).sort((a, b) => a.x0 - b.x0)
+            ? [...breaks].sort((a, b) => (b.dt || 0) - (a.dt || 0)).slice(0, 10).sort((a, b) => a.x0 - b.x0)
             : breaks;
           let lastBrX = -Infinity;
           for (const br of topBreaks) {
@@ -6355,6 +6404,7 @@
             }
             state.activeTab = next;
             if (typeof btn.focus === "function") btn.focus({ preventScroll: true });
+            scheduleAutoRefresh();
             if (next === "reconcile") {
               deferredSilentRender = false;
               deferredSettingsRender = false;
@@ -7030,6 +7080,8 @@
       if (isSelectTarget) {
         // Native macOS <select> popups swallow pointerup; track via selectInteracting instead of pointerDownInMount
         selectInteracting = true;
+        selectInteractAt = Date.now();
+        armSelectInteractFallback(6000);
       } else {
         if (selectInteracting) clearSelectInteracting(true);
         pointerDownInMount = true;
@@ -7048,7 +7100,8 @@
       if (!ev.target || String(ev.target.tagName || "").toUpperCase() !== "SELECT") return;
       if (ev.key === " " || ev.key === "Enter" || ev.key === "ArrowDown" || ev.key === "ArrowUp") {
         selectInteracting = true;
-        armSelectInteractFallback(2500);
+        selectInteractAt = Date.now();
+        armSelectInteractFallback(6000);
       } else if (ev.key === "Escape") {
         clearSelectInteracting(true);
       }
@@ -7056,6 +7109,11 @@
     mount.addEventListener("change", (ev) => {
       if (ev.target && String(ev.target.tagName || "").toUpperCase() === "SELECT") {
         pointerDownInMount = false;
+        clearSelectInteracting(true);
+      }
+    }, true);
+    mount.addEventListener("blur", (ev) => {
+      if (ev.target && String(ev.target.tagName || "").toUpperCase() === "SELECT") {
         clearSelectInteracting(true);
       }
     }, true);
@@ -7072,8 +7130,8 @@
     };
     mount.addEventListener("wheel", bumpPassiveActivity, { passive: true });
     mount.addEventListener("pointermove", () => {
-      // Native macOS <select> popups grab pointer while open; first pointermove in page proves dismissal
-      if (selectInteracting) clearSelectInteracting(true);
+      // Ignore residual pointermove right after opening <select>; once popup closes (>400ms), clear guard
+      if (selectInteracting && (Date.now() - selectInteractAt) > 400) clearSelectInteracting(true);
       bumpPassiveActivity();
     }, { passive: true });
     // Dismiss pinned touch chart tooltip when tapping anywhere outside the overlay canvas, then flush deferred silent render

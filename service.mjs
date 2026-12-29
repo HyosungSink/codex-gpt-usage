@@ -60,8 +60,11 @@ function isPrivateLanHttpOrigin(rawOrigin) {
 
 function sanitizeErrorPaths(msg) {
   return String(msg || "internal server error")
-    .replace(/(?:\/Users\/|\/home\/|\/private\/var\/|\/var\/folders\/|\/tmp\/)[^\s:'"`,)}\]]+/g, "<path>")
-    .replace(/[A-Za-z]:\\(?:[^\\\s:'"`,)}\]]+\\)*[^\\\s:'"`,)}\]]*/g, "<path>");
+    .replace(/(['"])(?:\/(?:Users|home|Volumes|Library|private\/var|var\/folders|tmp|opt|etc|data|mnt|srv|root)\/[^'"\r\n]+)\1/g, "$1<path>$1")
+    .replace(/(['"])[A-Za-z]:[\\/][^'"\r\n]+\1/g, "$1<path>$1")
+    .replace(/(?:\/(?:Users|home|Volumes|Library|private\/var|var\/folders|tmp|opt|etc|data|mnt|srv|root)\/)[^\s:'"`,)}\]]+(?:\s+(?![-–—|·•])[^\s:'"`,)}\]]+){0,3}(?=\/[^\s:'"`,)}\]]+)/g, "<path>")
+    .replace(/(?:\/(?:Users|home|Volumes|Library|private\/var|var\/folders|tmp|opt|etc|data|mnt|srv|root)\/)[^\s:'"`,)}\]]+/g, "<path>")
+    .replace(/[A-Za-z]:[\\/](?:[^\\/\s:'"`,)}\]]+[\\/])*[^\\/\s:'"`,)}\]]*/g, "<path>");
 }
 
 const VALID_IPV6_HOST_RE = /^\[([0-9a-f:.]+)\](?::([1-9]\d{0,4}))?$/i;
@@ -267,6 +270,7 @@ let workerSeq = 0;
 let workerActivitySeq = 0;
 let workerIdleTimer = null;
 let lastZstIndexing = false;
+let lastQuotaIndexing = false;
 let idleCheckRunning = false;
 let shuttingDown = false;
 const exitingWorkers = new Set();
@@ -397,16 +401,21 @@ async function onWorkerIdleTimeout() {
     return;
   }
   const actSeqBefore = workerActivitySeq;
-  if (lastZstIndexing) {
+  if (lastZstIndexing || lastQuotaIndexing) {
     idleCheckRunning = true;
     try {
       const st = await sendWorkerRequest({ cmd: "zst_status" }, 5000, { touchIdle: false });
       if (workerProc === targetProc && workerActivitySeq === actSeqBefore) {
-        lastZstIndexing = Boolean(st?.indexing);
+        const stillIdx = Boolean(st?.indexing);
+        if (!stillIdx) {
+          lastZstIndexing = false;
+          lastQuotaIndexing = false;
+        }
       }
     } catch {
       if (workerProc === targetProc && workerActivitySeq === actSeqBefore) {
         lastZstIndexing = false;
+        lastQuotaIndexing = false;
       }
     } finally {
       idleCheckRunning = false;
@@ -425,7 +434,7 @@ async function onWorkerIdleTimeout() {
       }
       return;
     }
-    if (lastZstIndexing) {
+    if (lastZstIndexing || lastQuotaIndexing) {
       scheduleWorkerIdleCheck(Math.min(Math.max(WORKER_IDLE_MS, 2000), 30_000));
       return;
     }
@@ -468,6 +477,7 @@ function stopWorker(targetProc = workerProc, { reason = "", immediate = false, f
   if (workerProc === targetProc) {
     clearWorkerIdleTimer();
     lastZstIndexing = false;
+    lastQuotaIndexing = false;
     workerProc = null;
   }
   trackExitingWorker(targetProc);
@@ -562,6 +572,7 @@ function ensureWorker() {
     } else {
       clearWorkerIdleTimer();
       lastZstIndexing = false;
+      lastQuotaIndexing = false;
       workerProc = null;
     }
   }
@@ -698,6 +709,7 @@ function ensureWorker() {
       if (workerProc === proc) {
         clearWorkerIdleTimer();
         lastZstIndexing = false;
+        lastQuotaIndexing = false;
         workerProc = null;
       }
       trackExitingWorker(proc);
@@ -753,13 +765,14 @@ function ensureWorker() {
     if (workerProc === proc) {
       clearWorkerIdleTimer();
       lastZstIndexing = false;
+      lastQuotaIndexing = false;
       workerProc = null;
     }
 
     const statusDesc = signal ? `signal ${signal}` : `code ${code}`;
     const trimmedStderr = stderrBuf.trim();
     const errMsg = trimmedStderr
-      ? `codex worker exited (${statusDesc}): ${sanitizeErrorPaths(safeTailChars(trimmedStderr, 240))}`
+      ? `codex worker exited (${statusDesc}): ${safeTailChars(sanitizeErrorPaths(trimmedStderr), 240)}`
       : `codex worker exited (${statusDesc})`;
     rejectPendingFor(proc, new Error(errMsg));
   });
@@ -949,9 +962,7 @@ async function queryReconcile({ period = "default", start = "", end = "", source
     },
     { retryOnTimeout: false }
   ).then((data) => {
-    if (data?.timeline_status?.indexing && Number(data?.timeline_status?.pending_files || 0) > 0) {
-      lastZstIndexing = true;
-    }
+    lastQuotaIndexing = Boolean(data?.timeline_status?.indexing && Number(data?.timeline_status?.pending_files || 0) > 0);
     if (cacheEpoch === reqEpoch && settingsWritesInFlight === 0) {
       setMicroCache(key, data);
     }
@@ -1633,6 +1644,7 @@ export async function startServer({ port = 3499 } = {}) {
     shuttingDown = true;
     clearWorkerIdleTimer();
     lastZstIndexing = false;
+    lastQuotaIndexing = false;
     stopWorker(workerProc, { immediate });
     for (const p of [...exitingWorkers]) {
       terminateProc(p, { immediate });

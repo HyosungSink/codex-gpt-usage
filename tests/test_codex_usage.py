@@ -2331,6 +2331,7 @@ console.log("R4_FE_OK");
             corrupt_cache = root / "corrupt_sqlite_cache.json"
             corrupt_cache.write_text(json.dumps({
                 "version": module.CACHE_VERSION,
+                "ingest_rev": module.SQLITE_TIMING_INGEST_REV,
                 "spans": [],
                 "active_by_thread": {
                     "th-bad": [
@@ -4857,7 +4858,8 @@ console.log("CODEX_V160_RECON_ALL_OK");
             self.assertEqual(en_cmp["speed"], 0.0)
             self.assertEqual(en_cmp["speed_kind"], "none")
             self.assertEqual(en_cmp["decode_ms"], 0)
-            self.assertEqual(en_cmp["timing_source"], "rollout_dur_only")
+            self.assertEqual(en_cmp["duration_ms"], 0)
+            self.assertEqual(en_cmp["timing_source"], "none")
 
             # Legacy token_count arriving right AFTER compacted is also tagged is_compaction
             p_leg = Path(tmp_str) / "rollout-compact-legacy.jsonl"
@@ -4982,7 +4984,7 @@ console.log("CODEX_V160_RECON_ALL_OK");
             _mk_raw(4, 160, 56, 3400, 1135, 304, "reasoning"),         # 3: buffered reasoning burst (184 tps) -> e2e
             _mk_raw(5, 114, 38, 3818, 901, 81, "reasoning"),           # 4: buffered reasoning flush (<=100ms) -> e2e
             _mk_raw(6, 189, 0, 2975, 1747, 0, "message"),              # 5: genuine fast-mode burst -> decode (108.2)
-            _mk_raw(7, 100, 40, 2000, 1200, 600, "reasoning"),         # 6: steady reasoning (66.7 tps) -> decode (83.3)
+            _mk_raw(7, 160, 64, 2000, 1920, 960, "reasoning"),         # 6: steady reasoning (66.7 tps, >=150 tok) -> decode (83.3)
             _mk_raw(8, 6246, 0, 0, 12526, 0, "", is_cmp=True),         # 7: compaction -> none (0.0)
         ]
         expected_kinds = ["decode", "e2e", "e2e", "e2e", "e2e", "decode", "decode", "none"]
@@ -5268,8 +5270,8 @@ console.log("CODEX_V160_RECON_ALL_OK");
             # Strictly 0.40 / 10.0 = 0.04 (NOT 1.40 / 10.0 = 0.14!)
             self.assertAlmostEqual(cl["avg_usd_per_credit"], 0.04, places=5)
 
-            # 7) PARSER_REV == 6 selectively drops empty rev<6 shard entries for re-parse
-            self.assertEqual(module.PARSER_REV, 6)
+            # 7) PARSER_REV >= 6 selectively drops empty rev<6 shard entries for re-parse
+            self.assertGreaterEqual(module.PARSER_REV, 6)
             self.assertEqual(module.QUOTA_TIMELINE_CACHE_VERSION, 4)
             rev5_shard = root / "2026-06.json.gz"
             module._atomic_write_json_gz(rev5_shard, {
@@ -5972,7 +5974,7 @@ console.log("CODEX_V160_RECON_ALL_OK");
             now_ms=base_ms + 240_000,
         )
         s_multi = rb_multi["series"][0]
-        self.assertEqual(s_multi["reset_count"], 1, "Alternating two accounts must NOT explode into 3+ fake resets")
+        self.assertEqual(s_multi["reset_count"], 0, "Concurrent overlapping multi-account windows must NOT emit negative-duration fake resets")
         self.assertAlmostEqual(s_multi["total_drop_pct"], 11.0, places=2)
         self.assertAlmostEqual(s_multi["reconciled_cost"], 11.0, places=2)
 
@@ -6050,6 +6052,378 @@ console.log("CODEX_V160_RECON_ALL_OK");
         self.assertIn("reconcileFetchSeq += 1;", ui_src)
         self.assertIn("const flushBotSeg = () =>", ui_src)
         self.assertIn("const [s, e] = s0 <= e0 ? [s0, e0] : [e0, s0];", ui_src)
+
+    def test_v184_round8_audit_regressions(self) -> None:
+        """Verify all Round 8 fixes across Codex backend, SQLite safety, Fast/Std speed split, reconciliation, service, and UI."""
+        self.assertEqual(module.PARSER_REV, 7)
+        self.assertEqual(module.SQLITE_TIMING_INGEST_REV, 2)
+        self.assertEqual(module.MIN_STEADY_DECODE_TOKENS, 150)
+
+        def _swap_env(home_d: Path, cache_d: Path, cfg_d: Path) -> dict[str, str | None]:
+            keys = ("HOME", "CODEX_HOME", "CODEX_USAGE_CACHE_DIR", "CODEX_USAGE_CONFIG_DIR", "CODEX_USAGE_SETTINGS_PATH")
+            prev = {k: os.environ.get(k) for k in keys}
+            os.environ["HOME"] = str(home_d)
+            os.environ["CODEX_HOME"] = str(home_d / ".codex")
+            os.environ["CODEX_USAGE_CACHE_DIR"] = str(cache_d)
+            os.environ["CODEX_USAGE_CONFIG_DIR"] = str(cfg_d)
+            os.environ["CODEX_USAGE_SETTINGS_PATH"] = str(cfg_d / "settings.json")
+            module._SETTINGS_CACHE = None
+            return prev
+
+        def _restore_env(prev: dict[str, str | None]) -> None:
+            for k, v in prev.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            module._SETTINGS_CACHE = None
+
+        # 1) [C-P0-1] all -> 7d -> today switch with warm _hist_col must NEVER raise UnboundLocalError
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            codex_home = home / ".codex"
+            old_day = datetime.now(timezone.utc) - timedelta(days=25)
+            old_dir = codex_home / "sessions" / old_day.strftime("%Y/%m/%d")
+            old_dir.mkdir(parents=True, exist_ok=True)
+            now_dt = datetime.now(timezone.utc)
+            new_dir = codex_home / "sessions" / now_dt.strftime("%Y/%m/%d")
+            new_dir.mkdir(parents=True, exist_ok=True)
+
+            old_ts = int(old_day.timestamp() * 1000)
+            new_ts = int(now_dt.timestamp() * 1000)
+            old_iso = old_day.isoformat().replace("+00:00", "Z")
+            new_iso = now_dt.isoformat().replace("+00:00", "Z")
+            old_f = old_dir / f"rollout-{old_day.strftime('%Y-%m-%dT%H-%M-%S')}-aaaaaaaa-1111-2222-3333-444444444444.jsonl"
+            old_f.write_text(
+                json.dumps({
+                    "timestamp": old_iso,
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp_old1111111111111111",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 300, "reasoning_output_tokens": 0},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            old_mtime = old_day.timestamp()
+            os.utime(old_f, (old_mtime, old_mtime))
+
+            new_f = new_dir / f"rollout-{now_dt.strftime('%Y-%m-%dT%H-%M-%S')}-bbbbbbbb-1111-2222-3333-444444444444.jsonl"
+            new_f.write_text(
+                json.dumps({
+                    "timestamp": new_iso,
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp_new2222222222222222",
+                        "model": "gpt-6.3-astra",
+                        "usage": {"input_tokens": 2000, "cached_input_tokens": 1500, "output_tokens": 400, "reasoning_output_tokens": 0},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            # Force cold-jsonl sharding so _hist_col is materialized on "all"
+            old_env = _swap_env(home, root / "cache", root / "cfg")
+            orig_thresh = module.COLD_JSONL_THRESHOLD
+            try:
+                module.COLD_JSONL_THRESHOLD = 0
+                store = module.CodexUsageStore(allow_bg_zst=False)
+                rep_all = store.query_report(period="all")
+                self.assertEqual(rep_all["totals"]["requests"], 2)
+                self.assertIsNotNone(store._hist_col)
+                # Mutate today's file so load() recomputes instead of hitting _enriched_key cache, hitting elif _hist_col!
+                with new_f.open("a", encoding="utf-8") as fh:
+                    fh.write(
+                        json.dumps({
+                            "timestamp": (now_dt + timedelta(seconds=2)).isoformat().replace("+00:00", "Z"),
+                            "type": "token_usage_record",
+                            "payload": {
+                                "response_id": "resp_new3333333333333333",
+                                "model": "gpt-6.3-astra",
+                                "usage": {"input_tokens": 2200, "cached_input_tokens": 1800, "output_tokens": 350, "reasoning_output_tokens": 0},
+                            },
+                        }) + "\n"
+                    )
+                rep_7d = store.query_report(period="7d")
+                self.assertEqual(rep_7d["totals"]["requests"], 2)
+                rep_today = store.query_report(period="today")
+                self.assertEqual(rep_today["totals"]["requests"], 2)
+            finally:
+                module.COLD_JSONL_THRESHOLD = orig_thresh
+                _restore_env(old_env)
+
+        # 2) [C-P0-2] Mid-stream disconnect/retry poisoning: lookup_with_id prioritizes response_id & prefix parity;
+        #    rollout parser clears Attempt-1 on prefix shift; 4 enrichment paths reject reas==0 && first_item_type=="reasoning"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_env = _swap_env(root / "home", root / "cache", root / "cfg")
+            try:
+                sq = module.SqliteTimingStore()
+                sq._loaded = True
+                sq._state["wal_mode_used"] = "wal_ro_short"
+                t0 = 1_767_000_000_000
+                # Span 0: abandoned Attempt 1 (rs_0123...) 300s earlier, no resp_id
+                sq._commit_span({
+                    "thread_id": "t-retry",
+                    "send_ms": t0,
+                    "first_item_ms": t0 + 1000,
+                    "first_item_type": "reasoning",
+                    "done_ms": t0 + 300_000,
+                    "resp_id": "",
+                    "item_ids": ["rs_0123456789abcdef00000001"],
+                })
+                # Span 1: winning Attempt 2 (msg_fedc...) 5s duration with resp_id
+                sq._commit_span({
+                    "thread_id": "t-retry",
+                    "send_ms": t0 + 295_000,
+                    "first_item_ms": t0 + 296_000,
+                    "first_item_type": "message",
+                    "done_ms": t0 + 300_000,
+                    "resp_id": "resp_fedcba987654321000000001",
+                    "item_ids": ["msg_fedcba987654321000000002"],
+                })
+                sp_hit, _ = sq.lookup_with_id(
+                    item_ids=["rs_0123456789abcdef00000001", "msg_fedcba987654321000000002"],
+                    response_id="resp_fedcba987654321000000001",
+                    thread_id="t-retry",
+                    end_ms=t0 + 300_000,
+                )
+                assert sp_hit is not None
+                self.assertEqual(sp_hit["resp_id"], "resp_fedcba987654321000000001")
+                self.assertEqual(sp_hit["send_ms"], t0 + 295_000)
+
+                # Rollout parser clears Attempt-1 rs_0123... when Attempt-2 msg_fedc... arrives
+                lines_retry = [
+                    json.dumps({"timestamp": "2026-12-28T10:00:00.000Z", "type": "response_item", "payload": {"type": "message", "role": "user"}}).encode(),
+                    json.dumps({"timestamp": "2026-12-28T10:00:02.000Z", "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": t0 + 1000, "completed_at_ms": t0 + 2000, "item": {"type": "Reasoning", "id": "rs_0123456789abcdef00000001"}}}).encode(),
+                    json.dumps({"timestamp": "2026-12-28T10:04:58.000Z", "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": t0 + 296_000, "completed_at_ms": t0 + 298_000, "item": {"type": "AgentMessage", "id": "msg_fedcba987654321000000002"}}}).encode(),
+                    json.dumps({"timestamp": "2026-12-28T10:05:00.000Z", "type": "token_usage_record", "payload": {"response_id": "resp_fedcba987654321000000001", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1000, "cached_input_tokens": 900, "output_tokens": 300, "reasoning_output_tokens": 0}}}).encode(),
+                ]
+                recs_r, _ = module._parse_rollout_bytes_iter(iter(lines_retry), Path("rollout-2026-12-28T10-00-00-t-retry.jsonl"))
+                self.assertEqual(len(recs_r), 1)
+                self.assertEqual(recs_r[0]["item_ids"], ["msg_fedcba987654321000000002"])
+                self.assertEqual(recs_r[0]["rollout_first_item_type"], "message")
+
+                # Impossible pair (reas==0 & first_item_type=="reasoning") rejected from steady decode across all 4 paths
+                imp_raw = module._make_raw_record(
+                    thread_id="t-imp", step=1, ts_ms=t0 + 60_000, response_id="resp_imp1",
+                    model="gpt-6.3-astra", effort="", service_tier="", originator="Codex",
+                    inp=1000, cr=900, cw=0, out_t=300, reas_t=0,
+                    prev_boundary_ms=t0, prev_boundary_kind="user_msg",
+                    first_item_ms=t0 + 1000, first_item_type="reasoning", first_msg_ms=None,
+                    reasoning_ms=500, last_item_done_ms=t0 + 60_000,
+                    has_tool_call=False, has_message=True, item_ids=[],
+                )
+                e_imp = module.enrich_record(imp_raw, None)
+                self.assertNotEqual(e_imp["speed_kind"], "decode")
+                packed_imp = module._pack_raw_records([imp_raw])
+                self.assertNotEqual(module._enrich_packed_hist_row(packed_imp[0])["speed_kind"], "decode")
+                self.assertNotEqual(module._enrich_packed_hist_rows(packed_imp)[0]["speed_kind"], "decode")
+                col_imp = module.HistColumnStore(capacity=1)
+                col_imp.append_packed_rows(packed_imp, module._current_tz_sig(), "primary", set(), {}, tier_cache={}, eff_cache={}, price_cache={})
+                self.assertNotEqual(col_imp.materialize_row(0)["speed_kind"], "decode")
+
+                # Stale SQLite cache with ingest_rev=1 must automatically invalidate on load
+                stale_sq_p = root / "stale_sq.json"
+                stale_sq_p.write_text(json.dumps({"version": module.CACHE_VERSION, "ingest_rev": 1, "spans": [{"send_ms": t0}]}), encoding="utf-8")
+                sq_stale = module.SqliteTimingStore()
+                sq_stale._cache_path = stale_sq_p
+                sq_stale._load_cache()
+                self.assertEqual(sq_stale._state["spans"], [])
+                self.assertEqual(sq_stale._state["ingest_rev"], module.SQLITE_TIMING_INGEST_REV)
+            finally:
+                _restore_env(old_env)
+
+        # 3) [C-P1-1, C-P1-2, C-P0-3] Compaction duration==0, turn_aborted excluded from avg latency/speed & kept in detail, hung stall downgraded
+        t_base = 1_767_050_000_000
+        comp_raw = module._make_raw_record(
+            thread_id="t-comp", step=1, ts_ms=t_base + 72_000, response_id="resp_comp",
+            model="gpt-6.3-astra", effort="", service_tier="", originator="Codex",
+            inp=50000, cr=0, cw=0, out_t=2000, reas_t=0,
+            prev_boundary_ms=t_base, prev_boundary_kind="user_msg",
+            first_item_ms=None, first_item_type="", first_msg_ms=None,
+            reasoning_ms=0, last_item_done_ms=None,
+            has_tool_call=False, has_message=False, item_ids=[], is_compaction=True,
+        )
+        self.assertEqual(module.enrich_record(comp_raw, None)["duration_ms"], 0)
+        p_comp = module._pack_raw_records([comp_raw])
+        self.assertEqual(module._enrich_packed_hist_row(p_comp[0])["duration_ms"], 0)
+        self.assertEqual(module._enrich_packed_hist_rows(p_comp)[0]["duration_ms"], 0)
+
+        # Hung stall (>=60s decode at <5 tok/s) downgraded to e2e
+        hung_raw = module._make_raw_record(
+            thread_id="t-hung", step=1, ts_ms=t_base + 200_000, response_id="resp_hung",
+            model="gpt-6.3-astra", effort="", service_tier="", originator="Codex",
+            inp=1000, cr=800, cw=0, out_t=300, reas_t=0,
+            prev_boundary_ms=t_base, prev_boundary_kind="user_msg",
+            first_item_ms=t_base + 2_000, first_item_type="message", first_msg_ms=t_base + 2_000,
+            reasoning_ms=0, last_item_done_ms=t_base + 200_000,
+            has_tool_call=False, has_message=True, item_ids=[],
+        )
+        self.assertEqual(module.enrich_record(hung_raw, None)["speed_kind"], "e2e")
+
+        # turn_aborted tags preceding turn is_aborted=True & clears items; detail keeps duration, aggregates/series exclude
+        ab_lines = [
+            json.dumps({"timestamp": "2026-12-28T11:00:00.000Z", "type": "response_item", "payload": {"type": "message", "role": "user"}}).encode(),
+            json.dumps({"timestamp": "2026-12-28T11:01:00.000Z", "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": t_base + 1_000, "completed_at_ms": t_base + 60_000, "item": {"type": "AgentMessage", "id": "msg_ab1"}}}).encode(),
+            json.dumps({"timestamp": "2026-12-28T11:01:00.000Z", "type": "token_usage_record", "payload": {"response_id": "resp_ab1", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1000, "cached_input_tokens": 500, "output_tokens": 400, "reasoning_output_tokens": 0}}}).encode(),
+            json.dumps({"timestamp": "2026-12-28T11:01:01.000Z", "type": "event_msg", "payload": {"type": "turn_aborted"}}).encode(),
+            json.dumps({"timestamp": "2026-12-28T11:01:05.000Z", "type": "token_usage_record", "payload": {"response_id": "resp_ok2", "model": "gpt-6.3-astra", "usage": {"input_tokens": 1000, "cached_input_tokens": 500, "output_tokens": 200, "reasoning_output_tokens": 0}}}).encode(),
+        ]
+        recs_ab, _ = module._parse_rollout_bytes_iter(iter(ab_lines), Path("rollout-2026-12-28T11-00-00-t-ab.jsonl"))
+        self.assertEqual(len(recs_ab), 2)
+        self.assertTrue(recs_ab[0]["is_aborted"])
+        self.assertEqual(recs_ab[1]["prev_boundary_kind"], "turn_aborted")
+        enr_ab = [module.enrich_record(r, None) for r in recs_ab]
+        self.assertGreater(enr_ab[0]["duration_ms"], 50_000)
+        tot_ab, _ = module._aggregate_records(enr_ab)
+        self.assertEqual(tot_ab["requests"], 2)
+        # Aborted 60s turn must NOT pull avg_duration_ms up to ~32s (only ok turn ~4s counted!)
+        self.assertLess(tot_ab["avg_duration_ms"], 10_000)
+
+        # 4) [C-P3-4] Fast vs Standard avg_speed split in both recent & HistColumnStore
+        fast_raw = module._make_raw_record(
+            thread_id="t-sp", step=1, ts_ms=t_base + 5_000, response_id="resp_f1",
+            model="gpt-6.3-astra", effort="", service_tier="priority", originator="Codex",
+            inp=1000, cr=800, cw=0, out_t=400, reas_t=0,
+            prev_boundary_ms=t_base, prev_boundary_kind="user_msg",
+            first_item_ms=t_base + 1_000, first_item_type="message", first_msg_ms=t_base + 1_000,
+            reasoning_ms=0, last_item_done_ms=t_base + 5_000,
+            has_tool_call=False, has_message=True, item_ids=[],
+        )
+        std_raw = module._make_raw_record(
+            thread_id="t-sp", step=2, ts_ms=t_base + 15_000, response_id="resp_s1",
+            model="gpt-6.3-astra", effort="", service_tier="", originator="Codex",
+            inp=1000, cr=800, cw=0, out_t=400, reas_t=0,
+            prev_boundary_ms=t_base + 6_000, prev_boundary_kind="user_msg",
+            first_item_ms=t_base + 7_000, first_item_type="message", first_msg_ms=t_base + 7_000,
+            reasoning_ms=0, last_item_done_ms=t_base + 15_000,
+            has_tool_call=False, has_message=True, item_ids=[],
+        )
+        tot_sp, mods_sp = module._aggregate_records([module.enrich_record(fast_raw, None), module.enrich_record(std_raw, None)])
+        self.assertAlmostEqual(tot_sp["avg_speed_fast"], 100.0, places=1)
+        self.assertAlmostEqual(tot_sp["avg_speed_std"], 50.0, places=1)
+        self.assertEqual(tot_sp["speed_count_fast"], 1)
+        self.assertEqual(tot_sp["speed_count_std"], 1)
+        self.assertAlmostEqual(mods_sp[0]["avg_speed_fast"], 100.0, places=1)
+        self.assertAlmostEqual(mods_sp[0]["avg_speed_std"], 50.0, places=1)
+
+        col_sp = module.HistColumnStore(capacity=2)
+        col_sp.append_packed_rows(module._pack_raw_records([fast_raw, std_raw]), module._current_tz_sig(), "primary", set(), {}, tier_cache={}, eff_cache={}, price_cache={})
+        col_sp.finalize(set(), {})
+        h_agg, _, _, _, _ = col_sp.build_indices(0, build_by_source=False)
+        h_tot, h_mods = module._merge_finalize_agg(h_agg, ({}, [], 0))
+        self.assertAlmostEqual(h_tot["avg_speed_fast"], 100.0, places=1)
+        self.assertAlmostEqual(h_tot["avg_speed_std"], 50.0, places=1)
+        self.assertAlmostEqual(h_mods[0]["avg_speed_fast"], 100.0, places=1)
+        self.assertAlmostEqual(h_mods[0]["avg_speed_std"], 50.0, places=1)
+
+        # 5) [C-P2-1] Zero-damage SQLite: -wal WITHOUT -shm in writable dir must NEVER create -shm!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            codex_d = root / "home" / ".codex"
+            codex_d.mkdir(parents=True, exist_ok=True)
+            db_p = codex_d / "logs_2.sqlite"
+            conn = sqlite3.connect(str(db_p))
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER, thread_id TEXT, target TEXT, feedback_log_body TEXT)")
+            conn.execute("INSERT INTO logs VALUES (1, ?, 0, 'tid1', 'feedback_tags', 'endpoint=\"/responses\"')", (int(time.time()),))
+            conn.commit()
+            conn.close()
+            # Simulate orphan -wal without -shm in writable dir
+            wal_p = Path(str(db_p) + "-wal")
+            shm_p = Path(str(db_p) + "-shm")
+            if shm_p.exists():
+                shm_p.unlink()
+            wal_p.write_bytes(b"")
+            self.assertFalse(shm_p.exists())
+            old_env = _swap_env(root / "home", root / "cache", root / "cfg")
+            try:
+                sq_ro = module.SqliteTimingStore()
+                st_ro = sq_ro.sync_incremental(codex_d)
+                self.assertEqual(st_ro["mode"], "immutable_ro")
+                self.assertFalse(shm_p.exists(), "Reading -wal without -shm must NEVER create -shm inside .codex")
+            finally:
+                _restore_env(old_env)
+
+        # 6) [C-P1-3, C-P2-2, C-P2-3, C-P2-6, C-P3-3, C-P3-4] Recon monotonicity, credits isolation, bounded zst, 35d lead-in, fork guard, hard cap, promo ts
+        base_ms = int(datetime(2026, 12, 20, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        rst_1 = (base_ms // 1000) + 7 * 86400
+        rst_2 = rst_1 + 2 * 86400
+        q_ov = [
+            (base_ms + 0, "codex", "pro", 10.0, 10080, rst_1, None, 0, 0, 500.0, "primary"),
+            (base_ms + 60_000, "codex", "pro", 5.0, 10080, rst_2, None, 0, 0, 100.0, "mini"),
+            (base_ms + 120_000, "codex", "pro", 20.0, 10080, rst_1, None, 0, 0, 495.0, "primary"),
+            (base_ms + 180_000, "codex", "pro", 15.0, 10080, rst_2, None, 0, 0, 96.0, "mini"),
+            (base_ms + 300_000, "codex", "pro", 30.0, 10080, rst_1, None, 0, 0, 490.0, "primary"),
+        ]
+        rb_ov = module.build_codex_reconciliation(
+            quota_events=q_ov,
+            records_compact=[],
+            source_labels={"primary": "P", "mini": "M"},
+            cutoff_ms=None,
+            end_ms_excl=None,
+            now_ms=base_ms + 400_000,
+        )
+        s_ov = rb_ov["series"][0]
+        pts_ov = s_ov["points"]
+        for i_p in range(1, len(pts_ov)):
+            self.assertGreaterEqual(pts_ov[i_p][0], pts_ov[i_p - 1][0], "step_points must be strictly monotonic in ts")
+        for ep in s_ov["episodes"]:
+            self.assertGreaterEqual(ep["t1"], ep["t0"], "No negative-duration episode/reset allowed")
+        # Latest observation is primary at +300s (used=30% -> rem=70%), NOT mini's +180s (rem=85%)!
+        self.assertAlmostEqual(s_ov["current_rem_pct"], 70.0, places=1)
+        # Divergent multi-account credits (500->490 = 10 spent on primary + 100->96 = 4 spent on mini = 14 total, ZERO fake 400-credit topup!)
+        cl_ov = rb_ov["credits_ledger"]
+        assert cl_ov is not None
+        self.assertAlmostEqual(cl_ov["total_credits_spent"], 14.0, places=2)
+        self.assertFalse(any(e["kind"] == "topup" for e in cl_ov["episodes"]))
+
+        # Bounded stream cap raises RuntimeError
+        with self.assertRaises(RuntimeError):
+            list(module._iter_bounded_chunks_to_lines(iter([b"a" * 100, b"b" * 100]), max_total_bytes=150))
+
+        # 35-day quota lookback preserves 30d window files
+        self.assertTrue(module._file_could_overlap_quota_range("sessions/2026/11/a.jsonl", (base_ms / 1000.0) - 25 * 86400, base_ms, None))
+
+        # _ForkReplayGuard tolerates ts_ms < first_ts ancestor events
+        fg = module._ForkReplayGuard()
+        fg.observe_line_ts(base_ms + 10_000)
+        fg.observe_session_meta("child-tid", "parent-tid")
+        fg.observe_line_ts(base_ms)  # older ancestor timestamp
+        self.assertTrue(fg.burst_active)
+
+        # _downsample_recon_points hard cap <= max_points even with 60 resets
+        many_resets = []
+        for w_i in range(60):
+            t_w = base_ms + w_i * 10_000
+            many_resets.append([t_w, 100.0, 0.0, 0.0, 0, 0, 0, w_i, 0.0, 0.0, None, w_i > 0, 0.0])
+            for k_i in range(1, 10):
+                many_resets.append([t_w + k_i * 100, 100.0 - k_i, 1.0, 1.0, 1, 100, 1, w_i, float(k_i), float(k_i), 100.0, False, 0.0])
+        ds_hard = module._downsample_recon_points(many_resets, max_points=400)
+        self.assertLessEqual(len(ds_hard), 400)
+
+        # _resolve_price_mult honors historical ts_sec vs post-promo ts_sec
+        promo_model = sorted(module.ULTRAFAST_PROMO_MODELS)[0]
+        pm_before = module._resolve_price_mult(promo_model, "ultrafast", ts_sec=module.ULTRAFAST_PROMO_END_TS - 86400)
+        pm_after = module._resolve_price_mult(promo_model, "ultrafast", ts_sec=module.ULTRAFAST_PROMO_END_TS + 86400)
+        assert pm_before is not None and pm_after is not None
+        self.assertEqual(pm_before[4], 3.0)
+        self.assertNotEqual(pm_after[4], 3.0)
+
+        # 7) Service & UI Round 8 structural invariants
+        svc_src = (ROOT / "service.mjs").read_text(encoding="utf-8")
+        ui_src = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
+        css_src = (ROOT / "ui" / "style.css").read_text(encoding="utf-8")
+        self.assertIn("safeTailChars(sanitizeErrorPaths(trimmedStderr), 240)", svc_src)
+        self.assertIn("lastQuotaIndexing", svc_src)
+        self.assertIn("function fmtModelSpeedSplit(", ui_src)
+        self.assertIn("const normKey = currentReconcileReqKey();", ui_src)
+        self.assertIn("(b.dt || 0) - (a.dt || 0)", ui_src)
+        self.assertIn("(Date.now() - selectInteractAt) > 400", ui_src)
+        self.assertIn("@container (max-width: 356px)", css_src)
 
 
 if __name__ == "__main__":

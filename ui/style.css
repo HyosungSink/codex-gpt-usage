@@ -622,8 +622,8 @@ button { cursor: pointer; }
 .token-pie-wrap {
   position: relative;
   container-type: size;
-  width: clamp(100px, min(90cqh, calc(100cqw - 196px)), 184px);
-  height: clamp(100px, min(90cqh, calc(100cqw - 196px)), 184px);
+  width: clamp(96px, min(90cqh, calc(100cqw - 216px)), 184px);
+  height: clamp(96px, min(90cqh, calc(100cqw - 216px)), 184px);
   flex: none;
 }
 
@@ -755,11 +755,11 @@ button { cursor: pointer; }
   text-align: right;
 }
 
-@container (max-width: 312px) {
+@container (max-width: 356px) {
   .token-pie-leg-pct { display: none; }
   .token-pie-wrap {
-    width: clamp(104px, min(90cqh, calc(100cqw - 144px)), 184px);
-    height: clamp(104px, min(90cqh, calc(100cqw - 144px)), 184px);
+    width: clamp(96px, min(90cqh, calc(100cqw - 156px)), 184px);
+    height: clamp(96px, min(90cqh, calc(100cqw - 156px)), 184px);
   }
 }
 

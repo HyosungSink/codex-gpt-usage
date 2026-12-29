@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.8.4] - 2026-12-29
+
+### Round 8 全栈审查修复（27 项：崩溃修复、断流重试防污染、Fast/标准速度拆分、零损伤 SQLite 与对账性能加固）
+- **P0 崩溃与测速精准度（`scripts/codex_usage.py`）**：
+  - 修复先查「全部」再切回「今天/近 7 天」时 `hist_summary_is_stale` 未初始化触发的 `UnboundLocalError`；
+  - 重构断流重试防护链：`SqliteTimingStore.lookup_with_id` 改为优先匹配精确 `response_id`、逆序遍历 `item_ids` 并强制 OpenAI 16 位十六进制前缀一致性且优先选择已绑定 `resp_id` 的 span；`_parse_rollout_bytes_iter` 在同轮 OpenAI ID 前缀切换或 `token_usage_record` 前缀不一致时自动清理废弃 Attempt 1 边界与 item；4 条富化路径统一拦截 `reasoning_tokens == 0 && first_item_type == "reasoning"` 物理不可能组合，并限制 `_ingest_rows` 跨前缀错误合并；
+  - 将稳态测速最低输出门槛 `MIN_STEADY_DECODE_TOKENS` 从 `30` 提升至 `150`（隐含上限 `187.5 tok/s`），彻底消除标准档与 Fast（`priority`）档的短输出幸存者偏差，并递增 `PARSER_REV = 7` 与 `SQLITE_TIMING_INGEST_REV = 2` 自动增量重建受影响缓存。
+- **Fast vs 标准速度拆分 & 异常耗时隔离（`scripts/codex_usage.py` / `ui/app.js`）**：
+  - 概览总计与分模型指标新增 `avg_speed_fast` / `speed_count_fast` / `avg_speed_std` / `speed_count_std` 拆分统计（兼容保留 `avg_speed`），并在概览 KPI、模型迷你榜与右侧分布榜直观展示 `标准 / Fast` 双速；
+  - 四条富化路径为 Rollout Candidate 2 补齐 `not is_compaction` 护栏，避免系统压缩污染 `avg_duration_ms` 与耗时曲线；
+  - `turn_aborted` 始终清理残留轮次并标记刚落盘的异常中止回合（`is_aborted` 写入打包位标志 bit 4 / 列存 bit 6），在「请求明细」保留完整耗时，同时从均首字、均耗时、均速与趋势曲线中排除，并新增 `>=60s & <5 tok/s` 极端挂死流降级护栏。
+- **对账引擎、多账号隔离、零损伤安全与高性能（`scripts/codex_usage.py` / `service.mjs` / `ui/app.js` / `ui/style.css`）**：
+  - 修复多账号并发对账：`windows` 按时间排序，仅在 `win_first_ts >= prev_win_end_ts` 时记录重置（零负时长伪重置），`current_rem_pct`/`last_ts_ms` 严格取最晚 `win_tail_ts`，`step_points` 保证时间单调不倒流，跨账号分歧 `credits_ledger` 按源独立核算；
+  - `query_reconcile` 的 `ReconHistStore` 内存缓存键与活跃 `_cache_gen` 解耦，彻底消除存在跨 15 天会话时每次新对话触发 9.4s / 400 MB 重建；
+  - UTC 零点冷热切换前保留已在 `_file_entries` 中的未索引冷 `.jsonl`，防止零点瞬间数据缺口；`_file_could_overlap_quota_range` 前置窗扩展至 35 天支撑 `30d`/老 Credits 回溯；`_downsample_recon_points` 严格保证输出 `<= max_points`；`_resolve_price_mult` 按记录历史时间戳判断 `ULTRAFAST_PROMO_END_TS`；`ZstRolloutCache` 发现缓存支持 4 槽隔离并清理已停用额外目录 SQLite store；
+  - SQLite 零损伤最后边界加固：可写目录仅存在 `-wal` 无 `-shm` 时强制走 `immutable=1` 纯只读，绝不在 `~/.codex/` 中创建 `-shm`；`.jsonl.zst` 解压新增 512 MiB 单文件总量上限；`_ForkReplayGuard` 容忍祖先倒序时间戳且仅在 `ts_tracker.is_flattened` 确认后关闭；
+  - `service.mjs` 报错路径脱敏改为先全量脱敏再截断并同步扩展 `/Volumes/`、`/Library/`、含空格与 Windows `/` 路径覆盖，同时拆分 `lastZstIndexing` 与 `lastQuotaIndexing` 防止额度索引被误杀；
+  - `ui/app.js` / `ui/style.css`：切 Tab 重武装 `scheduleAutoRefresh()`、`<select>` 展开 400ms 内防 `pointermove` 误关与 `blur` 清理、对账 `//` 按真实 `dt` 排序、消除概览 `#chart-meta-pill` 首帧文字闪烁、`fetchReconcile` 归一化后再写入 `state.reconcileKey`、修复窄容器下饼图 + 图例边缘裁切。
+
 ## [1.8.3] - 2026-12-29
 
 ### Round 7 全栈审查加固（30 项：SQLite/解析/四路一致、离线与后台缓存、对账引擎抗抖动、服务 IPC 与前端图表）

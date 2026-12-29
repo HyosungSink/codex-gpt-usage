@@ -49,7 +49,8 @@ from typing import Any, Iterator
 from urllib.parse import quote as url_quote
 
 CACHE_VERSION = 3
-PARSER_REV = 6
+PARSER_REV = 7
+SQLITE_TIMING_INGEST_REV = 2
 HEATMAP_WEEKS = 24
 HEATMAP_DAYS = HEATMAP_WEEKS * 7
 SERIES_BUCKET_THRESHOLD = 4000
@@ -61,6 +62,7 @@ SQLITE_SPAN_RETENTION_SEC = 14 * 86400
 SQLITE_MAX_SPANS = 30000
 MAX_WORKER_STDIN_BYTES = 65_536
 MAX_ROLLOUT_LINE_BYTES = 64 * 1024 * 1024
+MAX_ZST_DECOMPRESSED_BYTES = 512 * 1024 * 1024
 MAX_SHARD_DECOMPRESSED_BYTES = 256 * 1024 * 1024
 ZST_DISCOVERY_TTL_SEC = 30.0
 ZST_BG_FLUSH_FILES = 64
@@ -73,7 +75,9 @@ COLD_JSONL_THRESHOLD = 32
 EXTRA_COLD_SCAN_TTL_SEC = 60.0
 MAX_DECODE_SPEED_TPS = 2000.0
 MIN_STEADY_DECODE_MS = 800
-MIN_STEADY_DECODE_TOKENS = 30
+MIN_STEADY_DECODE_TOKENS = 150
+HUNG_DECODE_MIN_MS = 60_000
+HUNG_DECODE_MAX_TPS = 5.0
 BUFFERED_REASONING_MAX_DECODE_MS = 1500
 BUFFERED_REASONING_FLUSH_MS = 100
 BUFFERED_REASONING_BURST_TPS = 150
@@ -988,8 +992,18 @@ def normalize_model(raw: str | None) -> str:
     return s_low or "unknown"
 
 
-def _resolve_price_mult(model: str, service_tier: str) -> tuple[float, float, float, float, float] | None:
-    ck = (model, service_tier)
+def _is_fast_tier(service_tier: str) -> bool:
+    return service_tier in ("priority", "fast", "ultrafast")
+
+
+def _resolve_price_mult(
+    model: str,
+    service_tier: str,
+    ts_sec: float | None = None,
+) -> tuple[float, float, float, float, float] | None:
+    eff_ts = ts_sec if (ts_sec is not None and ts_sec > 0) else time.time()
+    is_promo = eff_ts < ULTRAFAST_PROMO_END_TS
+    ck = (model, service_tier, is_promo)
     if ck in _PRICE_MULT_CACHE:
         return _PRICE_MULT_CACHE[ck]
     norm = normalize_model(model)
@@ -1014,14 +1028,14 @@ def _resolve_price_mult(model: str, service_tier: str) -> tuple[float, float, fl
         if tier in ("priority", "fast"):
             mult = PRIORITY_MULTIPLIER_BY_MODEL.get(mkey, DEFAULT_PRIORITY_MULTIPLIER)
         elif tier == "ultrafast":
-            if mkey in ULTRAFAST_PROMO_MODELS and time.time() < ULTRAFAST_PROMO_END_TS:
+            if mkey in ULTRAFAST_PROMO_MODELS and is_promo:
                 mult = 3.0
             else:
                 mult = ULTRAFAST_MULTIPLIER_BY_MODEL.get(mkey, ULTRAFAST_MULTIPLIER)
         elif tier == "flex" or tier == "batch":
             mult = FLEX_MULTIPLIER
         res = (price[0], price[1], price[2], price[3], mult)
-    if len(_PRICE_MULT_CACHE) < 512 and not (res is not None and _sanitize_tier(service_tier) == "ultrafast" and (matched_key or norm) in ULTRAFAST_PROMO_MODELS):
+    if len(_PRICE_MULT_CACHE) < 1024:
         _PRICE_MULT_CACHE[ck] = res
     return res
 
@@ -1033,8 +1047,10 @@ def estimate_cost(
     cache_write: int,
     output_tokens: int,
     service_tier: str = "",
+    ts_ms: int | None = None,
 ) -> float | None:
-    pm = _resolve_price_mult(model, service_tier)
+    ts_sec = (ts_ms / 1000.0) if (ts_ms is not None and ts_ms > 0) else None
+    pm = _resolve_price_mult(model, service_tier, ts_sec=ts_sec)
     if pm is None:
         return None
     p_in, p_out, p_cr, p_cw, mult = pm
@@ -1086,16 +1102,31 @@ def _find_logs_sqlite(codex_home: Path) -> Path | None:
     return fallback if fallback.is_file() else None
 
 
-def _sqlite_sidecars_exist(resolved_db: Path) -> bool:
+def _sqlite_sidecar_state(resolved_db: Path) -> tuple[bool, bool, bool]:
     base = str(resolved_db)
+    flags: list[bool] = []
     for suffix in ("-wal", "-shm", "-journal"):
         p = Path(base + suffix)
         try:
-            if p.exists():
-                return True
+            flags.append(p.exists())
         except OSError:
-            return True
-    return False
+            flags.append(True)
+    return flags[0], flags[1], flags[2]
+
+
+def _sqlite_sidecars_exist(resolved_db: Path) -> bool:
+    has_wal, has_shm, has_journal = _sqlite_sidecar_state(resolved_db)
+    return has_wal or has_shm or has_journal
+
+
+def _sqlite_can_open_wal_ro(resolved_db: Path) -> bool:
+    """Return True ONLY when opening mode=ro without immutable=1 cannot create any new sidecar files.
+
+    When -wal exists WITHOUT -shm (e.g. after an unclean shutdown or copied directory), SQLite's
+    normal mode=ro on a writable directory would create a -shm file; refuse it to guarantee zero writes.
+    """
+    has_wal, has_shm, has_journal = _sqlite_sidecar_state(resolved_db)
+    return (has_wal and has_shm) or has_journal
 
 
 def _stat_tuple(path: Path) -> tuple[int, int, int, int]:
@@ -1133,6 +1164,7 @@ class SqliteTimingStore:
     def _empty_state() -> dict[str, Any]:
         return {
             "version": CACHE_VERSION,
+            "ingest_rev": SQLITE_TIMING_INGEST_REV,
             "db_id": "",
             "db_dev": 0,
             "db_inode": 0,
@@ -1197,7 +1229,12 @@ class SqliteTimingStore:
         try:
             if self._cache_path.is_file():
                 raw = json.loads(self._cache_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and raw.get("version") == CACHE_VERSION and isinstance(raw.get("spans"), list):
+                if (
+                    isinstance(raw, dict)
+                    and raw.get("version") == CACHE_VERSION
+                    and _safe_int(raw.get("ingest_rev"), 1) == SQLITE_TIMING_INGEST_REV
+                    and isinstance(raw.get("spans"), list)
+                ):
                     base = self._empty_state()
                     base["db_id"] = _clean_str(raw.get("db_id") or "", 64)
                     base["db_dev"] = _safe_int(raw.get("db_dev"), 0)
@@ -1498,8 +1535,11 @@ class SqliteTimingStore:
 
         try:
             for _batch in range(8):
-                has_sidecar = _sqlite_sidecars_exist(resolved_db)
-                use_immutable = not has_sidecar
+                has_wal, has_shm, has_journal = _sqlite_sidecar_state(resolved_db)
+                wal_without_shm = has_wal and not has_shm and not has_journal
+                can_wal_ro = (has_wal and has_shm) or has_journal
+                use_immutable = not can_wal_ro
+                allow_sidecars_imm = wal_without_shm or (has_shm and not has_wal and not has_journal)
                 cur_last_id = _safe_int(self._state.get("last_id"), 0)
                 try:
                     max_id, window_end, rows, trust = self._fetch_batch_once(
@@ -1507,10 +1547,11 @@ class SqliteTimingStore:
                         use_immutable=use_immutable,
                         last_id=cur_last_id,
                         cold_cutoff_sec=cold_cutoff_sec,
+                        allow_existing_sidecars=allow_sidecars_imm,
                     )
                     if use_immutable and not trust:
                         # Re-check sidecars before ever opening without immutable=1 so SQLite never creates -shm in ~/.codex/
-                        if _sqlite_sidecars_exist(resolved_db):
+                        if _sqlite_can_open_wal_ro(resolved_db):
                             use_immutable = False
                             max_id, window_end, rows, _ = self._fetch_batch_once(
                                 resolved_db,
@@ -1524,9 +1565,10 @@ class SqliteTimingStore:
                                 use_immutable=True,
                                 last_id=cur_last_id,
                                 cold_cutoff_sec=cold_cutoff_sec,
+                                allow_existing_sidecars=allow_sidecars_imm,
                             )
                             if not trust2:
-                                if _sqlite_sidecars_exist(resolved_db):
+                                if _sqlite_can_open_wal_ro(resolved_db):
                                     use_immutable = False
                                     max_id, window_end, rows, _ = self._fetch_batch_once(
                                         resolved_db,
@@ -1537,8 +1579,8 @@ class SqliteTimingStore:
                                 else:
                                     break
                 except sqlite3.DatabaseError as db_exc:
-                    if use_immutable and _sqlite_sidecars_exist(resolved_db):
-                        # Only fall back to standard mode=ro when sidecars actually exist (zero-write guarantee)
+                    if use_immutable and _sqlite_can_open_wal_ro(resolved_db):
+                        # Only fall back to standard mode=ro when both -wal and -shm (or -journal) exist (zero-write guarantee)
                         use_immutable = False
                         max_id, window_end, rows, _ = self._fetch_batch_once(
                             resolved_db,
@@ -1806,10 +1848,30 @@ class SqliteTimingStore:
                             if iid in (cand.get("item_ids") or ()):
                                 sp = cand
                                 break
+                    new_ip = _openai_id_prefix(iid) if iid else ""
+                    if sp is None and new_ip:
+                        for cand in reversed(vlist):
+                            c_ips = {p for x in (cand.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
+                            if not c_ips or new_ip in c_ips:
+                                sp = cand
+                                break
                     if sp is None:
-                        sp = vlist[-1]
+                        cand_tail = vlist[-1]
+                        c_ips = {p for x in (cand_tail.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
+                        if new_ip and c_ips and new_ip not in c_ips:
+                            # Distinct OpenAI response prefix mid-thread (disconnect/retry or unlogged next turn):
+                            # commit the stale span instead of merging two distinct responses into one 300s+ span!
+                            self._commit_span(cand_tail)
+                            vlist.pop()
+                            continue
+                        sp = cand_tail
                     if ts_ms - _safe_int(sp.get("send_ms"), 0) > 600_000:
                         continue
+                    prev_done_sp = _safe_finite_int(sp.get("last_item_done_ms"))
+                    if prev_done_sp is not None and (ts_ms - prev_done_sp) > 180_000 and new_ip:
+                        c_ips = {p for x in (sp.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
+                        if c_ips and new_ip not in c_ips:
+                            continue
                     if sp.get("first_item_ms") is None:
                         sp["first_item_ms"] = ts_ms
                         sp["first_item_type"] = itype
@@ -1866,9 +1928,27 @@ class SqliteTimingStore:
             return None, None
         spans = self._state["spans"]
         used = consumed_spans if consumed_spans is not None else set()
+        rp = _openai_id_prefix(response_id) if response_id else ""
 
-        # 1. Exact item_id match (highest precision: globally unique rs_/msg_/ctc_/fc_ IDs; guard thread & resp_id)
-        for iid in item_ids:
+        # 1. Exact response_id match FIRST (highest authority: eliminates mid-stream retry Attempt-1 hijacking!)
+        if response_id:
+            idx = self._resp_index.get(response_id)
+            if idx is not None and 0 <= idx < len(spans) and idx not in used:
+                sp = spans[idx]
+                sp_tid = sp.get("thread_id") or ""
+                if not (thread_id and sp_tid and sp_tid != thread_id):
+                    sp_ips = {p for x in (sp.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
+                    if not (rp and sp_ips and rp not in sp_ips):
+                        return sp, idx
+
+        # 2. Exact item_id match in REVERSE order (latest winning attempt first), enforcing OpenAI prefix parity
+        #    and preferring spans whose resp_id matches response_id over unlabeled abandoned retry spans.
+        unlabeled_fallback: tuple[dict[str, Any], int] | None = None
+        for iid in reversed(item_ids):
+            if rp:
+                ip_i = _openai_id_prefix(iid)
+                if ip_i and ip_i != rp:
+                    continue
             idx = self._item_index.get(iid)
             if idx is not None and 0 <= idx < len(spans) and idx not in used:
                 sp = spans[idx]
@@ -1878,37 +1958,44 @@ class SqliteTimingStore:
                 sp_rid = sp.get("resp_id") or ""
                 if response_id and sp_rid and sp_rid != response_id:
                     continue
+                if rp:
+                    sp_ips = {p for x in (sp.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
+                    if sp_ips and rp not in sp_ips:
+                        continue
+                if response_id and not sp_rid:
+                    if unlabeled_fallback is None:
+                        unlabeled_fallback = (sp, idx)
+                    continue
                 return sp, idx
 
-        # 2. Check active unclosed spans by item_id (live in-flight turns)
+        # 3. Check active unclosed spans by item_id (live in-flight turns, newest span first + prefix parity)
         active = self._state.get("active_by_thread") or {}
         if thread_id and thread_id in active:
             vlist = active[thread_id]
             if isinstance(vlist, list):
-                for a_idx, asp in enumerate(vlist):
+                valid_iids = [
+                    iid for iid in reversed(item_ids)
+                    if not (rp and (ip_i := _openai_id_prefix(iid)) and ip_i != rp)
+                ]
+                for a_idx in range(len(vlist) - 1, -1, -1):
+                    asp = vlist[a_idx]
                     if not isinstance(asp, dict):
                         continue
                     active_key: tuple[str, int] = (thread_id, a_idx)
                     if active_key in used:
                         continue
+                    asp_rid = asp.get("resp_id") or ""
+                    if response_id and asp_rid and asp_rid != response_id:
+                        continue
                     asp_items = {x for x in (asp.get("item_ids") or ()) if isinstance(x, str)}
-                    if any(iid in asp_items for iid in item_ids):
+                    if any(iid in asp_items for iid in valid_iids):
                         live_sp = dict(asp)
                         if not live_sp.get("reasoning_ms") and live_sp.get("reasoning_ranges"):
                             live_sp["reasoning_ms"] = self._compute_reasoning_ms(live_sp)
                         return live_sp, active_key
 
-        # 3. Exact response_id match (reject cross-thread or contradicting OpenAI item-prefix spans)
-        if response_id:
-            idx = self._resp_index.get(response_id)
-            if idx is not None and 0 <= idx < len(spans) and idx not in used:
-                sp = spans[idx]
-                sp_tid = sp.get("thread_id") or ""
-                if not (thread_id and sp_tid and sp_tid != thread_id):
-                    rp = _openai_id_prefix(response_id)
-                    sp_ips = {p for x in (sp.get("item_ids") or ()) if (p := _openai_id_prefix(x))}
-                    if not (rp and sp_ips and rp not in sp_ips):
-                        return sp, idx
+        if unlabeled_fallback is not None:
+            return unlabeled_fallback
 
         # 4. Same thread_id + nearest valid end/done timestamp within ±3.5s (O(log K) bisect when sorted)
         if allow_ts_fallback and thread_id and thread_id in self._thread_index:
@@ -2123,11 +2210,15 @@ class _ForkReplayGuard:
             self.first_ts = ts_ms
             self.prev_ts = ts_ms
             return
+        # Ancestor replay lines stamped earlier than the child fork header prove replay; never shut off burst on dt < 0!
+        if ts_ms < self.first_ts:
+            return
         dt_prev = ts_ms - (self.prev_ts if self.prev_ts is not None else ts_ms)
         dt_start = ts_ms - self.first_ts
-        if not (0 <= dt_prev <= _FORK_REPLAY_LINE_GAP_MS and 0 <= dt_start <= _FORK_REPLAY_MAX_SPAN_MS):
+        if dt_prev > _FORK_REPLAY_LINE_GAP_MS or dt_start > _FORK_REPLAY_MAX_SPAN_MS:
             self.burst_active = False
-        self.prev_ts = ts_ms
+        if self.prev_ts is None or ts_ms >= self.prev_ts:
+            self.prev_ts = ts_ms
 
     def observe_session_meta(self, sid: str, forked_from_id: str) -> None:
         self._meta_seen_count += 1
@@ -2306,8 +2397,10 @@ def _detect_zstd_backend() -> dict[str, Any]:
 def _iter_bounded_chunks_to_lines(
     chunks_iter: Iterator[bytes],
     cancel_event: threading.Event | None = None,
+    *,
+    max_total_bytes: int | None = None,
 ) -> Iterator[bytes]:
-    """Split arbitrary byte chunks on '\\n' with strict memory cap per line (prevents OOM).
+    """Split arbitrary byte chunks on '\\n' with strict per-line and optional total-stream memory/bomb caps.
 
     Lines exceeding MAX_ROLLOUT_LINE_BYTES keep both their 2048B head and 1024B rolling tail
     joined by a NUL marker so header/tail fast-paths still preserve turn boundaries & timing.
@@ -2316,6 +2409,7 @@ def _iter_bounded_chunks_to_lines(
     overflowing = False
     overflow_head = b""
     overflow_tail = bytearray()
+    total_seen = 0
 
     def _emit_overflow() -> bytes:
         return overflow_head + b"\x00" + bytes(overflow_tail)
@@ -2325,6 +2419,10 @@ def _iter_bounded_chunks_to_lines(
             return
         if not data:
             continue
+        if max_total_bytes is not None:
+            total_seen += len(data)
+            if total_seen > max_total_bytes:
+                raise RuntimeError("decompressed rollout exceeds safety limit")
         start = 0
         dlen = len(data)
         while start < dlen:
@@ -2445,7 +2543,11 @@ def _iter_zst_lines(
         raise RuntimeError("no zstd decoder available")
 
     if name == "libzstd":
-        yield from _iter_bounded_chunks_to_lines(_iter_zst_chunks_libzstd(path, info["lib"], cancel_event), cancel_event)
+        yield from _iter_bounded_chunks_to_lines(
+            _iter_zst_chunks_libzstd(path, info["lib"], cancel_event),
+            cancel_event,
+            max_total_bytes=MAX_ZST_DECOMPRESSED_BYTES,
+        )
         return
 
     if name == "stdlib_zstd":
@@ -2460,7 +2562,9 @@ def _iter_zst_lines(
                     if not b:
                         break
                     yield b
-        yield from _iter_bounded_chunks_to_lines(_std_chunks(), cancel_event)
+        yield from _iter_bounded_chunks_to_lines(
+            _std_chunks(), cancel_event, max_total_bytes=MAX_ZST_DECOMPRESSED_BYTES
+        )
         return
 
     if name == "zstandard":
@@ -2478,7 +2582,9 @@ def _iter_zst_lines(
                     if not b:
                         break
                     yield b
-        yield from _iter_bounded_chunks_to_lines(_zpkg_chunks(), cancel_event)
+        yield from _iter_bounded_chunks_to_lines(
+            _zpkg_chunks(), cancel_event, max_total_bytes=MAX_ZST_DECOMPRESSED_BYTES
+        )
         return
 
     # Fallback: controlled zstd -dc pipe (strictly read-only, zero temp files, guaranteed child reap)
@@ -2522,7 +2628,9 @@ def _iter_zst_lines(
                 except OSError:
                     pass
 
-    yield from _iter_bounded_chunks_to_lines(_cli_chunks(), cancel_event)
+    yield from _iter_bounded_chunks_to_lines(
+        _cli_chunks(), cancel_event, max_total_bytes=MAX_ZST_DECOMPRESSED_BYTES
+    )
 
 
 def _iter_plain_jsonl_lines(
@@ -2796,6 +2904,7 @@ def _parse_rollout_bytes_iter(
             "pending_next_boundary_ms": None,
             "pending_next_boundary_kind": "",
             "item_ids": [],
+            "item_prefix": "",
             "first_item_ms": None,
             "first_item_type": "",
             "first_msg_ms": None,
@@ -2863,6 +2972,7 @@ def _parse_rollout_bytes_iter(
 
     def _reset_turn_items(acc: dict[str, Any]) -> None:
         acc["item_ids"] = []
+        acc["item_prefix"] = ""
         acc["first_item_ms"] = None
         acc["first_item_type"] = ""
         acc["first_msg_ms"] = None
@@ -2873,6 +2983,24 @@ def _parse_rollout_bytes_iter(
         acc["has_reasoning"] = False
         acc["last_item_type"] = ""
         acc["last_item_done_ms"] = None
+
+    def _maybe_reset_on_prefix_shift(acc: dict[str, Any], iid: str, ts_ms: int | None) -> None:
+        """Clear abandoned Attempt-1 stream items when a mid-turn disconnect/retry starts a new OpenAI response prefix."""
+        if not iid:
+            return
+        new_pfx = _openai_id_prefix(iid)
+        if not new_pfx:
+            return
+        cur_pfx = acc.get("item_prefix") or ""
+        if cur_pfx and cur_pfx != new_pfx:
+            prev_done = acc.get("last_item_done_ms")
+            _reset_turn_items(acc)
+            if prev_done is not None and (ts_ms is None or prev_done <= ts_ms):
+                acc["prev_boundary_ms"] = prev_done
+                acc["prev_boundary_kind"] = "retry_reset"
+            acc["item_prefix"] = new_pfx
+        elif not cur_pfx:
+            acc["item_prefix"] = new_pfx
 
     def _set_boundary(ms: int | None, kind: str, *, clear_items: bool = True) -> None:
         for acc in (tur_acc, tc_acc):
@@ -2915,6 +3043,7 @@ def _parse_rollout_bytes_iter(
             elif role == "assistant":
                 tc_first_abort_candidate_ts = None
                 for acc in (tur_acc, tc_acc):
+                    _maybe_reset_on_prefix_shift(acc, iid, ts_ms)
                     acc["has_message"] = True
                     acc["last_item_type"] = "message"
                     if iid:
@@ -2923,6 +3052,7 @@ def _parse_rollout_bytes_iter(
                         acc["last_item_done_ms"] = ts_ms
         elif ptype_s == "reasoning":
             for acc in (tur_acc, tc_acc):
+                _maybe_reset_on_prefix_shift(acc, iid, ts_ms)
                 acc["has_reasoning"] = True
                 acc["last_item_type"] = "reasoning"
                 if iid:
@@ -2932,6 +3062,7 @@ def _parse_rollout_bytes_iter(
         elif ptype_s.endswith("_call"):
             tc_first_abort_candidate_ts = None
             for acc in (tur_acc, tc_acc):
+                _maybe_reset_on_prefix_shift(acc, iid, ts_ms)
                 acc["has_tool_call"] = True
                 acc["last_item_type"] = "tool_call"
                 if iid:
@@ -2958,6 +3089,7 @@ def _parse_rollout_bytes_iter(
             if norm_it == "message":
                 tc_first_abort_candidate_ts = None
             for acc in (tur_acc, tc_acc):
+                _maybe_reset_on_prefix_shift(acc, iid, s_i if (s_i is not None and s_i > 0) else ts_ms)
                 if iid:
                     acc["item_ids"].append(iid)
                 if norm_it == "message":
@@ -3022,9 +3154,9 @@ def _parse_rollout_bytes_iter(
                 ts_head = parse_iso_ms(m_head.group(1).decode("ascii", "ignore"))
                 if ts_tracker is not None and (ts_tracker.first_ts is None or ts_tracker.cand):
                     ts_tracker.observe_line_ts(ts_head)
-                    if ts_tracker.cand:
-                        # Flattened-timestamp files stamp every line to one export instant (dt_prev == 0);
-                        # never let ForkReplayGuard wipe legitimate turns/quotas in flattened rollouts.
+                    if ts_tracker.is_flattened:
+                        # Confirmed flattened-timestamp files stamp >=90% of lines to one export instant (dt_prev == 0);
+                        # never disable ForkReplayGuard on line 1 merely because filename date differs >=48h.
                         fork_guard.burst_active = False
                 if fork_guard.burst_active:
                     fork_guard.observe_line_ts(ts_head)
@@ -3213,6 +3345,7 @@ def _parse_rollout_bytes_iter(
             # On abort during turn 1 of a forked/resumed rollout (e.g. mid-reasoning), Codex flushes
             # the inherited parent/prior-segment token_count right before turn_aborted. Pop that stale
             # first record while keeping tc_prev_total_tokens/tc_prev_totals baselined for later turns.
+            popped_fork_abort = False
             if (
                 tc_first_abort_candidate_ts is not None
                 and len(tc_records) == 1
@@ -3223,7 +3356,19 @@ def _parse_rollout_bytes_iter(
                 if tc_cand_offs:
                     tc_cand_offs.pop()
                 tc_step_seq = max(0, tc_step_seq - 1)
+                popped_fork_abort = True
             tc_first_abort_candidate_ts = None
+            # Tag any immediately preceding committed turn (<=5s before turn_aborted) as aborted (copy-on-write)
+            # so its tokens/cost & full detail timing stay visible while excluding it from avg speed/latency!
+            if not popped_fork_abort and ts_ms is not None:
+                for rec_list in (tur_records, tc_records):
+                    if rec_list:
+                        last_r = rec_list[-1]
+                        dt_ab = ts_ms - _safe_int(last_r.get("ts_ms"), 0)
+                        if 0 <= dt_ab <= 5_000 and not last_r.get("is_aborted"):
+                            rec_list[-1] = {**last_r, "is_aborted": True}
+            # Always clear abandoned turn items & advance boundary so stale Attempt-1 state never leaks!
+            _set_boundary(ts_ms, "turn_aborted", clear_items=True)
             continue
 
         if ev_type == "response_item":
@@ -3460,6 +3605,19 @@ def _parse_rollout_bytes_iter(
             if inp <= 0 and out_t <= 0:
                 continue
             tur_step_seq += 1
+            # Filter buffered rollout items by response_id OpenAI prefix so abandoned Attempt-1 disconnect
+            # items cannot poison Attempt-2's rollout timing or item_ids lookup!
+            tur_rp = _openai_id_prefix(resp_id) if resp_id else ""
+            tur_cur_pfx = tur_acc.get("item_prefix") or ""
+            tur_pfx_mismatch = bool(tur_rp and tur_cur_pfx and tur_cur_pfx != tur_rp)
+            tur_iids_raw = list(dict.fromkeys(tur_acc["item_ids"]))
+            if tur_rp:
+                tur_iids = [
+                    x for x in tur_iids_raw
+                    if not ((xp := _openai_id_prefix(x)) and xp != tur_rp)
+                ]
+            else:
+                tur_iids = tur_iids_raw
             tur_records.append(
                 _make_raw_record(
                     thread_id=rec_tid,
@@ -3477,14 +3635,14 @@ def _parse_rollout_bytes_iter(
                     reas_t=reas_t,
                     prev_boundary_ms=tur_acc["prev_boundary_ms"],
                     prev_boundary_kind=tur_acc["prev_boundary_kind"],
-                    first_item_ms=tur_acc["first_item_ms"],
-                    first_item_type=tur_acc["first_item_type"],
-                    first_msg_ms=tur_acc["first_msg_ms"],
-                    reasoning_ms=tur_acc["reasoning_ms"],
-                    last_item_done_ms=tur_acc["last_item_done_ms"],
-                    has_tool_call=tur_acc["has_tool_call"],
-                    has_message=tur_acc["has_message"],
-                    trailing_reasoning=(tur_acc.get("last_item_type") == "reasoning"),
+                    first_item_ms=None if tur_pfx_mismatch else tur_acc["first_item_ms"],
+                    first_item_type="" if tur_pfx_mismatch else tur_acc["first_item_type"],
+                    first_msg_ms=None if tur_pfx_mismatch else tur_acc["first_msg_ms"],
+                    reasoning_ms=0 if tur_pfx_mismatch else tur_acc["reasoning_ms"],
+                    last_item_done_ms=None if tur_pfx_mismatch else tur_acc["last_item_done_ms"],
+                    has_tool_call=False if tur_pfx_mismatch else tur_acc["has_tool_call"],
+                    has_message=False if tur_pfx_mismatch else tur_acc["has_message"],
+                    trailing_reasoning=(False if tur_pfx_mismatch else (tur_acc.get("last_item_type") == "reasoning")),
                     is_compaction=(
                         tur_acc["prev_boundary_kind"] == "compacted"
                         and tur_acc["prev_boundary_ms"] is not None
@@ -3492,7 +3650,7 @@ def _parse_rollout_bytes_iter(
                         and not (tur_acc["has_tool_call"] or tur_acc["has_message"] or tur_acc["has_reasoning"])
                         and tur_acc["first_item_ms"] is None
                     ),
-                    item_ids=list(dict.fromkeys(tur_acc["item_ids"])),
+                    item_ids=tur_iids,
                 )
             )
             if ts_tracker is not None and ts_tracker.cand:
@@ -3579,6 +3737,7 @@ def _make_raw_record(
     item_ids: list[str],
     is_compaction: bool = False,
     trailing_reasoning: bool | None = None,
+    is_aborted: bool = False,
 ) -> dict[str, Any]:
     clean_iids = [x for x in item_ids if isinstance(x, str) and x]
     if trailing_reasoning is None:
@@ -3611,6 +3770,7 @@ def _make_raw_record(
         "has_message": bool(has_message),
         "is_compaction": bool(is_compaction),
         "trailing_reasoning": tr_flag,
+        "is_aborted": bool(is_aborted),
         "item_ids": clean_iids[:24],
     }
 
@@ -3636,6 +3796,7 @@ def enrich_record(
     service_tier = _sanitize_tier(raw.get("service_tier") or "")
     effort = _sanitize_effort(raw.get("effort") or "")
     is_compaction = bool(raw.get("is_compaction"))
+    is_aborted = bool(raw.get("is_aborted"))
     has_tc = bool(raw.get("has_tool_call"))
     has_msg = bool(raw.get("has_message"))
     raw_rid = _clean_str(raw.get("response_id") or "", 96)
@@ -3752,17 +3913,33 @@ def enrich_record(
                 sq_done = ts_ms
 
             if f_ms is not None and s_ms <= f_ms <= sq_done + 500:
-                send_ms = s_ms
-                done_ms = sq_done
-                first_item_ms = f_ms
-                first_item_type = sq_fi_type
-                if fm_ms_raw is not None and s_ms <= fm_ms_raw <= done_ms + 500:
-                    first_msg_ms = fm_ms_raw
-                thinking_ms = eff_reas_ms
-                timing_source = "sqlite_log"
+                # Cross-check against abandoned Attempt-1 SQLite span poisoning (disconnect/retry or merged turns):
+                # 1. If SQLite claims reasoning started first while response produced 0 reasoning tokens and resp_id
+                #    does not match raw_rid, reject stale span so Rollout Candidate 2 can provide clean timing.
+                # 2. If rollout_first_item_ms is valid and SQLite's f_ms is >15s earlier while resp_id doesn't match, reject.
+                rl_fi_chk = _safe_finite_int(raw.get("rollout_first_item_ms"))
+                sq_rid_matches = bool(raw_rid and (sq_span.get("resp_id") or "") == raw_rid)
+                stale_sq_retry = (
+                    (not sq_rid_matches and reas_t == 0 and sq_fi_type == "reasoning")
+                    or (
+                        not sq_rid_matches
+                        and rl_fi_chk is not None
+                        and s_ms <= rl_fi_chk <= ts_ms
+                        and (rl_fi_chk - f_ms) > 15_000
+                    )
+                )
+                if not stale_sq_retry:
+                    send_ms = s_ms
+                    done_ms = sq_done
+                    first_item_ms = f_ms
+                    first_item_type = sq_fi_type
+                    if fm_ms_raw is not None and s_ms <= fm_ms_raw <= done_ms + 500:
+                        first_msg_ms = fm_ms_raw
+                    thinking_ms = eff_reas_ms
+                    timing_source = "sqlite_log"
 
-    # Candidate 2: Rollout plaintext fallback (only used when SQLite exact span unavailable)
-    if timing_source == "none":
+    # Candidate 2: Rollout plaintext fallback (only used when SQLite exact span unavailable; never for compaction!)
+    if not is_compaction and timing_source == "none":
         prev_b = _safe_finite_int(raw.get("prev_boundary_ms"))
         rf_ms = _safe_finite_int(raw.get("rollout_first_item_ms"))
         # Tighten idle guard when boundary came from previous turn rather than explicit user/tool event
@@ -3853,8 +4030,16 @@ def enrich_record(
                     and (decode_ms < BUFFERED_BURST_MAX_DECODE_MS or ttft_ms >= BUFFERED_STALL_MIN_TTFT_MS)
                 )
             )
+            is_impossible_reas = (reas_t == 0 and first_item_type == "reasoning")
+            is_hung_stall = (
+                decode_ms >= HUNG_DECODE_MIN_MS
+                and out_t * 1000.0 < HUNG_DECODE_MAX_TPS * decode_ms
+            )
             if (
-                decode_ms >= MIN_STEADY_DECODE_MS
+                not is_aborted
+                and not is_impossible_reas
+                and not is_hung_stall
+                and decode_ms >= MIN_STEADY_DECODE_MS
                 and out_t >= MIN_STEADY_DECODE_TOKENS
                 and not is_buffered_reasoning
                 and not is_buffered_burst
@@ -3886,7 +4071,7 @@ def enrich_record(
     )
     model_name = sys.intern(_clean_str(raw.get("model") or "unknown", 128))
     raw_model = sys.intern(_clean_str(raw.get("raw_model") or model_name, 128))
-    cost = estimate_cost(model_name, inp_total, cr, cw, out_t, service_tier=service_tier)
+    cost = estimate_cost(model_name, inp_total, cr, cw, out_t, service_tier=service_tier, ts_ms=ts_ms)
     cache_hit = round(cr / inp_total, 4) if inp_total > 0 else 0.0
 
     # Local thread ID preserved for session grouping inside this loopback-only plugin
@@ -3926,6 +4111,7 @@ def enrich_record(
         "timing_source": sys.intern(timing_source),
         "first_item_type": sys.intern(first_item_type),
         "call_kind": sys.intern(call_kind),
+        "is_aborted": is_aborted,
     }
 
 
@@ -4057,7 +4243,8 @@ def _pack_raw_records(recs: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
                     )
                 )
                 else 0
-            ),
+            )
+            | (16 if r.get("is_aborted") else 0),
             tuple(x for x in (r.get("item_ids") or ()) if isinstance(x, str) and x)[:24],
         )
         for r in recs
@@ -4626,6 +4813,7 @@ class HistColumnStore:
             has_tc = bool(rflags & 1)
             has_msg = bool(rflags & 2)
             is_compaction = bool(rflags & 4)
+            is_aborted = bool(rflags & 16)
             ans_t = out_t - reas_t
 
             send_ms: int | None = None
@@ -4637,7 +4825,7 @@ class HistColumnStore:
             tsrc_code = 0  # 0=none, 1=rollout, 2=rollout_dur_only, 3=sqlite_log
 
             prev_b = row[14]
-            if prev_b is not None:
+            if not is_compaction and prev_b is not None:
                 max_gap = 180_000 if row[15] == "prev_turn" else 600_000
                 gap = ts_ms - prev_b
                 if 0 < gap <= max_gap:
@@ -4729,7 +4917,20 @@ class HistColumnStore:
                             and (decode_ms < buf_burst_dec or ttft_ms >= buf_stall_ttft)
                         )
                     )
-                    if decode_ms >= min_dec_ms and out_t >= min_dec_tok and not is_buf_reas and not is_buf_burst:
+                    is_impossible_reas = (reas_t == 0 and first_item_type == "reasoning")
+                    is_hung_stall = (
+                        decode_ms >= HUNG_DECODE_MIN_MS
+                        and out_t * 1000.0 < HUNG_DECODE_MAX_TPS * decode_ms
+                    )
+                    if (
+                        not is_aborted
+                        and not is_impossible_reas
+                        and not is_hung_stall
+                        and decode_ms >= min_dec_ms
+                        and out_t >= min_dec_tok
+                        and not is_buf_reas
+                        and not is_buf_burst
+                    ):
                         if out_t * 1000.0 <= max_speed * decode_ms or round(out_t / (decode_ms / 1000.0), 1) <= max_speed:
                             sk_code = 1
                         elif duration_ms >= 500 and (
@@ -4744,6 +4945,13 @@ class HistColumnStore:
                         sk_code = 3
 
             ck_code = 1 if (has_tc and not has_msg) else (2 if has_tc else 0)
+            row_flg_byte = (
+                sk_code
+                | (tsrc_code << 2)
+                | (ck_code << 4)
+                | (64 if is_aborted else 0)
+                | (128 if _is_fast_tier(service_tier) else 0)
+            )
 
             raw_model = row[4] or model_name
             rm_idx = rmod_map.get(raw_model)
@@ -4773,9 +4981,10 @@ class HistColumnStore:
                 last_sess_idx = si
                 s_idx = si
 
-            pk = (model_name, service_tier)
+            is_promo_p = ts_ms < int(ULTRAFAST_PROMO_END_TS * 1000)
+            pk = (model_name, service_tier, is_promo_p)
             if pk not in price_cache:
-                price_cache[pk] = res_pm(model_name, service_tier)
+                price_cache[pk] = res_pm(model_name, service_tier, ts_sec=(ts_ms / 1000.0) if ts_ms > 0 else None)
             pc = price_cache[pk]
             if pc is None:
                 c_val = nan
@@ -4810,7 +5019,7 @@ class HistColumnStore:
                 tier_a[cur_n] = t_idx
                 orig_a[cur_n] = o_idx
                 fi_a[cur_n] = f_idx
-                flg_a[cur_n] = sk_code | (tsrc_code << 2) | (ck_code << 4)
+                flg_a[cur_n] = row_flg_byte
                 inp_a[cur_n] = inp_total
                 cr_a[cur_n] = cr
                 cw_a[cur_n] = cw
@@ -4835,7 +5044,7 @@ class HistColumnStore:
                 tier_a.append(t_idx)
                 orig_a.append(o_idx)
                 fi_a.append(f_idx)
-                flg_a.append(sk_code | (tsrc_code << 2) | (ck_code << 4))
+                flg_a.append(row_flg_byte)
                 inp_a.append(inp_total)
                 cr_a.append(cr)
                 cw_a.append(cw)
@@ -5007,6 +5216,7 @@ class HistColumnStore:
             "timing_source": tsrc,
             "first_item_type": self.first_items[self.fi_i[idx]],
             "call_kind": ck,
+            "is_aborted": bool(flg & 64),
         }
 
     def find_overlap_indices(
@@ -5163,7 +5373,9 @@ class HistColumnStore:
                 th = thk_a[i]
                 dur = dur_a[i]
                 flg = flg_a[i]
-                is_dec = (flg & 3) == 1
+                is_ab = bool(flg & 64)
+                is_dec = (not is_ab) and ((flg & 3) == 1)
+                is_fast = bool(flg & 128)
                 dms = dec_a[i] if is_dec else 0
                 di = day_a[i]
 
@@ -5181,27 +5393,36 @@ class HistColumnStore:
                     b.cost_known += 1
                 else:
                     b.cost_unknown += 1
-                if tf > 0:
-                    b.ttft_vals.append(tf)
-                    b.ttft_sum += tf
-                    tsrc_c = (flg >> 2) & 3
-                    if tsrc_c == 3:
-                        b.sqlite_ttft_count += 1
-                    elif tsrc_c == 1:
-                        b.rollout_ttft_count += 1
-                if ta > 0:
-                    b.tt_ans_sum += ta
-                    b.tt_ans_cnt += 1
-                if th > 0:
-                    b.think_sum += th
-                    b.think_cnt += 1
-                if dur > 0:
-                    b.dur_sum += dur
-                    b.dur_cnt += 1
+                if not is_ab:
+                    if tf > 0:
+                        b.ttft_vals.append(tf)
+                        b.ttft_sum += tf
+                        tsrc_c = (flg >> 2) & 3
+                        if tsrc_c == 3:
+                            b.sqlite_ttft_count += 1
+                        elif tsrc_c == 1:
+                            b.rollout_ttft_count += 1
+                    if ta > 0:
+                        b.tt_ans_sum += ta
+                        b.tt_ans_cnt += 1
+                    if th > 0:
+                        b.think_sum += th
+                        b.think_cnt += 1
+                    if dur > 0:
+                        b.dur_sum += dur
+                        b.dur_cnt += 1
                 if is_dec and dms > 0:
                     b.decode_tok += out_v
                     b.decode_ms += dms
                     b.decode_count += 1
+                    if is_fast:
+                        b.decode_tok_fast += out_v
+                        b.decode_ms_fast += dms
+                        b.decode_count_fast += 1
+                    else:
+                        b.decode_tok_std += out_v
+                        b.decode_ms_std += dms
+                        b.decode_count_std += 1
                 si = sess_a[i]
                 if si != last_si:
                     b.sessions.add(sess_tbl[si])
@@ -5235,18 +5456,19 @@ class HistColumnStore:
                     if has_c:
                         s[3] += c_v
                         s[4] += 1
-                    if tf > 0:
-                        s[5] += tf
-                        s[6] += 1
-                    if ta > 0:
-                        s[7] += ta
-                        s[8] += 1
-                    if th > 0:
-                        s[9] += th
-                        s[10] += 1
-                    if dur > 0:
-                        s[11] += dur
-                        s[12] += 1
+                    if not is_ab:
+                        if tf > 0:
+                            s[5] += tf
+                            s[6] += 1
+                        if ta > 0:
+                            s[7] += ta
+                            s[8] += 1
+                        if th > 0:
+                            s[9] += th
+                            s[10] += 1
+                        if dur > 0:
+                            s[11] += dur
+                            s[12] += 1
                     if is_dec and dms > 0:
                         s[13] += out_v
                         s[14] += dms
@@ -5327,7 +5549,9 @@ class HistColumnStore:
             th = thk_a[i]
             dur = dur_a[i]
             flg = flg_a[i]
-            is_dec = (flg & 3) == 1
+            is_ab = bool(flg & 64)
+            is_dec = (not is_ab) and ((flg & 3) == 1)
+            is_fast = bool(flg & 128)
             dms = dec_a[i] if is_dec else 0
             di = day_a[i]
 
@@ -5345,27 +5569,36 @@ class HistColumnStore:
                 b.cost_known += 1
             else:
                 b.cost_unknown += 1
-            if tf > 0:
-                b.ttft_vals.append(tf)
-                b.ttft_sum += tf
-                tsrc_c = (flg >> 2) & 3
-                if tsrc_c == 3:
-                    b.sqlite_ttft_count += 1
-                elif tsrc_c == 1:
-                    b.rollout_ttft_count += 1
-            if ta > 0:
-                b.tt_ans_sum += ta
-                b.tt_ans_cnt += 1
-            if th > 0:
-                b.think_sum += th
-                b.think_cnt += 1
-            if dur > 0:
-                b.dur_sum += dur
-                b.dur_cnt += 1
+            if not is_ab:
+                if tf > 0:
+                    b.ttft_vals.append(tf)
+                    b.ttft_sum += tf
+                    tsrc_c = (flg >> 2) & 3
+                    if tsrc_c == 3:
+                        b.sqlite_ttft_count += 1
+                    elif tsrc_c == 1:
+                        b.rollout_ttft_count += 1
+                if ta > 0:
+                    b.tt_ans_sum += ta
+                    b.tt_ans_cnt += 1
+                if th > 0:
+                    b.think_sum += th
+                    b.think_cnt += 1
+                if dur > 0:
+                    b.dur_sum += dur
+                    b.dur_cnt += 1
             if is_dec and dms > 0:
                 b.decode_tok += out_v
                 b.decode_ms += dms
                 b.decode_count += 1
+                if is_fast:
+                    b.decode_tok_fast += out_v
+                    b.decode_ms_fast += dms
+                    b.decode_count_fast += 1
+                else:
+                    b.decode_tok_std += out_v
+                    b.decode_ms_std += dms
+                    b.decode_count_std += 1
             si = sess_a[i]
             if si != st[8]:
                 b.sessions.add(sess_tbl[si])
@@ -5404,18 +5637,19 @@ class HistColumnStore:
                 if has_c:
                     s[3] += c_v
                     s[4] += 1
-                if tf > 0:
-                    s[5] += tf
-                    s[6] += 1
-                if ta > 0:
-                    s[7] += ta
-                    s[8] += 1
-                if th > 0:
-                    s[9] += th
-                    s[10] += 1
-                if dur > 0:
-                    s[11] += dur
-                    s[12] += 1
+                if not is_ab:
+                    if tf > 0:
+                        s[5] += tf
+                        s[6] += 1
+                    if ta > 0:
+                        s[7] += ta
+                        s[8] += 1
+                    if th > 0:
+                        s[9] += th
+                        s[10] += 1
+                    if dur > 0:
+                        s[11] += dur
+                        s[12] += 1
                 if is_dec and dms > 0:
                     s[13] += out_v
                     s[14] += dms
@@ -5437,18 +5671,19 @@ class HistColumnStore:
                 if has_c:
                     sb_v[3] += c_v
                     sb_v[4] += 1
-                if tf > 0:
-                    sb_v[5] += tf
-                    sb_v[6] += 1
-                if ta > 0:
-                    sb_v[7] += ta
-                    sb_v[8] += 1
-                if th > 0:
-                    sb_v[9] += th
-                    sb_v[10] += 1
-                if dur > 0:
-                    sb_v[11] += dur
-                    sb_v[12] += 1
+                if not is_ab:
+                    if tf > 0:
+                        sb_v[5] += tf
+                        sb_v[6] += 1
+                    if ta > 0:
+                        sb_v[7] += ta
+                        sb_v[8] += 1
+                    if th > 0:
+                        sb_v[9] += th
+                        sb_v[10] += 1
+                    if dur > 0:
+                        sb_v[11] += dur
+                        sb_v[12] += 1
                 if is_dec and dms > 0:
                     sb_v[13] += out_v
                     sb_v[14] += dms
@@ -5712,7 +5947,9 @@ class HistColumnStore:
             th = thk_a[i]
             dur = dur_a[i]
             flg = flg_a[i]
-            is_dec = (flg & 3) == 1
+            is_ab = bool(flg & 64)
+            is_dec = (not is_ab) and ((flg & 3) == 1)
+            is_fast = bool(flg & 128)
             dms = dec_a[i] if is_dec else 0
 
             b.requests += 1
@@ -5729,27 +5966,36 @@ class HistColumnStore:
                 b.cost_known += 1
             else:
                 b.cost_unknown += 1
-            if tf > 0:
-                b.ttft_vals.append(tf)
-                b.ttft_sum += tf
-                tsrc_c = (flg >> 2) & 3
-                if tsrc_c == 3:
-                    b.sqlite_ttft_count += 1
-                elif tsrc_c == 1:
-                    b.rollout_ttft_count += 1
-            if ta > 0:
-                b.tt_ans_sum += ta
-                b.tt_ans_cnt += 1
-            if th > 0:
-                b.think_sum += th
-                b.think_cnt += 1
-            if dur > 0:
-                b.dur_sum += dur
-                b.dur_cnt += 1
+            if not is_ab:
+                if tf > 0:
+                    b.ttft_vals.append(tf)
+                    b.ttft_sum += tf
+                    tsrc_c = (flg >> 2) & 3
+                    if tsrc_c == 3:
+                        b.sqlite_ttft_count += 1
+                    elif tsrc_c == 1:
+                        b.rollout_ttft_count += 1
+                if ta > 0:
+                    b.tt_ans_sum += ta
+                    b.tt_ans_cnt += 1
+                if th > 0:
+                    b.think_sum += th
+                    b.think_cnt += 1
+                if dur > 0:
+                    b.dur_sum += dur
+                    b.dur_cnt += 1
             if is_dec and dms > 0:
                 b.decode_tok += out_v
                 b.decode_ms += dms
                 b.decode_count += 1
+                if is_fast:
+                    b.decode_tok_fast += out_v
+                    b.decode_ms_fast += dms
+                    b.decode_count_fast += 1
+                else:
+                    b.decode_tok_std += out_v
+                    b.decode_ms_std += dms
+                    b.decode_count_std += 1
             si = sess_a[i]
             if si != last_si:
                 b.sessions.add(sess_tbl[si])
@@ -5772,18 +6018,19 @@ class HistColumnStore:
                 if has_c:
                     s[3] += c_v
                     s[4] += 1
-                if tf > 0:
-                    s[5] += tf
-                    s[6] += 1
-                if ta > 0:
-                    s[7] += ta
-                    s[8] += 1
-                if th > 0:
-                    s[9] += th
-                    s[10] += 1
-                if dur > 0:
-                    s[11] += dur
-                    s[12] += 1
+                if not is_ab:
+                    if tf > 0:
+                        s[5] += tf
+                        s[6] += 1
+                    if ta > 0:
+                        s[7] += ta
+                        s[8] += 1
+                    if th > 0:
+                        s[9] += th
+                        s[10] += 1
+                    if dur > 0:
+                        s[11] += dur
+                        s[12] += 1
                 if is_dec and dms > 0:
                     s[13] += out_v
                     s[14] += dms
@@ -6036,7 +6283,7 @@ class HistColumnStore:
                     or eff_a[i] in hit_eff_is
                     or tier_a[i] in hit_tier_is
                     or fi_a[i] in hit_fi_is
-                    or flg_a[i] in hit_flg_set
+                    or (flg_a[i] & 63) in hit_flg_set
                     or sess_a[i] in hit_sess_is
                 )
             if src_a[i] in hit_src_is or mod_a[i] in hit_mod_is or sess_a[i] in hit_sess_is:
@@ -6241,6 +6488,7 @@ def _enrich_packed_hist_rows(
         has_tc = bool(flags & 1)
         has_msg = bool(flags & 2)
         is_compaction = bool(flags & 4)
+        is_aborted = bool(flags & 16)
 
         send_ms: int | None = None
         first_item_ms: int | None = None
@@ -6251,7 +6499,7 @@ def _enrich_packed_hist_rows(
         timing_source = "none"
 
         prev_b = row[14]
-        if prev_b is not None:
+        if not is_compaction and prev_b is not None:
             max_gap = 180_000 if row[15] == "prev_turn" else 600_000
             gap = ts_ms - prev_b
             if 0 < gap <= max_gap:
@@ -6344,7 +6592,20 @@ def _enrich_packed_hist_rows(
                         and (decode_ms < buf_burst_dec or ttft_ms >= buf_stall_ttft)
                     )
                 )
-                if decode_ms >= min_dec_ms and out_t >= min_dec_tok and not is_buf_reas and not is_buf_burst:
+                is_impossible_reas = (reas_t == 0 and first_item_type == "reasoning")
+                is_hung_stall = (
+                    decode_ms >= HUNG_DECODE_MIN_MS
+                    and out_t * 1000.0 < HUNG_DECODE_MAX_TPS * decode_ms
+                )
+                if (
+                    not is_aborted
+                    and not is_impossible_reas
+                    and not is_hung_stall
+                    and decode_ms >= min_dec_ms
+                    and out_t >= min_dec_tok
+                    and not is_buf_reas
+                    and not is_buf_burst
+                ):
                     if lazy_display:
                         if out_t * 1000.0 <= max_speed * decode_ms or round(out_t / (decode_ms / 1000.0), 1) <= max_speed:
                             speed_kind = "decode"
@@ -6384,9 +6645,10 @@ def _enrich_packed_hist_rows(
         call_kind = "tool" if (has_tc and not has_msg) else ("mixed" if has_tc else "message")
         model_name = row[5] or "unknown"
         raw_model = row[4] or model_name
-        pk = (model_name, service_tier)
+        is_promo_p = ts_ms < int(ULTRAFAST_PROMO_END_TS * 1000)
+        pk = (model_name, service_tier, is_promo_p)
         if pk not in price_cache:
-            price_cache[pk] = res_pm(model_name, service_tier)
+            price_cache[pk] = res_pm(model_name, service_tier, ts_sec=(ts_ms / 1000.0) if ts_ms > 0 else None)
         pc = price_cache[pk]
         if pc is None:
             cost = None
@@ -6430,6 +6692,7 @@ def _enrich_packed_hist_rows(
                     "timing_source": timing_source,
                     "first_item_type": first_item_type,
                     "call_kind": call_kind,
+                    "is_aborted": is_aborted,
                 }
             )
         else:
@@ -6469,6 +6732,7 @@ def _enrich_packed_hist_rows(
                     "timing_source": timing_source,
                     "first_item_type": first_item_type,
                     "call_kind": call_kind,
+                    "is_aborted": is_aborted,
                 }
             )
     return out_list
@@ -6512,6 +6776,7 @@ def _enrich_packed_hist_row(
     has_tc = bool(flags & 1)
     has_msg = bool(flags & 2)
     is_compaction = bool(flags & 4)
+    is_aborted = bool(flags & 16)
 
     send_ms: int | None = None
     first_item_ms: int | None = None
@@ -6522,7 +6787,7 @@ def _enrich_packed_hist_row(
     timing_source = "none"
 
     prev_b = row[14]
-    if prev_b is not None:
+    if not is_compaction and prev_b is not None:
         max_gap = 180_000 if row[15] == "prev_turn" else 600_000
         gap = ts_ms - prev_b
         if 0 < gap <= max_gap:
@@ -6621,8 +6886,16 @@ def _enrich_packed_hist_row(
                     and (decode_ms < BUFFERED_BURST_MAX_DECODE_MS or ttft_ms >= BUFFERED_STALL_MIN_TTFT_MS)
                 )
             )
+            is_impossible_reas = (reas_t == 0 and first_item_type == "reasoning")
+            is_hung_stall = (
+                decode_ms >= HUNG_DECODE_MIN_MS
+                and out_t * 1000.0 < HUNG_DECODE_MAX_TPS * decode_ms
+            )
             if (
-                decode_ms >= MIN_STEADY_DECODE_MS
+                not is_aborted
+                and not is_impossible_reas
+                and not is_hung_stall
+                and decode_ms >= MIN_STEADY_DECODE_MS
                 and out_t >= MIN_STEADY_DECODE_TOKENS
                 and not is_buf_reas
                 and not is_buf_burst
@@ -6650,7 +6923,7 @@ def _enrich_packed_hist_row(
     call_kind = "tool" if (has_tc and not has_msg) else ("mixed" if has_tc else "message")
     model_name = row[5] or "unknown"
     raw_model = row[4] or model_name
-    cost = estimate_cost(model_name, inp_total, cr, cw, out_t, service_tier=service_tier)
+    cost = estimate_cost(model_name, inp_total, cr, cw, out_t, service_tier=service_tier, ts_ms=ts_ms)
     cache_hit = round(cr / inp_total, 4) if inp_total > 0 else 0.0
     return {
         "session_id": row[0],
@@ -6686,6 +6959,7 @@ def _enrich_packed_hist_row(
         "timing_source": timing_source,
         "first_item_type": first_item_type,
         "call_kind": call_kind,
+        "is_aborted": is_aborted,
     }
 
 
@@ -6717,6 +6991,7 @@ def _unpack_raw_record_one(row: tuple[Any, ...] | list[Any]) -> dict[str, Any]:
         "has_message": bool(flags & 2),
         "is_compaction": bool(flags & 4),
         "trailing_reasoning": bool(flags & 8),
+        "is_aborted": bool(flags & 16),
         "item_ids": list(row[22]) if row[22] else [],
     }
 
@@ -6766,6 +7041,7 @@ class ZstRolloutCache:
         self._disc_key: tuple[Any, ...] | None = None
         self._disc_ts = 0.0
         self._disc_files: list[tuple[str, Path, str, str, bool]] = []  # (rel_key, path, sig, source_id, is_zst)
+        self._disc_cache: dict[tuple[Any, ...], tuple[float, list[tuple[str, Path, str, str, bool]]]] = {}
         self._stop_event = threading.Event()
         self._cancel_event = threading.Event()
         self._wake_event = threading.Event()
@@ -6795,6 +7071,7 @@ class ZstRolloutCache:
         with self._lock:
             self._disc_key = None
             self._disc_ts = 0.0
+            self._disc_cache.clear()
 
     def set_enabled(self, enabled: bool) -> None:
         with self._lock:
@@ -6842,6 +7119,7 @@ class ZstRolloutCache:
                 self._disc_key = None
                 self._disc_ts = 0.0
                 self._disc_files = []
+                self._disc_cache.clear()
                 self._loaded_disk = False
                 self._loaded_zst_disk = False
                 self._loaded_jsonl_disk = False
@@ -6928,6 +7206,16 @@ class ZstRolloutCache:
                 and r[16] is None
                 and r[14] is not None
                 and 0 <= (r[2] - r[14]) <= 2_000
+                for r in rows
+            ):
+                continue
+            if shard_rev < 7 and rows and any(
+                (r[13] == 0 and r[17] == "reasoning")
+                or ((r[21] & 8) == 0 and len(r[22]) >= 24)
+                or (
+                    len(r[22]) >= 2
+                    and len({p for x in r[22] if (p := _openai_id_prefix(x))}) > 1
+                )
                 for r in rows
             ):
                 continue
@@ -7559,8 +7847,14 @@ class ZstRolloutCache:
         did_scan = False
         if not force:
             with self._lock:
-                if self._disc_key == dkey and (now - self._disc_ts) < ZST_DISCOVERY_TTL_SEC:
-                    cached_zst = [x for x in self._disc_files if x[4]]
+                if self._disc_key is None:
+                    self._disc_cache.clear()
+                else:
+                    disc_hit = self._disc_cache.get(dkey)
+                    if disc_hit is not None and (now - disc_hit[0]) < ZST_DISCOVERY_TTL_SEC:
+                        cached_zst = [x for x in disc_hit[1] if x[4]]
+                    elif self._disc_key == dkey and (now - self._disc_ts) < ZST_DISCOVERY_TTL_SEC:
+                        cached_zst = [x for x in self._disc_files if x[4]]
 
         if cached_zst is None:
             zst_found: list[tuple[str, Path, str, str, bool]] = []
@@ -7610,11 +7904,18 @@ class ZstRolloutCache:
         # Keep primary files ahead of extra sources for deterministic dedup, while sorting newest-first within each group
         combined = zst_found + cold_found
         with self._lock:
-            if (not self._home_sig or self._home_sig == str(codex_home)) and now >= self._disc_ts:
-                self._disc_key = dkey
-                if did_scan:
-                    self._disc_ts = now
-                self._disc_files = combined
+            if not self._home_sig or self._home_sig == str(codex_home):
+                prev_ent = self._disc_cache.get(dkey)
+                entry_ts = now if did_scan else (prev_ent[0] if prev_ent is not None else now)
+                if len(self._disc_cache) >= 4 and dkey not in self._disc_cache:
+                    oldest_k = min(self._disc_cache, key=lambda k: self._disc_cache[k][0])
+                    self._disc_cache.pop(oldest_k, None)
+                self._disc_cache[dkey] = (entry_ts, combined)
+                if now >= self._disc_ts:
+                    self._disc_key = dkey
+                    if did_scan:
+                        self._disc_ts = now
+                    self._disc_files = combined
         return list(combined), did_scan
 
     def _evict_deleted_keys(
@@ -8273,9 +8574,9 @@ def _extract_quota_transitions_from_file(
                     pass
             if ts_tracker.first_ts is None or ts_tracker.cand:
                 ts_tracker.observe_line_ts(ts_fast)
-                if ts_tracker.cand:
-                    # Flattened-timestamp rollouts stamp every line to one export instant (dt_prev == 0);
-                    # disable ForkReplayGuard so legitimate quota transitions are never wiped.
+                if ts_tracker.is_flattened:
+                    # Confirmed flattened-timestamp rollouts stamp >=90% of lines to one export instant (dt_prev == 0);
+                    # never disable ForkReplayGuard on line 1 merely because filename date differs >=48h.
                     fork_guard.burst_active = False
             if fork_guard.burst_active:
                 fork_guard.observe_line_ts(ts_fast)
@@ -8405,10 +8706,12 @@ def _file_could_overlap_quota_range(
     mtime_sec: float,
     cutoff_ms: int | None,
     end_ms_excl: int | None,
+    *,
+    lead_in_days: int = 35,
 ) -> bool:
     if cutoff_ms is not None and mtime_sec > 0:
-        # 8-day lead-in captures the start of any active weekly quota window spanning cutoff_ms
-        if int(mtime_sec * 1000) < cutoff_ms - 8 * 86400_000:
+        # 35-day lead-in captures active 7d/30d quota windows and pre-cutoff credit baselines spanning cutoff_ms
+        if int(mtime_sec * 1000) < cutoff_ms - max(8, lead_in_days) * 86400_000:
             return False
     if end_ms_excl is not None:
         m = _RE_ROLLOUT_MONTH.search(rel_key)
@@ -9018,7 +9321,7 @@ def _resolve_codex_unknown_plans(
 
 
 def _downsample_recon_points(pts: list[list[Any]], max_points: int = 400) -> list[list[Any]]:
-    """Preserve exact curtain-brush sums and pricing-class separation when downsampling >max_points step points."""
+    """Preserve exact curtain-brush sums and pricing-class separation while guaranteeing <=max_points output."""
     n = len(pts)
     if n <= max_points:
         return pts
@@ -9030,59 +9333,154 @@ def _downsample_recon_points(pts: list[list[Any]], max_points: int = 400) -> lis
             return 0  # unaccounted / zero-call
         return 2 if priced_p == reqs_p else 1  # 2=fully priced, 1=partial priced
 
-    # Never merge across reset boundaries, different windows, or mismatched pricing/unaccounted classes
-    out: list[list[Any]] = []
-    stride = max(2, math.ceil(n / (max_points - 40)))
-    i = 0
-    while i < n:
-        p = pts[i]
-        is_boundary = (i == 0 or i == n - 1 or bool(p[11]))
-        if is_boundary:
-            out.append(p)
-            i += 1
-            continue
-        win_id = p[7]
-        p_cls = _step_cls(p)
-        acc_drop = float(p[2])
-        acc_cost = float(p[3])
-        acc_reqs = int(p[4])
-        acc_toks = int(p[5])
-        acc_priced = int(p[6])
-        acc_fast = float(p[12])
-        last_p = p
-        j = i + 1
-        while (
-            j < n - 1
-            and (j - i) < stride
-            and not bool(pts[j][11])
-            and pts[j][7] == win_id
-            and _step_cls(pts[j]) == p_cls
-        ):
-            q = pts[j]
-            acc_drop += float(q[2])
-            acc_cost += float(q[3])
-            acc_reqs += int(q[4])
-            acc_toks += int(q[5])
-            acc_priced += int(q[6])
-            acc_fast += float(q[12])
-            last_p = q
-            j += 1
-        out.append([
-            last_p[0],
-            last_p[1],
-            round(acc_drop, 2),
-            round(acc_cost, 6),
-            acc_reqs,
-            acc_toks,
-            acc_priced,
-            win_id,
-            last_p[8],
-            last_p[9],
-            last_p[10],
-            False,
-            round(acc_fast, 6),
-        ])
-        i = j
+    def _fold_pass(seq: list[list[Any]], stride: int, *, respect_cls: bool = True) -> list[list[Any]]:
+        m = len(seq)
+        res: list[list[Any]] = []
+        i = 0
+        while i < m:
+            p = seq[i]
+            is_boundary = (i == 0 or i == m - 1 or bool(p[11]))
+            if is_boundary:
+                res.append(p)
+                i += 1
+                continue
+            win_id = p[7]
+            p_cls = _step_cls(p)
+            acc_drop = float(p[2])
+            acc_cost = float(p[3])
+            acc_reqs = int(p[4])
+            acc_toks = int(p[5])
+            acc_priced = int(p[6])
+            acc_fast = float(p[12])
+            last_p = p
+            j = i + 1
+            while (
+                j < m - 1
+                and (j - i) < stride
+                and not bool(seq[j][11])
+                and seq[j][7] == win_id
+                and (not respect_cls or _step_cls(seq[j]) == p_cls)
+            ):
+                q = seq[j]
+                acc_drop += float(q[2])
+                acc_cost += float(q[3])
+                acc_reqs += int(q[4])
+                acc_toks += int(q[5])
+                acc_priced += int(q[6])
+                acc_fast += float(q[12])
+                last_p = q
+                j += 1
+            res.append([
+                last_p[0],
+                last_p[1],
+                round(acc_drop, 2),
+                round(acc_cost, 6),
+                acc_reqs,
+                acc_toks,
+                acc_priced,
+                win_id,
+                last_p[8],
+                last_p[9],
+                last_p[10],
+                False,
+                round(acc_fast, 6),
+            ])
+            i = j
+        return res
+
+    n_bound = sum(1 for idx, p in enumerate(pts) if idx == 0 or idx == n - 1 or bool(p[11]))
+    avail = max(1, max_points - min(n_bound, max_points - 1))
+    stride0 = max(2, math.ceil(max(1, n - n_bound) / avail))
+    out = _fold_pass(pts, stride0, respect_cls=True)
+    # Escalate stride within same window & pricing class if alternating runs still exceed max_points
+    if len(out) > max_points:
+        for mult in (2, 4, 8, 32):
+            out = _fold_pass(out, max(2, stride0 * mult), respect_cls=True)
+            if len(out) <= max_points:
+                break
+    # Class-pure chunk compaction for pathological alternating runs (e.g., 0,2,0,2,...):
+    # folds each chunk into <=1 point per pricing class (never mixing unaccounted cls=0 into priced cls=2!)
+    if len(out) > max_points:
+        non_b = [p for idx, p in enumerate(out) if not (idx == 0 or idx == len(out) - 1 or bool(p[11]))]
+        if non_b:
+            chunk_sz = max(4, math.ceil(len(out) / max(1, (max_points - min(n_bound, max_points // 2)) // 3)))
+            compacted: list[list[Any]] = []
+            i = 0
+            m = len(out)
+            while i < m:
+                p = out[i]
+                if i == 0 or i == m - 1 or bool(p[11]):
+                    compacted.append(p)
+                    i += 1
+                    continue
+                win_id = p[7]
+                # Collect up to chunk_sz non-boundary points in the same window and group by pricing class
+                by_cls: dict[int, list[Any]] = {}
+                j = i
+                while j < m - 1 and (j - i) < chunk_sz and not bool(out[j][11]) and out[j][7] == win_id:
+                    q = out[j]
+                    c_id = _step_cls(q)
+                    agg = by_cls.get(c_id)
+                    if agg is None:
+                        by_cls[c_id] = [
+                            q[0], q[1], float(q[2]), float(q[3]), int(q[4]), int(q[5]), int(q[6]),
+                            win_id, q[8], q[9], q[10], False, float(q[12]),
+                        ]
+                    else:
+                        agg[0] = q[0]
+                        agg[1] = q[1]
+                        agg[2] += float(q[2])
+                        agg[3] += float(q[3])
+                        agg[4] += int(q[4])
+                        agg[5] += int(q[5])
+                        agg[6] += int(q[6])
+                        agg[8] = q[8]
+                        agg[9] = q[9]
+                        agg[10] = q[10]
+                        agg[12] += float(q[12])
+                    j += 1
+                # Emit grouped class buckets ordered by their last timestamp (preserving monotonicity & class purity)
+                for agg in sorted(by_cls.values(), key=operator.itemgetter(0)):
+                    agg[2] = round(agg[2], 2)
+                    agg[3] = round(agg[3], 6)
+                    agg[12] = round(agg[12], 6)
+                    compacted.append(agg)
+                i = j
+            out = compacted
+    if len(out) > max_points:
+        # Extreme >max_points reset boundaries: collapse oldest boundary runs while keeping pricing class pure
+        excess = len(out) - max_points
+        head_slice = out[: min(len(out) - 1, excess + 1)]
+        tail_slice = out[min(len(out) - 1, excess + 1) :]
+        by_cls_h: dict[int, list[Any]] = {}
+        for q in head_slice:
+            c_id = _step_cls(q)
+            agg = by_cls_h.get(c_id)
+            if agg is None:
+                by_cls_h[c_id] = [
+                    q[0], q[1], float(q[2]), float(q[3]), int(q[4]), int(q[5]), int(q[6]),
+                    q[7], q[8], q[9], q[10], bool(q[11]), float(q[12]),
+                ]
+            else:
+                agg[0] = q[0]
+                agg[1] = q[1]
+                agg[2] += float(q[2])
+                agg[3] += float(q[3])
+                agg[4] += int(q[4])
+                agg[5] += int(q[5])
+                agg[6] += int(q[6])
+                agg[7] = q[7]
+                agg[8] = q[8]
+                agg[9] = q[9]
+                agg[10] = q[10]
+                agg[12] += float(q[12])
+        merged_prefix = []
+        for agg in sorted(by_cls_h.values(), key=operator.itemgetter(0)):
+            agg[2] = round(agg[2], 2)
+            agg[3] = round(agg[3], 6)
+            agg[12] = round(agg[12], 6)
+            merged_prefix.append(agg)
+        out = (merged_prefix + tail_slice)[-max_points:]
     return out
 
 
@@ -9922,13 +10320,31 @@ def build_codex_reconciliation(
     if credit_raw:
         c_pts: list[list[Any]] = []
         c_eps: list[dict[str, Any]] = []
-        # Deduplicate concurrent multi-session balance jitter using monotonic low-water mark
-        # (re-anchor upward ONLY on genuine credit top-ups >= +1.0 credit).
-        lwm_bal: float | None = None
-        last_anchor_ts: int = 0
-        last_anchor_bal: float | None = None
+        # Detect concurrent multi-account divergent credit balances across disjoint sources so two
+        # accounts running simultaneously never create phantom deductions/top-ups against each other!
+        credit_by_src: dict[str, list[tuple[int, float, str, str, str]]] = defaultdict(list)
+        for pt_c in credit_raw:
+            credit_by_src[str(pt_c[4] or "primary")].append(pt_c)
+        split_credits_by_src = False
+        if len(credit_by_src) > 1 and not source_filter:
+            # Check if two distinct sources report balances differing by >5.0 credits within <=24h
+            for i_c in range(1, len(credit_raw)):
+                prev_c = credit_raw[i_c - 1]
+                cur_c = credit_raw[i_c]
+                if prev_c[4] != cur_c[4] and (cur_c[0] - prev_c[0]) <= 86400_000 and abs(cur_c[1] - prev_c[1]) > 5.0:
+                    split_credits_by_src = True
+                    break
+
+        credit_groups: list[tuple[set[str] | None, list[tuple[int, float, str, str, str]]]] = (
+            [({sid_k}, pts_k) for sid_k, pts_k in credit_by_src.items()]
+            if split_credits_by_src
+            else [(None, credit_raw)]
+        )
+
         latest_bal: float = credit_raw[-1][1]
         latest_bal_ts: int = credit_raw[-1][0]
+        latest_eff_lwm: float | None = None
+        latest_eff_lwm_ts: int = -1
         total_cred_spent = 0.0
         total_cred_cost = 0.0
         total_cred_priced_cost = 0.0
@@ -9949,139 +10365,147 @@ def build_codex_reconciliation(
                     return True
             return False
 
-        pre_cut_pt: tuple[int, float, str, str, str] | None = None
-        c_filtered: list[tuple[int, float, str, str, str]] = []
-        if cutoff_ms is not None:
-            pre_raw = [pt for pt in credit_raw if pt[0] < cutoff_ms]
-            c_filtered = [pt for pt in credit_raw if pt[0] >= cutoff_ms]
-            if pre_raw:
-                pre_lwm: float | None = None
-                pre_anchor: tuple[int, float, str, str, str] | None = None
-                for p_i, pt in enumerate(pre_raw):
-                    pt_ts, pt_bal = pt[0], pt[1]
-                    if pre_lwm is None:
-                        pre_lwm = pt_bal
-                        pre_anchor = pt
-                    elif pt_bal > pre_lwm + 1.0:
-                        if not _is_transient_credit_bounce(pre_raw, p_i, pre_lwm):
-                            # Check across cutoff boundary too so pre-cutoff stale spikes don't fake top-up
-                            snap_after = any(
-                                (fp[0] - pt_ts) <= 30 * 60_000 and fp[1] <= pre_lwm + 0.5
-                                for fp in c_filtered[:4]
-                            )
-                            if not snap_after:
-                                pre_lwm = pt_bal
-                                pre_anchor = pt
-                    elif pt_bal <= pre_lwm + 1e-6:
-                        pre_lwm = pt_bal
-                        pre_anchor = pt
-                pre_cut_pt = pre_anchor
-        else:
-            c_filtered = list(credit_raw)
+        for grp_sids, grp_raw in credit_groups:
+            lwm_bal: float | None = None
+            last_anchor_ts: int = 0
+            grp_pts: list[list[Any]] = []
+            pre_cut_pt: tuple[int, float, str, str, str] | None = None
+            c_filtered: list[tuple[int, float, str, str, str]] = []
+            if cutoff_ms is not None:
+                pre_raw = [pt for pt in grp_raw if pt[0] < cutoff_ms]
+                c_filtered = [pt for pt in grp_raw if pt[0] >= cutoff_ms]
+                if pre_raw:
+                    pre_lwm: float | None = None
+                    pre_anchor: tuple[int, float, str, str, str] | None = None
+                    for p_i, pt in enumerate(pre_raw):
+                        pt_ts, pt_bal = pt[0], pt[1]
+                        if pre_lwm is None:
+                            pre_lwm = pt_bal
+                            pre_anchor = pt
+                        elif pt_bal > pre_lwm + 1.0:
+                            if not _is_transient_credit_bounce(pre_raw, p_i, pre_lwm):
+                                snap_after = any(
+                                    (fp[0] - pt_ts) <= 30 * 60_000 and fp[1] <= pre_lwm + 0.5
+                                    for fp in c_filtered[:4]
+                                )
+                                if not snap_after:
+                                    pre_lwm = pt_bal
+                                    pre_anchor = pt
+                        elif pt_bal <= pre_lwm + 1e-6:
+                            pre_lwm = pt_bal
+                            pre_anchor = pt
+                    pre_cut_pt = pre_anchor
+            else:
+                c_filtered = list(grp_raw)
 
-        if pre_cut_pt is not None and c_filtered:
-            c_seq = [pre_cut_pt] + c_filtered
-        else:
-            c_seq = c_filtered
-
-        for c_idx, (ts_ms, bal, plan_eff, _lid, _sid) in enumerate(c_seq):
-            if lwm_bal is None:
-                lwm_bal = bal
-                last_anchor_ts = ts_ms
-                last_anchor_bal = bal
-                plot_ts0 = max(ts_ms, cutoff_ms) if (cutoff_ms is not None and ts_ms < cutoff_ms) else ts_ms
-                c_pts.append([plot_ts0, round(bal, 4), 0.0, 0.0, None, 0, 0, False])
+            c_seq = ([pre_cut_pt] + c_filtered) if (pre_cut_pt is not None and c_filtered) else c_filtered
+            if not c_seq:
                 continue
-            if bal > lwm_bal + 1.0:
-                if _is_transient_credit_bounce(c_seq, c_idx, lwm_bal):
+
+            for c_idx, (ts_ms, bal, plan_eff, _lid, _sid) in enumerate(c_seq):
+                if lwm_bal is None:
+                    lwm_bal = bal
+                    last_anchor_ts = ts_ms
+                    plot_ts0 = max(ts_ms, cutoff_ms) if (cutoff_ms is not None and ts_ms < cutoff_ms) else ts_ms
+                    grp_pts.append([plot_ts0, round(bal, 4), 0.0, 0.0, None, 0, 0, False])
                     continue
-                # Top-up detected
-                delta_up = round(bal - lwm_bal, 4)
-                c_pts.append([ts_ms, round(bal, 4), round(-delta_up, 4), 0.0, None, 0, 0, True])
-                if cutoff_ms is None or ts_ms >= cutoff_ms:
+                if bal > lwm_bal + 1.0:
+                    if _is_transient_credit_bounce(c_seq, c_idx, lwm_bal):
+                        continue
+                    delta_up = round(bal - lwm_bal, 4)
+                    grp_pts.append([ts_ms, round(bal, 4), round(-delta_up, 4), 0.0, None, 0, 0, True])
+                    if cutoff_ms is None or ts_ms >= cutoff_ms:
+                        c_eps.append({
+                            "kind": "topup",
+                            "t0": last_anchor_ts,
+                            "t1": ts_ms,
+                            "from_balance": round(lwm_bal, 4),
+                            "to_balance": round(bal, 4),
+                            "delta_credits": round(-delta_up, 4),
+                            "requests": 0,
+                            "tokens": 0,
+                            "cost": 0.0,
+                            "usd_per_credit": None,
+                            "plan": plan_eff,
+                            "models": [],
+                            "sources": [],
+                        })
+                    lwm_bal = bal
+                    last_anchor_ts = ts_ms
+                    continue
+                if bal >= lwm_bal - 1e-6:
+                    if abs(bal - lwm_bal) <= 1e-6 and ts_ms > last_anchor_ts:
+                        last_anchor_ts = ts_ms
+                    continue
+
+                # Genuine credit deduction
+                delta_c = lwm_bal - bal
+                t0 = last_anchor_ts
+                t1 = ts_ms
+                credit_deduct_spans.append((t0, t1))
+                in_range = (cutoff_ms is None or t1 >= cutoff_ms)
+                reqs_n, cost_s, priced_n, toks_n, _out_c, _fast_c = _query_range(
+                    "__all__", t0, t1, allowed_sources=grp_sids
+                )
+                fully_priced = reqs_n > 0 and priced_n == reqs_n
+                upc = round(cost_s / delta_c, 5) if (fully_priced and delta_c > 1e-4 and cost_s > 0) else None
+
+                if in_range:
+                    total_cred_spent += delta_c
+                    total_cred_reqs += reqs_n
+                    total_cred_toks += toks_n
+                    total_cred_cost += cost_s
+                    if fully_priced and cost_s > 0:
+                        total_cred_priced_cost += cost_s
+                        total_cred_priced_spent += delta_c
+                        if delta_c >= 0.05 and upc is not None:
+                            upc_samples.append(upc)
+                    grp_pts.append([ts_ms, round(bal, 4), round(delta_c, 4), round(cost_s, 5), upc, reqs_n, toks_n, False])
                     c_eps.append({
-                        "kind": "topup",
-                        "t0": last_anchor_ts,
-                        "t1": ts_ms,
+                        "kind": "deduct",
+                        "t0": t0,
+                        "t1": t1,
                         "from_balance": round(lwm_bal, 4),
                         "to_balance": round(bal, 4),
-                        "delta_credits": round(-delta_up, 4),
-                        "requests": 0,
-                        "tokens": 0,
-                        "cost": 0.0,
-                        "usd_per_credit": None,
+                        "delta_credits": round(delta_c, 4),
+                        "requests": reqs_n,
+                        "tokens": toks_n,
+                        "cost": round(cost_s, 4),
+                        "priced_requests": priced_n,
+                        "usd_per_credit": upc,
+                        "status": "matched" if reqs_n > 0 else "unaccounted",
                         "plan": plan_eff,
+                        "_needs_summary": True,
+                        "_allowed_sids": grp_sids,
                         "models": [],
                         "sources": [],
                     })
                 lwm_bal = bal
                 last_anchor_ts = ts_ms
-                last_anchor_bal = bal
-                continue
-            if bal >= lwm_bal - 1e-6:
-                # Flat or tiny concurrent out-of-order bounce (< +1.0): advance flat anchor timestamp
-                if abs(bal - lwm_bal) <= 1e-6 and ts_ms > last_anchor_ts:
-                    last_anchor_ts = ts_ms
-                continue
 
-            # Genuine credit deduction
-            delta_c = lwm_bal - bal
-            t0 = last_anchor_ts
-            t1 = ts_ms
-            credit_deduct_spans.append((t0, t1))
-            in_range = (cutoff_ms is None or t1 >= cutoff_ms)
-            reqs_n, cost_s, priced_n, toks_n, _out_c, _fast_c = _query_range("__all__", t0, t1)
-            fully_priced = reqs_n > 0 and priced_n == reqs_n
-            upc = round(cost_s / delta_c, 5) if (fully_priced and delta_c > 1e-4 and cost_s > 0) else None
+            if c_seq and grp_pts and c_seq[-1][0] > grp_pts[-1][0]:
+                grp_pts.append([c_seq[-1][0], round(lwm_bal if lwm_bal is not None else grp_raw[-1][1], 4), 0.0, 0.0, None, 0, 0, False])
+            c_pts.extend(grp_pts)
+            if lwm_bal is not None and c_seq[-1][0] >= latest_eff_lwm_ts:
+                latest_eff_lwm_ts = c_seq[-1][0]
+                latest_eff_lwm = lwm_bal
 
-            if in_range:
-                total_cred_spent += delta_c
-                total_cred_reqs += reqs_n
-                total_cred_toks += toks_n
-                total_cred_cost += cost_s
-                if fully_priced and cost_s > 0:
-                    total_cred_priced_cost += cost_s
-                    total_cred_priced_spent += delta_c
-                    if delta_c >= 0.05 and upc is not None:
-                        upc_samples.append(upc)
-                c_pts.append([ts_ms, round(bal, 4), round(delta_c, 4), round(cost_s, 5), upc, reqs_n, toks_n, False])
-                c_eps.append({
-                    "kind": "deduct",
-                    "t0": t0,
-                    "t1": t1,
-                    "from_balance": round(lwm_bal, 4),
-                    "to_balance": round(bal, 4),
-                    "delta_credits": round(delta_c, 4),
-                    "requests": reqs_n,
-                    "tokens": toks_n,
-                    "cost": round(cost_s, 4),
-                    "priced_requests": priced_n,
-                    "usd_per_credit": upc,
-                    "status": "matched" if reqs_n > 0 else "unaccounted",
-                    "plan": plan_eff,
-                    "_needs_summary": True,
-                    "models": [],
-                    "sources": [],
-                })
-            lwm_bal = bal
-            last_anchor_ts = ts_ms
-            last_anchor_bal = bal
-
-        # Always include final point if flat tail extended after last deduction
-        if c_seq and c_pts and c_seq[-1][0] > c_pts[-1][0]:
-            c_pts.append([c_seq[-1][0], round(lwm_bal if lwm_bal is not None else latest_bal, 4), 0.0, 0.0, None, 0, 0, False])
+        if split_credits_by_src:
+            c_pts.sort(key=operator.itemgetter(0))
+            c_eps.sort(key=lambda e: (e["t0"], e["t1"]))
 
         if total_cred_spent > 1e-6 or c_eps:
             avg_upc = round(total_cred_priced_cost / total_cred_priced_spent, 5) if (total_cred_priced_spent > 1e-4 and total_cred_priced_cost > 0) else None
             med_upc = round(_percentile(sorted(upc_samples), 0.5), 5) if upc_samples else avg_upc
             eff_upc = med_upc or avg_upc
-            eff_latest_bal = lwm_bal if lwm_bal is not None else latest_bal
+            eff_latest_bal = latest_eff_lwm if latest_eff_lwm is not None else latest_bal
             if len(c_pts) > 400:
                 c_pts = _downsample_credit_points(c_pts, max_points=400)
             c_eps_rev = list(reversed(c_eps[-200:]))
             for ep_c in c_eps_rev:
+                ep_sids = ep_c.pop("_allowed_sids", None)
                 if ep_c.pop("_needs_summary", False):
-                    mods_c, srcs_c = _summarize_range("__all__", ep_c["t0"], ep_c["t1"])
+                    mods_c, srcs_c = _summarize_range("__all__", ep_c["t0"], ep_c["t1"], allowed_sources=ep_sids)
                     ep_c["models"] = mods_c
                     ep_c["sources"] = srcs_c
             credits_ledger = {
@@ -10166,6 +10590,8 @@ def build_codex_reconciliation(
                     cur_w["rst"] = rst_s
                 cur_w["pts"].append((ts_ms, used_v, rst_s, c_bal, sid))
 
+        windows.sort(key=lambda w: (w["pts"][0][0], w["pts"][-1][0]))
+
         # Detect concurrent time-overlapping windows from disjoint sources (multi-account same-plan)
         # so overlapping accounts attribute only their own source's API cost without affecting single-account multi-device merges.
         win_scoped_sids: list[set[str] | None] = [None] * len(windows)
@@ -10202,9 +10628,11 @@ def build_codex_reconciliation(
         last_rem_pct = 100.0
         last_resets_at = 0
         last_ts_ms = 0
+        latest_win_tail_ts = -1
         in_range_snap_count = 0
         prev_win_end_rem: float | None = None
         prev_win_end_ts: int = 0
+        has_overlapping_wins = False
 
         for win_id, win in enumerate(windows):
             w_pts = win["pts"]
@@ -10213,8 +10641,9 @@ def build_codex_reconciliation(
             win_allowed_sids = win_scoped_sids[win_id]
             # Check if this window intersects [cutoff_ms, end_ms_excl]
             if cutoff_ms is not None and w_pts[-1][0] < cutoff_ms:
-                prev_win_end_rem = round(max(0.0, 100.0 - max(p[1] for p in w_pts)), 2)
-                prev_win_end_ts = w_pts[-1][0]
+                if w_pts[-1][0] >= prev_win_end_ts:
+                    prev_win_end_rem = round(max(0.0, 100.0 - max(p[1] for p in w_pts)), 2)
+                    prev_win_end_ts = w_pts[-1][0]
                 continue
 
             # Monotonic high-water mark steps inside this logical window
@@ -10227,20 +10656,25 @@ def build_codex_reconciliation(
             win_tail_ts = w_pts[-1][0]
             win_tail_rem = round(max(0.0, 100.0 - hwm), 2)
             in_range_snap_count += sum(1 for p in w_pts if cutoff_ms is None or p[0] >= cutoff_ms)
-            last_rem_pct = win_tail_rem
-            last_resets_at = win["rst"]
-            last_ts_ms = win_tail_ts
+            if win_tail_ts >= latest_win_tail_ts:
+                latest_win_tail_ts = win_tail_ts
+                last_rem_pct = win_tail_rem
+                last_resets_at = win["rst"]
+                last_ts_ms = win_tail_ts
 
             if not mono_steps:
                 continue
             active_windows += 1
 
-            # Emit window reset marker if preceded by an earlier window inside or just before the range
+            # Emit window reset marker ONLY for genuine chronological succession (never negative-duration t1 < t0!)
             win_first_ts, win_first_used = mono_steps[0]
             win_first_rem = round(max(0.0, 100.0 - win_first_used), 2)
+            if step_points and win_first_ts < step_points[-1][0]:
+                has_overlapping_wins = True
             is_win_reset = (
                 prev_win_end_rem is not None
                 and prev_win_end_ts > 0
+                and win_first_ts >= prev_win_end_ts
                 and (cutoff_ms is None or win_first_ts >= cutoff_ms)
             )
             if is_win_reset:
@@ -10502,11 +10936,15 @@ def build_codex_reconciliation(
                     False,
                     0.0,
                 ])
-            prev_win_end_rem = win_tail_rem
-            prev_win_end_ts = win_tail_ts
+            if win_tail_ts >= prev_win_end_ts:
+                prev_win_end_rem = win_tail_rem
+                prev_win_end_ts = win_tail_ts
 
         if not step_points:
             continue
+        if has_overlapping_wins:
+            step_points.sort(key=lambda p: (p[0], p[7]))
+            episodes.sort(key=lambda e: (e["t0"], e["t1"]))
 
         avg_cpp = round(tot_priced_cost / priced_drop_pct, 4) if (priced_drop_pct > 0 and tot_priced_cost > 0) else None
         est_full = round(avg_cpp * 100.0, 2) if avg_cpp is not None else None
@@ -10955,16 +11393,7 @@ class CodexUsageStore:
                             continue
                         if 4 <= cache_rev < 6 and not recs:
                             continue
-                        if cache_rev < 6 and recs and any(
-                            r.get("prev_boundary_kind") == "compacted"
-                            and not r.get("is_compaction")
-                            and not r.get("has_tool_call")
-                            and not r.get("has_message")
-                            and r.get("rollout_first_item_ms") is None
-                            and r.get("prev_boundary_ms") is not None
-                            and 0 <= (_safe_int(r.get("ts_ms"), 0) - _safe_int(r.get("prev_boundary_ms"), 0)) <= 2_000
-                            for r in recs
-                        ):
+                        if cache_rev < 7:
                             continue
                         quotas = ent.get("quotas")
                         if not isinstance(quotas, dict):
@@ -11132,7 +11561,24 @@ class CodexUsageStore:
                     cold_candidates.append(item)
 
         if len(cold_candidates) > COLD_JSONL_THRESHOLD:
-            cold_keys_set = {item[0] for item in cold_candidates}
+            # UTC midnight rollover guard: keep warm files already in _file_entries inside fg_plain_items
+            # until ZstRolloutCache confirms they are indexed in shards so midnight cutoff never drops a session!
+            with self._zst_cache._lock:
+                zst_indexed_sigs = {
+                    ck: ent.get("sig") for ck, ent in self._zst_cache._entries.items()
+                }
+                zst_failed_sigs = dict(self._zst_cache._failed_sigs)
+                zst_unreadable_sigs = dict(self._zst_cache._unreadable_sigs)
+            cold_keys_set: set[str] = set()
+            for item in cold_candidates:
+                ck, _cp, csig, _csid, _cmt = item
+                already_in_shard = (
+                    zst_indexed_sigs.get(ck) == csig
+                    or zst_failed_sigs.get(ck) == csig
+                    or zst_unreadable_sigs.get(ck) == csig
+                )
+                if already_in_shard or ck not in self._file_entries:
+                    cold_keys_set.add(ck)
             fg_plain_items = [item for item in all_plain_discovered if item[0] not in cold_keys_set]
             archive_cold_plain = [(k, p, sig, sid) for (k, p, sig, sid, _mt) in cold_candidates]
         else:
@@ -11326,6 +11772,14 @@ class CodexUsageStore:
                     self._extra_sqlite_stores[sid] = esq
                 st_extra = esq.sync_incremental(src["path"])
                 extra_sq_sig_parts.append((sid, st_extra.get("mode"), esq._span_gen, st_extra.get("spans_cached")))
+        # Prune disabled or removed extra SQLite stores so memory/cache handles never leak
+        for dead_esid in [k for k in self._extra_sqlite_stores.keys() if k not in enabled_src_ids]:
+            old_esq = self._extra_sqlite_stores.pop(dead_esid, None)
+            if old_esq is not None:
+                try:
+                    old_esq.flush_cache()
+                except Exception:
+                    pass
         extra_sq_sig = tuple(extra_sq_sig_parts)
 
         # Pick primary quota: prefer "codex" bucket if available, else newest non-empty bucket
@@ -11696,6 +12150,7 @@ class CodexUsageStore:
                 updated_sum["overlap_cache"] = next_ov
                 self._save_hist_summary(summary_hash_key, updated_sum)
 
+        hist_summary_is_stale = False
         if not hist_tagged:
             self._hist_key = hist_key
             self._hist_cutoff_ms = sq_cutoff_ms
@@ -12695,9 +13150,24 @@ class CodexUsageStore:
         has_hist_cands = bool(meta.get("has_hist_candidates"))
         hist_summary_hash = str(meta.get("hist_summary_hash") or "")
         hist_clean = bool(meta.get("hist_clean", True))
-        raw_memo_pre = meta.get("memo_key")
-        stable_memo_pre = raw_memo_pre[:-1] if isinstance(raw_memo_pre, tuple) else raw_memo_pre
-        recon_mem_key = (stable_memo_pre, hist_summary_hash, hist_clean)
+        # Key ReconHistStore RAM cache ONLY on history hash + old-tail overlap records (near sq_cutoff_ms),
+        # NOT on _cache_gen / SQLite state, so active chat messages today never trigger a 9.4s full rebuild!
+        ov_hi = bisect.bisect_left(recent_ts_all, sq_cutoff_ms + 86400_000)
+        old_tail_sig = (
+            ov_hi,
+            hash(tuple(
+                (r["ts_ms"], r.get("response_id", ""), r["model"], r["input_total"], r["output"])
+                for r in recent_all[:ov_hi]
+            )),
+        )
+        recon_mem_key = (
+            hist_summary_hash,
+            hist_clean,
+            old_tail_sig,
+            sq_cutoff_ms,
+            bool(settings.get("include_zst", True)),
+            bool(settings.get("include_archived", False)),
+        )
 
         if need_hist and has_hist_cands:
             if self._recon_hist_mem_key == recon_mem_key and self._recon_hist_mem_store is not None and hist_summary_hash:
@@ -12725,9 +13195,22 @@ class CodexUsageStore:
                 )
                 hist_summary_hash = str(meta.get("hist_summary_hash") or "")
                 hist_clean = bool(meta.get("hist_clean", True))
-                raw_memo_post = meta.get("memo_key")
-                stable_memo_post = raw_memo_post[:-1] if isinstance(raw_memo_post, tuple) else raw_memo_post
-                recon_mem_key = (stable_memo_post, hist_summary_hash, hist_clean)
+                ov_hi2 = bisect.bisect_left(recent_ts_all, sq_cutoff_ms + 86400_000)
+                old_tail_sig2 = (
+                    ov_hi2,
+                    hash(tuple(
+                        (r["ts_ms"], r.get("response_id", ""), r["model"], r["input_total"], r["output"])
+                        for r in recent_all[:ov_hi2]
+                    )),
+                )
+                recon_mem_key = (
+                    hist_summary_hash,
+                    hist_clean,
+                    old_tail_sig2,
+                    sq_cutoff_ms,
+                    bool(settings.get("include_zst", True)),
+                    bool(settings.get("include_archived", False)),
+                )
                 excluded_hist_full: set[int] = meta.get("excluded_hist") or set()
                 if self._hist_col is not None and len(self._hist_col) > 0:
                     if not excluded_hist_full and hist_summary_hash:
@@ -12903,6 +13386,8 @@ class _AggBucket:
         "output", "reasoning_tokens", "answer_tokens", "cost", "cost_known", "cost_unknown",
         "ttft_vals", "ttft_sum", "tt_ans_sum", "tt_ans_cnt", "think_sum", "think_cnt",
         "dur_sum", "dur_cnt", "decode_tok", "decode_ms", "decode_count",
+        "decode_tok_fast", "decode_ms_fast", "decode_count_fast",
+        "decode_tok_std", "decode_ms_std", "decode_count_std",
         "sqlite_ttft_count", "rollout_ttft_count", "sessions", "days",
     )
 
@@ -12930,6 +13415,12 @@ class _AggBucket:
         self.decode_tok = 0
         self.decode_ms = 0
         self.decode_count = 0
+        self.decode_tok_fast = 0
+        self.decode_ms_fast = 0
+        self.decode_count_fast = 0
+        self.decode_tok_std = 0
+        self.decode_ms_std = 0
+        self.decode_count_std = 0
         self.sqlite_ttft_count = 0
         self.rollout_ttft_count = 0
         self.sessions: set[str] = set()
@@ -12961,6 +13452,12 @@ def _merge_agg_bucket_into(dst: _AggBucket, src: _AggBucket) -> None:
     dst.decode_tok += src.decode_tok
     dst.decode_ms += src.decode_ms
     dst.decode_count += src.decode_count
+    dst.decode_tok_fast += src.decode_tok_fast
+    dst.decode_ms_fast += src.decode_ms_fast
+    dst.decode_count_fast += src.decode_count_fast
+    dst.decode_tok_std += src.decode_tok_std
+    dst.decode_ms_std += src.decode_ms_std
+    dst.decode_count_std += src.decode_count_std
     dst.sqlite_ttft_count += src.sqlite_ttft_count
     dst.rollout_ttft_count += src.rollout_ttft_count
     dst.sessions.update(src.sessions)
@@ -13025,7 +13522,8 @@ def _build_hist_indices_fused(
             ta = r["tt_answer_ms"]
             th = r["thinking_ms"]
             dur = r["duration_ms"]
-            is_dec = r["speed_kind"] == "decode"
+            is_ab = bool(r.get("is_aborted"))
+            is_dec = (not is_ab) and (r["speed_kind"] == "decode")
             dms = r["decode_ms"] if is_dec else 0
             day = r["day"]
 
@@ -13043,27 +13541,36 @@ def _build_hist_indices_fused(
                 b.cost_known += 1
             else:
                 b.cost_unknown += 1
-            if tf > 0:
-                b.ttft_vals.append(tf)
-                b.ttft_sum += tf
-                tsrc = r["timing_source"]
-                if tsrc == "sqlite_log":
-                    b.sqlite_ttft_count += 1
-                elif tsrc == "rollout":
-                    b.rollout_ttft_count += 1
-            if ta > 0:
-                b.tt_ans_sum += ta
-                b.tt_ans_cnt += 1
-            if th > 0:
-                b.think_sum += th
-                b.think_cnt += 1
-            if dur > 0:
-                b.dur_sum += dur
-                b.dur_cnt += 1
+            if not is_ab:
+                if tf > 0:
+                    b.ttft_vals.append(tf)
+                    b.ttft_sum += tf
+                    tsrc = r["timing_source"]
+                    if tsrc == "sqlite_log":
+                        b.sqlite_ttft_count += 1
+                    elif tsrc == "rollout":
+                        b.rollout_ttft_count += 1
+                if ta > 0:
+                    b.tt_ans_sum += ta
+                    b.tt_ans_cnt += 1
+                if th > 0:
+                    b.think_sum += th
+                    b.think_cnt += 1
+                if dur > 0:
+                    b.dur_sum += dur
+                    b.dur_cnt += 1
             if is_dec and dms > 0:
                 b.decode_tok += out_t
                 b.decode_ms += dms
                 b.decode_count += 1
+                if _is_fast_tier(r.get("service_tier", "")):
+                    b.decode_tok_fast += out_t
+                    b.decode_ms_fast += dms
+                    b.decode_count_fast += 1
+                else:
+                    b.decode_tok_std += out_t
+                    b.decode_ms_std += dms
+                    b.decode_count_std += 1
             sid = r["session_id"]
             if sid != last_sess:
                 b.sessions.add(sid)
@@ -13097,18 +13604,19 @@ def _build_hist_indices_fused(
                 if c is not None:
                     s[3] += c
                     s[4] += 1
-                if tf > 0:
-                    s[5] += tf
-                    s[6] += 1
-                if ta > 0:
-                    s[7] += ta
-                    s[8] += 1
-                if th > 0:
-                    s[9] += th
-                    s[10] += 1
-                if dur > 0:
-                    s[11] += dur
-                    s[12] += 1
+                if not is_ab:
+                    if tf > 0:
+                        s[5] += tf
+                        s[6] += 1
+                    if ta > 0:
+                        s[7] += ta
+                        s[8] += 1
+                    if th > 0:
+                        s[9] += th
+                        s[10] += 1
+                    if dur > 0:
+                        s[11] += dur
+                        s[12] += 1
                 if is_dec and dms > 0:
                     s[13] += out_t
                     s[14] += dms
@@ -13185,7 +13693,8 @@ def _build_hist_indices_fused(
         ta = r["tt_answer_ms"]
         th = r["thinking_ms"]
         dur = r["duration_ms"]
-        is_dec = r["speed_kind"] == "decode"
+        is_ab = bool(r.get("is_aborted"))
+        is_dec = (not is_ab) and (r["speed_kind"] == "decode")
         dms = r["decode_ms"] if is_dec else 0
         day = r["day"]
 
@@ -13203,27 +13712,36 @@ def _build_hist_indices_fused(
             b.cost_known += 1
         else:
             b.cost_unknown += 1
-        if tf > 0:
-            b.ttft_vals.append(tf)
-            b.ttft_sum += tf
-            tsrc = r["timing_source"]
-            if tsrc == "sqlite_log":
-                b.sqlite_ttft_count += 1
-            elif tsrc == "rollout":
-                b.rollout_ttft_count += 1
-        if ta > 0:
-            b.tt_ans_sum += ta
-            b.tt_ans_cnt += 1
-        if th > 0:
-            b.think_sum += th
-            b.think_cnt += 1
-        if dur > 0:
-            b.dur_sum += dur
-            b.dur_cnt += 1
+        if not is_ab:
+            if tf > 0:
+                b.ttft_vals.append(tf)
+                b.ttft_sum += tf
+                tsrc = r["timing_source"]
+                if tsrc == "sqlite_log":
+                    b.sqlite_ttft_count += 1
+                elif tsrc == "rollout":
+                    b.rollout_ttft_count += 1
+            if ta > 0:
+                b.tt_ans_sum += ta
+                b.tt_ans_cnt += 1
+            if th > 0:
+                b.think_sum += th
+                b.think_cnt += 1
+            if dur > 0:
+                b.dur_sum += dur
+                b.dur_cnt += 1
         if is_dec and dms > 0:
             b.decode_tok += out_t
             b.decode_ms += dms
             b.decode_count += 1
+            if _is_fast_tier(r.get("service_tier", "")):
+                b.decode_tok_fast += out_t
+                b.decode_ms_fast += dms
+                b.decode_count_fast += 1
+            else:
+                b.decode_tok_std += out_t
+                b.decode_ms_std += dms
+                b.decode_count_std += 1
         sess_id = r["session_id"]
         if sess_id != st[8]:
             b.sessions.add(sess_id)
@@ -13261,18 +13779,19 @@ def _build_hist_indices_fused(
             if c is not None:
                 s[3] += c
                 s[4] += 1
-            if tf > 0:
-                s[5] += tf
-                s[6] += 1
-            if ta > 0:
-                s[7] += ta
-                s[8] += 1
-            if th > 0:
-                s[9] += th
-                s[10] += 1
-            if dur > 0:
-                s[11] += dur
-                s[12] += 1
+            if not is_ab:
+                if tf > 0:
+                    s[5] += tf
+                    s[6] += 1
+                if ta > 0:
+                    s[7] += ta
+                    s[8] += 1
+                if th > 0:
+                    s[9] += th
+                    s[10] += 1
+                if dur > 0:
+                    s[11] += dur
+                    s[12] += 1
             if is_dec and dms > 0:
                 s[13] += out_t
                 s[14] += dms
@@ -13294,18 +13813,19 @@ def _build_hist_indices_fused(
             if c is not None:
                 sb_v[3] += c
                 sb_v[4] += 1
-            if tf > 0:
-                sb_v[5] += tf
-                sb_v[6] += 1
-            if ta > 0:
-                sb_v[7] += ta
-                sb_v[8] += 1
-            if th > 0:
-                sb_v[9] += th
-                sb_v[10] += 1
-            if dur > 0:
-                sb_v[11] += dur
-                sb_v[12] += 1
+            if not is_ab:
+                if tf > 0:
+                    sb_v[5] += tf
+                    sb_v[6] += 1
+                if ta > 0:
+                    sb_v[7] += ta
+                    sb_v[8] += 1
+                if th > 0:
+                    sb_v[9] += th
+                    sb_v[10] += 1
+                if dur > 0:
+                    sb_v[11] += dur
+                    sb_v[12] += 1
             if is_dec and dms > 0:
                 sb_v[13] += out_t
                 sb_v[14] += dms
@@ -13412,33 +13932,43 @@ def _build_agg_state(
             b.cost_known += 1
         else:
             b.cost_unknown += 1
-        tf = r["ttft_ms"]
-        if tf > 0:
-            b.ttft_vals.append(tf)
-            b.ttft_sum += tf
-            tsrc = r["timing_source"]
-            if tsrc == "sqlite_log":
-                b.sqlite_ttft_count += 1
-            elif tsrc == "rollout":
-                b.rollout_ttft_count += 1
-        ta = r["tt_answer_ms"]
-        if ta > 0:
-            b.tt_ans_sum += ta
-            b.tt_ans_cnt += 1
-        th = r["thinking_ms"]
-        if th > 0:
-            b.think_sum += th
-            b.think_cnt += 1
-        dur = r["duration_ms"]
-        if dur > 0:
-            b.dur_sum += dur
-            b.dur_cnt += 1
-        if r["speed_kind"] == "decode":
-            dms = r["decode_ms"]
-            if dms > 0:
-                b.decode_tok += out_t
-                b.decode_ms += dms
-                b.decode_count += 1
+        is_ab = bool(r.get("is_aborted"))
+        if not is_ab:
+            tf = r["ttft_ms"]
+            if tf > 0:
+                b.ttft_vals.append(tf)
+                b.ttft_sum += tf
+                tsrc = r["timing_source"]
+                if tsrc == "sqlite_log":
+                    b.sqlite_ttft_count += 1
+                elif tsrc == "rollout":
+                    b.rollout_ttft_count += 1
+            ta = r["tt_answer_ms"]
+            if ta > 0:
+                b.tt_ans_sum += ta
+                b.tt_ans_cnt += 1
+            th = r["thinking_ms"]
+            if th > 0:
+                b.think_sum += th
+                b.think_cnt += 1
+            dur = r["duration_ms"]
+            if dur > 0:
+                b.dur_sum += dur
+                b.dur_cnt += 1
+            if r["speed_kind"] == "decode":
+                dms = r["decode_ms"]
+                if dms > 0:
+                    b.decode_tok += out_t
+                    b.decode_ms += dms
+                    b.decode_count += 1
+                    if _is_fast_tier(r.get("service_tier", "")):
+                        b.decode_tok_fast += out_t
+                        b.decode_ms_fast += dms
+                        b.decode_count_fast += 1
+                    else:
+                        b.decode_tok_std += out_t
+                        b.decode_ms_std += dms
+                        b.decode_count_std += 1
         sid = r["session_id"]
         if sid != last_sess:
             b.sessions.add(sid)
@@ -13493,6 +14023,12 @@ def _finalize_bucket_pair(
     dec_tok = (b1.decode_tok if b1 else 0) + (b2.decode_tok if b2 else 0)
     dec_ms = (b1.decode_ms if b1 else 0) + (b2.decode_ms if b2 else 0)
     dec_cnt = (b1.decode_count if b1 else 0) + (b2.decode_count if b2 else 0)
+    dec_tok_f = (b1.decode_tok_fast if b1 else 0) + (b2.decode_tok_fast if b2 else 0)
+    dec_ms_f = (b1.decode_ms_fast if b1 else 0) + (b2.decode_ms_fast if b2 else 0)
+    dec_cnt_f = (b1.decode_count_fast if b1 else 0) + (b2.decode_count_fast if b2 else 0)
+    dec_tok_s = (b1.decode_tok_std if b1 else 0) + (b2.decode_tok_std if b2 else 0)
+    dec_ms_s = (b1.decode_ms_std if b1 else 0) + (b2.decode_ms_std if b2 else 0)
+    dec_cnt_s = (b1.decode_count_std if b1 else 0) + (b2.decode_count_std if b2 else 0)
     sq_cnt = (b1.sqlite_ttft_count if b1 else 0) + (b2.sqlite_ttft_count if b2 else 0)
     ro_cnt = (b1.rollout_ttft_count if b1 else 0) + (b2.rollout_ttft_count if b2 else 0)
 
@@ -13550,6 +14086,10 @@ def _finalize_bucket_pair(
         "avg_duration_ms": round(dur_s / dur_n) if dur_n else 0,
         "avg_speed": round(dec_tok / (dec_ms / 1000.0), 1) if dec_ms > 0 else 0.0,
         "speed_count": dec_cnt,
+        "avg_speed_fast": round(dec_tok_f / (dec_ms_f / 1000.0), 1) if dec_ms_f > 0 else 0.0,
+        "speed_count_fast": dec_cnt_f,
+        "avg_speed_std": round(dec_tok_s / (dec_ms_s / 1000.0), 1) if dec_ms_s > 0 else 0.0,
+        "speed_count_std": dec_cnt_s,
         "sessions": sess_cnt,
         "active_days": days_cnt,
     }
@@ -13583,6 +14123,12 @@ def _sum_model_buckets(by_model: dict[str, _AggBucket]) -> _AggBucket:
         tot.decode_tok += mb.decode_tok
         tot.decode_ms += mb.decode_ms
         tot.decode_count += mb.decode_count
+        tot.decode_tok_fast += mb.decode_tok_fast
+        tot.decode_ms_fast += mb.decode_ms_fast
+        tot.decode_count_fast += mb.decode_count_fast
+        tot.decode_tok_std += mb.decode_tok_std
+        tot.decode_ms_std += mb.decode_ms_std
+        tot.decode_count_std += mb.decode_count_std
         tot.sqlite_ttft_count += mb.sqlite_ttft_count
         tot.rollout_ttft_count += mb.rollout_ttft_count
         tot.sessions.update(mb.sessions)
@@ -13647,7 +14193,8 @@ def _aggregate_and_bucket_series(
         ta = r["tt_answer_ms"]
         th = r["thinking_ms"]
         dur = r["duration_ms"]
-        is_dec = r["speed_kind"] == "decode"
+        is_ab = bool(r.get("is_aborted"))
+        is_dec = (not is_ab) and (r["speed_kind"] == "decode")
         dms = r["decode_ms"] if is_dec else 0
 
         b.requests += 1
@@ -13664,27 +14211,36 @@ def _aggregate_and_bucket_series(
             b.cost_known += 1
         else:
             b.cost_unknown += 1
-        if tf > 0:
-            b.ttft_vals.append(tf)
-            b.ttft_sum += tf
-            tsrc = r["timing_source"]
-            if tsrc == "sqlite_log":
-                b.sqlite_ttft_count += 1
-            elif tsrc == "rollout":
-                b.rollout_ttft_count += 1
-        if ta > 0:
-            b.tt_ans_sum += ta
-            b.tt_ans_cnt += 1
-        if th > 0:
-            b.think_sum += th
-            b.think_cnt += 1
-        if dur > 0:
-            b.dur_sum += dur
-            b.dur_cnt += 1
+        if not is_ab:
+            if tf > 0:
+                b.ttft_vals.append(tf)
+                b.ttft_sum += tf
+                tsrc = r["timing_source"]
+                if tsrc == "sqlite_log":
+                    b.sqlite_ttft_count += 1
+                elif tsrc == "rollout":
+                    b.rollout_ttft_count += 1
+            if ta > 0:
+                b.tt_ans_sum += ta
+                b.tt_ans_cnt += 1
+            if th > 0:
+                b.think_sum += th
+                b.think_cnt += 1
+            if dur > 0:
+                b.dur_sum += dur
+                b.dur_cnt += 1
         if is_dec and dms > 0:
             b.decode_tok += out_t
             b.decode_ms += dms
             b.decode_count += 1
+            if _is_fast_tier(r.get("service_tier", "")):
+                b.decode_tok_fast += out_t
+                b.decode_ms_fast += dms
+                b.decode_count_fast += 1
+            else:
+                b.decode_tok_std += out_t
+                b.decode_ms_std += dms
+                b.decode_count_std += 1
         sid = r["session_id"]
         if sid != last_sess:
             b.sessions.add(sid)
@@ -13706,18 +14262,19 @@ def _aggregate_and_bucket_series(
         if c is not None:
             s[3] += c
             s[4] += 1
-        if tf > 0:
-            s[5] += tf
-            s[6] += 1
-        if ta > 0:
-            s[7] += ta
-            s[8] += 1
-        if th > 0:
-            s[9] += th
-            s[10] += 1
-        if dur > 0:
-            s[11] += dur
-            s[12] += 1
+        if not is_ab:
+            if tf > 0:
+                s[5] += tf
+                s[6] += 1
+            if ta > 0:
+                s[7] += ta
+                s[8] += 1
+            if th > 0:
+                s[9] += th
+                s[10] += 1
+            if dur > 0:
+                s[11] += dur
+                s[12] += 1
         if is_dec and dms > 0:
             s[13] += out_t
             s[14] += dms
@@ -13784,27 +14341,29 @@ def _fold_series_buckets(
         if c is not None:
             s[3] += c
             s[4] += 1
-        tf = r["ttft_ms"]
-        if tf > 0:
-            s[5] += tf
-            s[6] += 1
-        ta = r["tt_answer_ms"]
-        if ta > 0:
-            s[7] += ta
-            s[8] += 1
-        th = r["thinking_ms"]
-        if th > 0:
-            s[9] += th
-            s[10] += 1
-        dur = r["duration_ms"]
-        if dur > 0:
-            s[11] += dur
-            s[12] += 1
-        if r["speed_kind"] == "decode":
-            dms = r["decode_ms"]
-            if dms > 0:
-                s[13] += r["output"]
-                s[14] += dms
+        is_ab = bool(r.get("is_aborted"))
+        if not is_ab:
+            tf = r["ttft_ms"]
+            if tf > 0:
+                s[5] += tf
+                s[6] += 1
+            ta = r["tt_answer_ms"]
+            if ta > 0:
+                s[7] += ta
+                s[8] += 1
+            th = r["thinking_ms"]
+            if th > 0:
+                s[9] += th
+                s[10] += 1
+            dur = r["duration_ms"]
+            if dur > 0:
+                s[11] += dur
+                s[12] += 1
+            if r["speed_kind"] == "decode":
+                dms = r["decode_ms"]
+                if dms > 0:
+                    s[13] += r["output"]
+                    s[14] += dms
         s[15] += r["cache_read"]
         s[16] += r["input_total"]
 
@@ -13916,11 +14475,12 @@ def _build_series(selected_asc: list[dict[str, Any]], model_order: list[str]) ->
         tok_a.append(r["tokens"])
         c = r["cost"]
         cost_a.append(round(c * 100_000) if c is not None else -1)
-        tf_a.append(r["ttft_ms"])
-        ta_a.append(r["tt_answer_ms"])
-        th_a.append(r["thinking_ms"])
-        dur_a.append(r["duration_ms"])
-        if r["speed_kind"] == "decode":
+        is_ab = bool(r.get("is_aborted"))
+        tf_a.append(0 if is_ab else r["ttft_ms"])
+        ta_a.append(0 if is_ab else r["tt_answer_ms"])
+        th_a.append(0 if is_ab else r["thinking_ms"])
+        dur_a.append(0 if is_ab else r["duration_ms"])
+        if not is_ab and r["speed_kind"] == "decode":
             sp_v = r["speed"]
             if sp_v > 0:
                 sp_a.append(round(sp_v))
